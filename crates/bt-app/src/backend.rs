@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -76,6 +77,7 @@ struct Inner {
     scan: Mutex<Option<ScanState>>,
     scan_generation: AtomicU64,
     closing: AtomicBool,
+    job_states: Mutex<HashMap<JobId, JobState>>,
 }
 
 impl std::fmt::Debug for RealBackend {
@@ -152,6 +154,12 @@ impl Inner {
             }
         };
         let store = Arc::new(Store::open(&paths.database_file)?);
+        let cleaned = transport
+            .as_ref()
+            .and_then(|transport| {
+                crate::migration::cleanup_local_adapter_devices(&store, || transport.local_address()).ok()
+            })
+            .unwrap_or(0);
         let password = read_secret(&paths.password_file);
         let persisted = store.devices().unwrap_or_default();
         let cached = persisted_devices(&persisted);
@@ -172,7 +180,11 @@ impl Inner {
             scan: Mutex::new(None),
             scan_generation: AtomicU64::new(1),
             closing: AtomicBool::new(false),
+            job_states: Mutex::new(HashMap::new()),
         });
+        if cleaned > 0 {
+            inner.log(LogLevel::Info, format!("已清理 {cleaned} 条本机地址残留设备记录"));
+        }
         inner.clone().install_prompt_handler();
         if inner.transport.is_none() {
             if let Some(error) = inner.transport_error.as_ref() {
@@ -350,14 +362,23 @@ impl Inner {
 
     fn on_send_event(&self, event: SendEvent) {
         match event {
-            SendEvent::JobAdded(job) => self.bus.emit(Event::JobAdded { job }),
-            SendEvent::JobProgress(job) => self.bus.emit(Event::JobProgress {
-                job_id: job.id,
-                bytes: job.bytes_sent,
-                total: job.total_bytes,
-                bps: job.bps,
-                eta_seconds: job.eta_seconds,
-            }),
+            SendEvent::JobAdded(job) => {
+                self.observe_job_state(&job);
+                self.bus.emit(Event::JobAdded { job });
+            }
+            SendEvent::JobProgress(job) => {
+                let changed = self.observe_job_state(&job);
+                self.bus.emit(Event::JobProgress {
+                    job_id: job.id,
+                    bytes: job.bytes_sent,
+                    total: job.total_bytes,
+                    bps: job.bps,
+                    eta_seconds: job.eta_seconds,
+                });
+                if changed {
+                    self.bus.emit(Event::JobStateChanged { job });
+                }
+            }
             SendEvent::JobState(job) => self.on_job_state(job),
             SendEvent::QueueIdle => self.bus.emit(Event::QueueIdle),
             SendEvent::Log { level, message } => self.bus.emit(Event::log(map_level(level), message)),
@@ -365,6 +386,7 @@ impl Inner {
     }
 
     fn on_job_state(&self, job: JobSnapshot) {
+        self.observe_job_state(&job);
         if job.state.is_terminal() {
             let mut record = send_record(&job);
             record.status = match job.state {
@@ -384,6 +406,13 @@ impl Inner {
             }
         }
         self.bus.emit(Event::JobStateChanged { job });
+    }
+
+    fn observe_job_state(&self, job: &JobSnapshot) -> bool {
+        match self.job_states.lock() {
+            Ok(mut states) => states.insert(job.id, job.state) != Some(job.state),
+            Err(_) => false,
+        }
     }
 
     fn scan_devices(&self, discovered: Vec<bt_transport::DiscoveredDevice>) -> Vec<Device> {

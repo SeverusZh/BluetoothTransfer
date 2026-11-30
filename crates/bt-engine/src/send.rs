@@ -390,9 +390,7 @@ impl SendEngine {
 
     pub fn remove_job(&self, id: JobId) -> Result<(), BtError> {
         let mut state = self.state.lock().map_err(|_| BtError::internal("发送队列被投毒"))?;
-        let snapshot = state.queue.remove(id)?;
-        drop(state);
-        self.emit(SendEvent::JobState(snapshot));
+        state.queue.remove(id)?;
         Ok(())
     }
 

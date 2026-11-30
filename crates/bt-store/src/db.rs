@@ -6,7 +6,7 @@ use bt_core::{
     parse_rfc3339, rfc3339_from_unix, unix_now, BtError, Channel, DeviceId, Direction, Record, RecordKind,
     RecordStatus, TransferId, MAX_RECORD_CONTENT_BYTES,
 };
-use rusqlite::{params_from_iter, types::Value, Connection};
+use rusqlite::{params_from_iter, types::Value, Connection, OptionalExtension};
 
 use crate::SCHEMA_VERSION;
 
@@ -94,6 +94,10 @@ impl Store {
                  favorite INTEGER NOT NULL DEFAULT 0,
                  last_seen INTEGER,
                  last_connected INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS meta (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
              );",
         )
         .map_err(storage_error)?;
@@ -405,6 +409,35 @@ impl Store {
             });
         }
         Ok(devices)
+    }
+
+    pub fn delete_device(&self, id: &DeviceId) -> Result<usize, BtError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM devices WHERE addr = ?1",
+            rusqlite::params![id.as_bytes().to_vec()],
+        )
+        .map_err(storage_error)
+    }
+
+    pub fn meta_get(&self, key: &str) -> Result<Option<String>, BtError> {
+        let conn = self.lock()?;
+        conn.query_row("SELECT value FROM meta WHERE key = ?1", rusqlite::params![key], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(storage_error)
+    }
+
+    pub fn meta_set(&self, key: &str, value: &str) -> Result<(), BtError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![key, value],
+        )
+        .map_err(storage_error)?;
+        Ok(())
     }
 
     pub fn device_name(&self, id: &DeviceId) -> Result<Option<String>, BtError> {
@@ -832,6 +865,35 @@ mod tests {
         assert_eq!(devices[0].alias.as_deref(), Some("工作手机"));
         assert!(devices[0].favorite);
         assert_eq!(store.device_name(&id).unwrap().as_deref(), Some("Pixel"));
+    }
+
+    #[test]
+    fn device_deletion_and_meta_marker_round_trip() {
+        let store = Store::open_in_memory().unwrap();
+        let local = DeviceId::parse("AA:BB:CC:00:11:22").unwrap();
+        let peer = DeviceId::parse("DD:EE:FF:00:11:33").unwrap();
+        for id in [local, peer] {
+            store
+                .upsert_device(&DeviceRecord {
+                    id,
+                    name: "PC-01952".into(),
+                    alias: None,
+                    favorite: false,
+                    last_seen: None,
+                    last_connected: None,
+                })
+                .unwrap();
+        }
+        assert_eq!(store.delete_device(&local).unwrap(), 1);
+        let devices = store.devices().unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].id, peer);
+        assert!(store.meta_get("cleanup_local_adapter_v1").unwrap().is_none());
+        store.meta_set("cleanup_local_adapter_v1", "done").unwrap();
+        assert_eq!(
+            store.meta_get("cleanup_local_adapter_v1").unwrap().as_deref(),
+            Some("done")
+        );
     }
 
     #[test]

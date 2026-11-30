@@ -4,6 +4,7 @@
 //! 不直接依赖 bt-engine 与 bt-store，保证上层实现可替换。
 
 pub mod backend;
+mod migration;
 pub mod paths;
 
 pub use backend::RealBackend;

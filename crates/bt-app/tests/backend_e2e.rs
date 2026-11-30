@@ -9,6 +9,7 @@ use bt_core::{
     hex_lower, sha256, Channel, Config, DeviceId, Direction, RecordKind, RecordStatus, SendSource, TransferMode,
 };
 use bt_engine::protocol::{encode_ack, encode_data, encode_done, encode_offer, Done, Frame, FrameKind, Hello, Offer};
+use bt_store::{DeviceRecord, Store};
 use bt_transport::mock::{pipe_pair, MockTransport};
 use bt_transport::PairAnswer;
 use crossbeam_channel::Receiver;
@@ -98,22 +99,133 @@ fn opp_send_end_to_end_records_completed_job() {
     let events = backend.subscribe();
     let jobs = backend.enqueue(&device(), vec![item], None).unwrap();
     assert_eq!(jobs.len(), 1);
+    let id = jobs[0];
     let completed = wait_for(
         || backend.jobs().first().map(|job| job.state) == Some(JobState::Completed),
         Duration::from_secs(10),
     );
     assert!(completed, "OPP 任务未完成：{:?}", backend.jobs());
-    drain_until(
-        &events,
-        |event| matches!(event, Event::JobStateChanged { .. }),
-        Duration::from_secs(1),
-    );
+    let mut saw_sending = false;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        if let Ok(Event::JobStateChanged { job }) = events.recv_timeout(Duration::from_millis(100)) {
+            if job.id == id && job.state == JobState::Sending {
+                saw_sending = true;
+            }
+            if job.id == id && job.state == JobState::Completed {
+                break;
+            }
+        }
+    }
+    assert!(saw_sending, "未观察到发送态状态事件");
     let records = backend.records(RecordQuery::default()).unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].status, RecordStatus::Completed);
     assert_eq!(records[0].channel, Channel::Opp);
     assert_eq!(records[0].byte_size, content.len() as u64);
     assert_eq!(transport.service_requests()[0].1, bt_transport::OPP_SERVICE_UUID);
+}
+
+#[test]
+fn local_adapter_device_cache_is_cleaned_once() {
+    let dir = TempDir::new("cleanup");
+    let paths = dir.paths();
+    let local = DeviceId::parse("AA:BB:CC:00:11:22").unwrap();
+    let peer = DeviceId::parse("DD:EE:FF:00:11:33").unwrap();
+    {
+        let store = Store::open(&paths.database_file).unwrap();
+        for id in [local, peer] {
+            store
+                .upsert_device(&DeviceRecord {
+                    id,
+                    name: "PC-01952".into(),
+                    alias: None,
+                    favorite: true,
+                    last_seen: None,
+                    last_connected: None,
+                })
+                .unwrap();
+        }
+    }
+    let transport = Arc::new(MockTransport::new(Vec::new()));
+    transport.set_local_address(Some(local));
+    let backend = RealBackend::open_with_transport(paths.clone(), Some(transport.clone())).unwrap();
+    assert!(backend.devices().iter().all(|device| device.id != local));
+    assert!(backend.devices().iter().any(|device| device.id == peer));
+    drop(backend);
+
+    let store = Store::open(&paths.database_file).unwrap();
+    assert!(store.devices().unwrap().iter().all(|device| device.id != local));
+    assert_eq!(
+        store.meta_get("cleanup_local_adapter_v1").unwrap().as_deref(),
+        Some("done")
+    );
+    store
+        .upsert_device(&DeviceRecord {
+            id: local,
+            name: "PC-01952".into(),
+            alias: None,
+            favorite: true,
+            last_seen: None,
+            last_connected: None,
+        })
+        .unwrap();
+    drop(store);
+
+    let _backend = RealBackend::open_with_transport(paths.clone(), Some(transport)).unwrap();
+    let store = Store::open(&paths.database_file).unwrap();
+    assert!(store.devices().unwrap().iter().any(|device| device.id == local));
+}
+
+#[test]
+fn removing_failed_job_does_not_reemit_state_or_duplicate_record() {
+    let dir = TempDir::new("remove");
+    let transport = Arc::new(MockTransport::new(Vec::new()));
+    let backend = RealBackend::open_with_transport(dir.paths(), Some(transport.clone())).unwrap();
+    backend
+        .update_config(ConfigPatch {
+            mode: Some(TransferMode::Opp),
+            opp_retry_count: Some(0),
+            ..Default::default()
+        })
+        .unwrap();
+    transport.script_failure();
+    let source = write_file(&dir, "failed.bin", b"payload");
+    let item = SendItem::from_source(SendSource::File(source));
+    let events = backend.subscribe();
+    let jobs = backend.enqueue(&device(), vec![item], None).unwrap();
+    let id = jobs[0];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut failed = false;
+    while Instant::now() < deadline {
+        if let Ok(Event::JobStateChanged { job }) = events.recv_timeout(Duration::from_millis(200)) {
+            if job.id == id && job.state == JobState::Failed {
+                failed = true;
+                break;
+            }
+        }
+    }
+    assert!(failed, "任务未进入失败态：{:?}", backend.jobs());
+    let before = backend.records(RecordQuery::default()).unwrap().len();
+    assert_eq!(before, 1);
+
+    backend.remove_job(id).unwrap();
+    assert!(backend.jobs().iter().all(|job| job.id != id));
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match events.recv_timeout(remaining.min(Duration::from_millis(100))) {
+            Ok(Event::JobStateChanged { job }) if job.id == id => {
+                panic!("移除任务后仍收到 JobStateChanged");
+            }
+            Ok(_) | Err(_) => {}
+        }
+    }
+    assert_eq!(
+        backend.records(RecordQuery::default()).unwrap().len(),
+        before,
+        "移除任务不应重复写记录"
+    );
 }
 
 #[test]

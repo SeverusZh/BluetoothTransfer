@@ -188,6 +188,7 @@ pub struct MockTransport {
     service_result: Mutex<ServiceResult>,
     gate: Mutex<Option<Arc<ConnectGate>>>,
     stall: AtomicBool,
+    local_address: Mutex<Option<DeviceId>>,
 }
 
 impl Default for MockTransport {
@@ -211,6 +212,7 @@ impl Default for MockTransport {
             service_result: Mutex::new(ServiceResult::Available(3)),
             gate: Mutex::new(None),
             stall: AtomicBool::new(false),
+            local_address: Mutex::new(None),
         }
     }
 }
@@ -226,6 +228,12 @@ impl MockTransport {
     pub fn set_devices(&self, devices: Vec<DiscoveredDevice>) {
         if let Ok(mut current) = self.devices.lock() {
             *current = devices;
+        }
+    }
+
+    pub fn set_local_address(&self, address: Option<DeviceId>) {
+        if let Ok(mut current) = self.local_address.lock() {
+            *current = address;
         }
     }
 
@@ -387,6 +395,10 @@ impl Discovery for MockTransport {
 
     fn devices(&self) -> Vec<DiscoveredDevice> {
         self.devices.lock().map(|devices| devices.clone()).unwrap_or_default()
+    }
+
+    fn local_address(&self) -> Option<DeviceId> {
+        self.local_address.lock().ok().and_then(|address| *address)
     }
 }
 

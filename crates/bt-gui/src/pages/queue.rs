@@ -57,25 +57,37 @@ fn job_row(state: &mut UiState, ui: &mut egui::Ui, job: &JobSnapshot) {
                 });
             });
             let percent = job.percent();
-            let mut progress = egui::ProgressBar::new(percent as f32 / 100.0)
-                .desired_height(8.0)
-                .show_percentage();
-            if job.total_bytes == 0 {
-                progress = progress.text(format!("{}（总大小待后端确认）", format::bytes(job.bytes_sent)));
-            }
-            ui.add(progress);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{} / {}   {}   {}",
-                        format::bytes(job.bytes_sent),
-                        format::bytes(job.total_bytes),
-                        format::speed(job.bps),
-                        format::eta(job)
-                    ))
-                    .size(12.0)
-                    .color(theme::TEXT_SECONDARY),
-                );
+            let known_total = job.total_bytes > 0 || job.state.is_terminal();
+            ui.add(egui::ProgressBar::new(if known_total { percent as f32 / 100.0 } else { 0.0 }).desired_height(6.0));
+            ui.horizontal_wrapped(|ui| {
+                if known_total {
+                    ui.label(RichText::new(format!("{percent}%")).strong().size(12.0));
+                    ui.label(
+                        RichText::new(format!(
+                            "{} / {}",
+                            format::bytes(job.bytes_sent),
+                            format::bytes(job.total_bytes)
+                        ))
+                        .size(12.0)
+                        .color(theme::TEXT_SECONDARY),
+                    );
+                    ui.label(
+                        RichText::new(format::speed(job.bps))
+                            .size(12.0)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    let eta = format::eta(job);
+                    if !eta.is_empty() {
+                        ui.label(RichText::new(eta).size(12.0).color(theme::TEXT_SECONDARY));
+                    }
+                } else {
+                    ui.label(RichText::new("正在获取大小").size(12.0).color(theme::TEXT_SECONDARY));
+                    ui.label(
+                        RichText::new(format!("{} 已发送", format::bytes(job.bytes_sent)))
+                            .size(12.0)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                }
                 if job.attempts > 1 {
                     ui.label(
                         RichText::new(format!("第 {} 次尝试", job.attempts))
