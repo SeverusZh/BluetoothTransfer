@@ -1,13 +1,13 @@
 # 蓝牙传输
 
 [![CI](https://github.com/SeverusZh/BluetoothTransfer/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SeverusZh/BluetoothTransfer/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-2.0.1-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.0.2-blue)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 跨平台蓝牙文件传输工具，Rust 重写版本。图形界面与命令行共用同一套后端，覆盖设备发现、配对、OPP 与私有助手通道发送、断点续传、接收、记录、迁移与自检。
 
 - 仓库：https://github.com/SeverusZh/BluetoothTransfer
-- 版本：2.0.1
+- 版本：2.0.2
 - 许可证：MIT
 - 工具链：固定 1.100.1，MSRV 1.95
 
