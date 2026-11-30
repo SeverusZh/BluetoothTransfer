@@ -137,15 +137,9 @@ jobs:
           $zip = Join-Path $env:RUNNER_TEMP 'nsis.zip'
           $root = Join-Path $env:RUNNER_TEMP 'nsis'
           $url = 'https://sourceforge.net/projects/nsis/files/NSIS%203/3.11/nsis-3.11.zip/download'
-          for ($attempt = 1; $attempt -le 3; $attempt++) {
-            try {
-              Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
-              break
-            } catch {
-              if ($attempt -eq 3) { throw }
-              Start-Sleep -Seconds 5
-            }
-          }
+          & curl.exe -fsSL --retry 3 --retry-delay 2 --max-time 180 -o $zip $url
+          if ($LASTEXITCODE -ne 0) { throw 'NSIS download failed' }
+          if (-not (Test-Path -LiteralPath $zip)) { throw 'NSIS archive missing' }
           Expand-Archive -LiteralPath $zip -DestinationPath $root -Force
           $exe = Get-ChildItem -LiteralPath $root -Recurse -Filter makensis.exe |
             Where-Object { Test-Path (Join-Path $_.DirectoryName 'Stubs') } |
