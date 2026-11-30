@@ -2,7 +2,7 @@
 
 ## 版本
 
-- 工作区单一版本号写在根 `Cargo.toml` 的 `workspace.package.version`，当前为 2.0.3。
+- 工作区单一版本号写在根 `Cargo.toml` 的 `workspace.package.version`，当前为 2.0.4。
 - 发布标签必须是 `v<version>`；版本校验作业会在标签与工作区版本不一致时直接失败。
 - `main` 上的质量门禁与打包全部通过后自动创建标签并发布，不需要人工打标签或手动触发。
 - 发布流程只允许在 CI 中执行；本地脚本用于验证打包逻辑，不代替 Windows 真机安装验证。
@@ -221,18 +221,18 @@ cargo build --release -p bt-gui -p bt-cli
 cargo build --release -p bt-cli --no-default-features
 
 # Linux 包
-VERSION=2.0.3 packaging/linux/build-deb.sh
-VERSION=2.0.3 APPIMAGETOOL=/path/to/appimagetool packaging/linux/build-appimage.sh
+VERSION=2.0.4 packaging/linux/build-deb.sh
+VERSION=2.0.4 APPIMAGETOOL=/path/to/appimagetool packaging/linux/build-appimage.sh
 
-# Windows 安装器：显式 UTF-8 输入字符集，输出 dist/BluetoothTransfer-2.0.3-setup.exe
-python3 packaging/windows/build-installer.py --version 2.0.3 --build-dir target/release
+# Windows 安装器：显式 UTF-8 输入字符集，输出 dist/BluetoothTransfer-2.0.4-setup.exe
+python3 packaging/windows/build-installer.py --version 2.0.4 --build-dir target/release
 
 # 安装器源码编码与 PE 子系统校验
 python3 packaging/windows/check-nsi-encoding.py
 python3 packaging/windows/verify-pe.py target/release/bt-gui.exe target/release/bt.exe target/release/btrecv.exe
 
 # 从 CHANGELOG 抽取发布说明
-python3 packaging/release-notes.py --version 2.0.3 --output release-notes.md
+python3 packaging/release-notes.py --version 2.0.4 --output release-notes.md
 ```
 
 ## 图标

@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use bt_core::{BtError, BtErrorKind, Channel, DeviceId, ProtectionLevel};
 use windows::core::{Ref, GUID, HSTRING};
-use windows::Devices::Bluetooth::BluetoothDevice;
-use windows::Devices::Bluetooth::Rfcomm::{RfcommServiceId, RfcommServiceProvider};
+use windows::Devices::Bluetooth::Rfcomm::{RfcommDeviceServicesResult, RfcommServiceId, RfcommServiceProvider};
+use windows::Devices::Bluetooth::{BluetoothCacheMode, BluetoothDevice, BluetoothError};
 use windows::Devices::Enumeration::{
     DeviceInformation, DeviceInformationUpdate, DevicePairingKinds, DevicePairingRequestedEventArgs,
     DevicePairingResultStatus, DeviceWatcher,
@@ -185,6 +185,24 @@ impl WinRtTransport {
     fn service_id(uuid: &str) -> Result<RfcommServiceId, BtError> {
         let value = parse_uuid(uuid)?;
         RfcommServiceId::FromUuid(GUID::from_u128(value)).map_err(winrt_error)
+    }
+
+    fn rfcomm_services(
+        bluetooth: &BluetoothDevice,
+        service_id: &RfcommServiceId,
+    ) -> Result<RfcommDeviceServicesResult, BtError> {
+        // 远端服务可能在配对后才启动；SDP 缓存会漏掉新服务，服务发现必须实时查询。
+        let result = bluetooth
+            .GetRfcommServicesForIdWithCacheModeAsync(service_id, BluetoothCacheMode::Uncached)
+            .map_err(winrt_error)?
+            .join()
+            .map_err(winrt_error)?;
+        let status = result.Error().map_err(winrt_error)?;
+        if status == BluetoothError::Success {
+            Ok(result)
+        } else {
+            Err(BtError::new(BtErrorKind::Io, format!("WinRT SDP 查询失败：{status:?}")))
+        }
     }
 
     fn paired_device_ids() -> Result<HashSet<DeviceId>, BtError> {
@@ -416,11 +434,7 @@ impl RfcommConnector for WinRtTransport {
     ) -> TransportResult<Box<dyn TransportStream>> {
         let bluetooth = self.device_for(device)?;
         let service_id = Self::service_id(uuid)?;
-        let services = bluetooth
-            .GetRfcommServicesForIdAsync(&service_id)
-            .map_err(winrt_error)?
-            .join()
-            .map_err(winrt_error)?;
+        let services = Self::rfcomm_services(&bluetooth, &service_id)?;
         let services = services.Services().map_err(winrt_error)?;
         if services.Size().unwrap_or(0) == 0 {
             return Err(BtError::not_found(format!("设备 {device} 未声明服务 {uuid}")));
@@ -441,11 +455,7 @@ impl RfcommConnector for WinRtTransport {
     fn find_service(&self, device: &DeviceId, uuid: &str) -> TransportResult<Option<u8>> {
         let bluetooth = self.device_for(device)?;
         let service_id = Self::service_id(uuid)?;
-        let services = bluetooth
-            .GetRfcommServicesForIdAsync(&service_id)
-            .map_err(winrt_error)?
-            .join()
-            .map_err(winrt_error)?;
+        let services = Self::rfcomm_services(&bluetooth, &service_id)?;
         let services = services.Services().map_err(winrt_error)?;
         if services.Size().unwrap_or(0) == 0 {
             Ok(None)
