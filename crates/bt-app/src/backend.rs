@@ -1216,6 +1216,9 @@ fn prepare_item(mut item: SendItem) -> SendItem {
     if item.total_bytes.is_none() {
         item.total_bytes = Some(source_size(&item));
     }
+    if matches!(&item.source, bt_core::SendSource::File(_)) {
+        item.display_name = bt_core::paths::sanitize_file_name(&item.display_name);
+    }
     item
 }
 

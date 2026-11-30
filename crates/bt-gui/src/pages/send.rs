@@ -82,8 +82,12 @@ pub fn show(state: &mut UiState, ui: &mut egui::Ui) {
         if ui.button("选择文件夹").clicked() {
             state.choose_send_folder();
         }
-        if ui.button("发送剪贴板图片").clicked() {
-            state.read_clipboard_image();
+        if ui
+            .button("发送剪贴板内容")
+            .on_hover_text("剪贴板中的文件、图片或文本加入待发送；单文件可编辑发送名称")
+            .clicked()
+        {
+            state.read_clipboard_content();
         }
         ui.checkbox(&mut state.send.zip_single, "单文件 zip")
             .on_hover_text("选择单个文件时先打包为 zip 再入队");
@@ -117,7 +121,7 @@ pub fn show(state: &mut UiState, ui: &mut egui::Ui) {
         empty_state(ui, "待发送列表为空", "拖入文件或文件夹，或用上方按钮选择内容");
     } else {
         let mut remove = None;
-        for (index, item) in state.send.items.iter().enumerate() {
+        for (index, item) in state.send.items.iter_mut().enumerate() {
             egui::Frame::new()
                 .fill(theme::SURFACE)
                 .stroke(egui::Stroke::new(1.0, theme::BORDER))
@@ -126,7 +130,16 @@ pub fn show(state: &mut UiState, ui: &mut egui::Ui) {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(kind_label(item));
-                        ui.label(RichText::new(&item.display_name).strong());
+                        if matches!(&item.source, SendSource::File(_)) {
+                            let response = ui.add(
+                                egui::TextEdit::singleline(&mut item.display_name)
+                                    .desired_width(220.0)
+                                    .hint_text("发送文件名"),
+                            );
+                            response.on_hover_text("仅修改发送名称，不会重命名本地文件");
+                        } else {
+                            ui.label(RichText::new(&item.display_name).strong());
+                        }
                         if let Some(bytes) = item.total_bytes {
                             ui.label(
                                 RichText::new(format::bytes(bytes))

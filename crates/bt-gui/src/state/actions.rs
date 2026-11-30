@@ -8,6 +8,43 @@ use bt_core::{BtError, BtErrorKind, DeviceId, Record, SendSource};
 use super::*;
 use crate::copy::{apply_copy_plan, CopyOutcome};
 
+enum ClipboardPayload {
+    Paths(Vec<PathBuf>),
+    File { path: PathBuf, display_name: String },
+}
+
+fn collect_clipboard_payload(clipboard: &dyn bt_platform::Clipboard) -> Result<Option<ClipboardPayload>, BtError> {
+    let paths = clipboard.get_paths().unwrap_or_default();
+    if !paths.is_empty() {
+        return Ok(Some(ClipboardPayload::Paths(paths)));
+    }
+    if let Ok(Some(image)) = clipboard.get_image() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).map_err(BtError::from)?;
+        let name = format!("剪贴板图片-{}.png", now_stamp());
+        let path = dir.join(&name);
+        bt_platform::clipboard::save_png(&path, &image)?;
+        return Ok(Some(ClipboardPayload::File {
+            path,
+            display_name: name,
+        }));
+    }
+    if let Some(text) = clipboard.get_text()? {
+        if !text.trim().is_empty() {
+            let dir = temp_dir();
+            std::fs::create_dir_all(&dir).map_err(BtError::from)?;
+            let name = format!("剪贴板文本-{}.txt", now_stamp());
+            let path = dir.join(&name);
+            std::fs::write(&path, text.as_bytes()).map_err(BtError::from)?;
+            return Ok(Some(ClipboardPayload::File {
+                path,
+                display_name: name,
+            }));
+        }
+    }
+    Ok(None)
+}
+
 impl UiState {
     pub fn dismiss_notice(&mut self) {
         self.notice = None;
@@ -247,29 +284,29 @@ impl UiState {
         });
     }
 
-    pub fn read_clipboard_image(&mut self) {
+    pub fn read_clipboard_content(&mut self) {
         self.spawn_task(|| {
             let clipboard = bt_platform::platform_clipboard();
-            let result = clipboard.get_image().and_then(|image| match image {
-                Some(image) => {
-                    let dir = temp_dir();
-                    std::fs::create_dir_all(&dir).map_err(BtError::from)?;
-                    let path = dir.join(format!("剪贴板图片-{}.png", now_stamp()));
-                    bt_platform::clipboard::save_png(&path, &image)?;
-                    Ok(Some(path))
-                }
-                None => Ok(None),
-            });
+            let result = collect_clipboard_payload(clipboard.as_ref());
             Box::new(move |state: &mut UiState| match result {
-                Ok(Some(path)) => {
+                Ok(Some(ClipboardPayload::Paths(paths))) => state.add_paths(paths),
+                Ok(Some(ClipboardPayload::File { path, display_name })) => {
                     state.temp_files.push(path.clone());
-                    state.add_files(vec![path]);
-                    state.info("已把剪贴板图片加入待发送");
+                    state.add_named_file(path, display_name);
                 }
-                Ok(None) => state.warn("剪贴板里没有图片"),
+                Ok(None) => state.warn("剪贴板里没有可发送的内容"),
                 Err(error) => state.fail(error),
             })
         });
+    }
+
+    fn add_named_file(&mut self, path: PathBuf, display_name: String) {
+        let mut item = SendItem::from_source(SendSource::File(path.clone()));
+        item.display_name = display_name;
+        item.total_bytes = std::fs::metadata(&path).ok().map(|metadata| metadata.len());
+        self.send.items.push(item);
+        self.page = Page::Send;
+        self.info("已把剪贴板内容加入待发送");
     }
 
     pub fn send_text(&mut self) {
@@ -294,6 +331,26 @@ impl UiState {
         }
     }
 
+    fn normalize_send_file_names(items: &mut [SendItem]) -> Result<(), String> {
+        for item in items {
+            if matches!(&item.source, SendSource::File(_)) {
+                if item.display_name.trim().is_empty() {
+                    return Err("文件名不能为空，未加入队列".to_string());
+                }
+                item.display_name = bt_core::paths::sanitize_file_name(&item.display_name);
+            }
+        }
+        Ok(())
+    }
+
+    fn zip_wire_name(name: &str) -> String {
+        let mut name = bt_core::paths::sanitize_file_name(name);
+        if !name.to_ascii_lowercase().ends_with(".zip") {
+            name.push_str(".zip");
+        }
+        name
+    }
+
     pub fn send_pending(&mut self) {
         if self.send.busy {
             return;
@@ -304,6 +361,10 @@ impl UiState {
         };
         if self.send.items.is_empty() {
             self.warn("待发送列表为空");
+            return;
+        }
+        if let Err(message) = Self::normalize_send_file_names(&mut self.send.items) {
+            self.warn(message);
             return;
         }
         let items = self.send.items.clone();
@@ -331,6 +392,7 @@ impl UiState {
                     self.warn("无法确定应用数据目录，单文件 zip 不可用");
                     return;
                 };
+                let wire_name = Self::zip_wire_name(&items[0].display_name);
                 let source = source_path.clone();
                 let backend = self.backend.clone();
                 self.send.busy = true;
@@ -344,7 +406,7 @@ impl UiState {
                             .len();
                         let produced = packed.owned;
                         let mut item = SendItem::from_source(SendSource::File(packed.path.clone()));
-                        item.display_name = packed.display_name;
+                        item.display_name = wire_name;
                         item.total_bytes = Some(size);
                         item.produced = produced;
                         let ids = backend.enqueue(&device, vec![item], channel)?;
@@ -960,4 +1022,118 @@ fn export_message(summary: &bt_api::ExportSummary) -> String {
         summary.path.display(),
         summary.bytes
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bt_platform::{Clipboard, ClipboardContent, ClipboardImage};
+    use std::path::PathBuf;
+
+    struct FakeClipboard {
+        paths: Vec<PathBuf>,
+        text: Option<String>,
+        image: Option<ClipboardImage>,
+    }
+
+    impl Clipboard for FakeClipboard {
+        fn set(&self, _content: ClipboardContent) -> Result<(), BtError> {
+            Ok(())
+        }
+
+        fn get_text(&self) -> Result<Option<String>, BtError> {
+            Ok(self.text.clone())
+        }
+
+        fn get_image(&self) -> Result<Option<ClipboardImage>, BtError> {
+            Ok(self.image.clone())
+        }
+
+        fn get_paths(&self) -> Result<Vec<PathBuf>, BtError> {
+            Ok(self.paths.clone())
+        }
+    }
+
+    fn pixel_image() -> ClipboardImage {
+        ClipboardImage {
+            width: 1,
+            height: 1,
+            rgba: vec![255, 0, 0, 255],
+        }
+    }
+
+    #[test]
+    fn file_display_name_is_normalized_before_send() {
+        let mut items = vec![SendItem::from_source(SendSource::File(PathBuf::from("a/b.txt")))];
+        items[0].display_name = "../renamed.txt".into();
+        UiState::normalize_send_file_names(&mut items).unwrap();
+        assert_eq!(items[0].display_name, "renamed.txt");
+
+        items[0].display_name = "   ".into();
+        assert!(UiState::normalize_send_file_names(&mut items).is_err());
+    }
+
+    #[test]
+    fn zip_wire_name_keeps_a_zip_suffix() {
+        assert_eq!(UiState::zip_wire_name("renamed.txt"), "renamed.txt.zip");
+        assert_eq!(UiState::zip_wire_name("renamed.ZIP"), "renamed.ZIP");
+    }
+
+    #[test]
+    fn clipboard_paths_take_priority() {
+        let paths = vec![PathBuf::from("a/b.txt")];
+        let clipboard = FakeClipboard {
+            paths: paths.clone(),
+            text: Some("ignored".into()),
+            image: Some(pixel_image()),
+        };
+        match collect_clipboard_payload(&clipboard).unwrap() {
+            Some(ClipboardPayload::Paths(actual)) => assert_eq!(actual, paths),
+            _ => panic!("剪贴板文件列表应优先"),
+        }
+    }
+
+    #[test]
+    fn clipboard_text_is_written_as_txt_file() {
+        let clipboard = FakeClipboard {
+            paths: Vec::new(),
+            text: Some("剪贴板文本".into()),
+            image: None,
+        };
+        match collect_clipboard_payload(&clipboard).unwrap() {
+            Some(ClipboardPayload::File { path, display_name }) => {
+                assert!(display_name.ends_with(".txt"));
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "剪贴板文本");
+                let _ = std::fs::remove_file(path);
+            }
+            _ => panic!("剪贴板文本应生成 txt 文件"),
+        }
+    }
+
+    #[test]
+    fn clipboard_image_is_written_as_png_file() {
+        let clipboard = FakeClipboard {
+            paths: Vec::new(),
+            text: Some("ignored".into()),
+            image: Some(pixel_image()),
+        };
+        match collect_clipboard_payload(&clipboard).unwrap() {
+            Some(ClipboardPayload::File { path, display_name }) => {
+                assert!(display_name.ends_with(".png"));
+                assert!(std::fs::read(&path).unwrap().starts_with(&[0x89, b'P', b'N', b'G']));
+                let _ = std::fs::remove_file(path);
+            }
+            _ => panic!("剪贴板图片应生成 png 文件"),
+        }
+    }
+
+    #[test]
+    fn empty_clipboard_yields_nothing() {
+        let clipboard = FakeClipboard {
+            paths: Vec::new(),
+            text: Some("   ".into()),
+            image: None,
+        };
+        assert!(collect_clipboard_payload(&clipboard).unwrap().is_none());
+    }
 }
