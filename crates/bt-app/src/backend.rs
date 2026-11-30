@@ -1216,6 +1216,9 @@ fn prepare_item(mut item: SendItem) -> SendItem {
     if item.total_bytes.is_none() {
         item.total_bytes = Some(source_size(&item));
     }
+    if matches!(&item.source, bt_core::SendSource::File(_)) {
+        item.display_name = bt_core::paths::sanitize_file_name(&item.display_name);
+    }
     item
 }
 
@@ -1229,6 +1232,10 @@ fn source_size(item: &SendItem) -> u64 {
         bt_core::SendSource::Folder(_) => 0,
         bt_core::SendSource::Text(text) => text.len() as u64,
     }
+}
+
+fn is_app_temp_source(path: &Path) -> bool {
+    path.starts_with(bt_core::paths::app_temp_dir())
 }
 
 fn send_record(job: &JobSnapshot) -> Record {
@@ -1246,7 +1253,9 @@ fn send_record(job: &JobSnapshot) -> Record {
     record.resumable = job.resumable;
     match &job.item.source {
         bt_core::SendSource::File(path) | bt_core::SendSource::Folder(path) => {
-            record.path = Some(path.clone());
+            if !is_app_temp_source(path) {
+                record.path = Some(path.clone());
+            }
         }
         bt_core::SendSource::Files(paths) => {
             record.path = paths.first().cloned();

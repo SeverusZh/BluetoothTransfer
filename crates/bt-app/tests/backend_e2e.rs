@@ -95,7 +95,8 @@ fn opp_send_end_to_end_records_completed_job() {
     transport.script_connect(inbound);
     let content = b"opp-payload";
     let source = write_file(&dir, "payload.bin", content);
-    let item = SendItem::from_source(SendSource::File(source));
+    let mut item = SendItem::from_source(SendSource::File(source));
+    item.display_name = "../renamed-payload.bin".into();
     let events = backend.subscribe();
     let jobs = backend.enqueue(&device(), vec![item], None).unwrap();
     assert_eq!(jobs.len(), 1);
@@ -122,6 +123,7 @@ fn opp_send_end_to_end_records_completed_job() {
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].status, RecordStatus::Completed);
     assert_eq!(records[0].channel, Channel::Opp);
+    assert_eq!(records[0].display_name, "renamed-payload.bin");
     assert_eq!(records[0].byte_size, content.len() as u64);
     assert_eq!(transport.service_requests()[0].1, bt_transport::OPP_SERVICE_UUID);
 }

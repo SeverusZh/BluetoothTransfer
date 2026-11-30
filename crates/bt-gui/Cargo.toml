@@ -17,7 +17,7 @@ bt-api.workspace = true
 bt-app.workspace = true
 bt-platform.workspace = true
 crossbeam-channel = "0.5"
-eframe = { version = "0.37", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
+eframe = { version = "0.37", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "clipboard"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde_json = "1"
 

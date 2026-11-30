@@ -1,8 +1,22 @@
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::error::BtError;
 
-const MAX_FILE_NAME_CHARS: usize = 180;
+pub const MAX_FILE_NAME_CHARS: usize = 180;
+
+/// 进程内共享的应用临时目录；随机后缀避免被其它用户预先占位。
+pub fn app_temp_dir() -> PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("bluetooth-transfer-{}-{nanos}", std::process::id()))
+    })
+    .clone()
+}
 
 const RESERVED_NAMES: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2",

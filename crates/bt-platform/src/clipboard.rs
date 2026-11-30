@@ -30,6 +30,11 @@ pub trait Clipboard: Send + Sync {
     fn get_image(&self) -> Result<Option<ClipboardImage>, BtError> {
         Err(crate::unsupported("读取剪贴板图片"))
     }
+
+    /// 读取剪贴板中的文件列表；不支持时返回空。
+    fn get_paths(&self) -> Result<Vec<PathBuf>, BtError> {
+        Ok(Vec::new())
+    }
 }
 
 /// 系统剪贴板。arboard 的 Clipboard 必须常驻，否则 Linux 上的选区会立即失效。
@@ -105,6 +110,16 @@ impl Clipboard for SystemClipboard {
             })),
             Err(arboard::Error::ContentNotAvailable) => Ok(None),
             Err(error) => Err(clipboard_error("读取图片", error)),
+        }
+    }
+
+    fn get_paths(&self) -> Result<Vec<PathBuf>, BtError> {
+        let clipboard = shared()?;
+        let mut clipboard = clipboard.lock().map_err(|_| BtError::internal("剪贴板锁被投毒"))?;
+        match clipboard.get().file_list() {
+            Ok(paths) => Ok(paths),
+            Err(arboard::Error::ContentNotAvailable) => Ok(Vec::new()),
+            Err(error) => Err(clipboard_error("读取文件列表", error)),
         }
     }
 }
