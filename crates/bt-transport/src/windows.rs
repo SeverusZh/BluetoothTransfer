@@ -314,7 +314,12 @@ impl Pairing for WinRtTransport {
             .map_err(winrt_error)?;
         let _ = custom.RemovePairingRequested(requested);
         match result.Status().map_err(winrt_error)? {
-            DevicePairingResultStatus::Paired | DevicePairingResultStatus::AlreadyPaired => Ok(()),
+            DevicePairingResultStatus::Paired | DevicePairingResultStatus::AlreadyPaired => {
+                if let Ok(mut devices) = self.devices.lock() {
+                    set_device_paired(&mut devices, *device, true);
+                }
+                Ok(())
+            }
             other => Err(BtError::new(
                 BtErrorKind::Permission,
                 format!("WinRT 配对未成功：{other:?}"),
@@ -336,6 +341,9 @@ impl Pairing for WinRtTransport {
             .map_err(winrt_error)?
             .join()
             .map_err(winrt_error)?;
+        if let Ok(mut devices) = self.devices.lock() {
+            set_device_paired(&mut devices, *device, false);
+        }
         Ok(())
     }
 
@@ -578,6 +586,12 @@ fn mark_paired(device: &mut DiscoveredDevice, paired: &HashSet<DeviceId>) {
     }
 }
 
+fn set_device_paired(devices: &mut [DiscoveredDevice], id: DeviceId, paired: bool) {
+    if let Some(device) = devices.iter_mut().find(|device| device.id == id) {
+        device.paired = paired;
+    }
+}
+
 fn parse_mac_from_id(id: &str) -> Option<DeviceId> {
     let (_, remote) = id.split_once('-')?;
     let candidate = remote.get(..17)?;
@@ -678,6 +692,23 @@ mod tests {
         };
         mark_paired(&mut other, &paired);
         assert!(!other.paired);
+    }
+
+    #[test]
+    fn pairing_updates_cached_device_state() {
+        let id = DeviceId::parse("00:A7:60:50:75:04").unwrap();
+        let mut devices = vec![DiscoveredDevice {
+            id,
+            name: "PC-01952".to_string(),
+            rssi: None,
+            paired: false,
+            connected: false,
+            channels: vec![Channel::Opp],
+        }];
+        set_device_paired(&mut devices, id, true);
+        assert!(devices[0].paired);
+        set_device_paired(&mut devices, id, false);
+        assert!(!devices[0].paired);
     }
 
     #[test]
