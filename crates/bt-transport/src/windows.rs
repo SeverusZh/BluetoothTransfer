@@ -515,6 +515,16 @@ impl RfcommService for WinRtTransport {
                 },
             ))
             .map_err(winrt_error)?;
+        let service_name = provider
+            .ServiceId()
+            .map_err(winrt_error)?
+            .AsString()
+            .map_err(winrt_error)?;
+        listener
+            .BindServiceNameAsync(&service_name)
+            .map_err(winrt_error)?
+            .join()
+            .map_err(winrt_error)?;
         provider.StartAdvertising(&listener).map_err(winrt_error)?;
         *self.service.lock().map_err(|_| BtError::internal("服务状态被投毒"))? = Some(ServiceSession {
             provider,
