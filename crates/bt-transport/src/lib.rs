@@ -86,6 +86,11 @@ pub trait Discovery: Send + Sync {
     fn cancel_scan(&self) -> TransportResult<()>;
 
     fn devices(&self) -> Vec<DiscoveredDevice>;
+
+    /// 本机蓝牙适配器地址；平台不支持或适配器不可用时返回 `None`。
+    fn local_address(&self) -> Option<DeviceId> {
+        None
+    }
 }
 
 /// 配对与配对交互应答。

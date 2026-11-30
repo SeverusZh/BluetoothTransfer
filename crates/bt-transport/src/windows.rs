@@ -11,7 +11,7 @@ use std::time::Duration;
 use bt_core::{BtError, BtErrorKind, Channel, DeviceId, ProtectionLevel};
 use windows::core::{Ref, GUID, HSTRING};
 use windows::Devices::Bluetooth::Rfcomm::{RfcommDeviceServicesResult, RfcommServiceId, RfcommServiceProvider};
-use windows::Devices::Bluetooth::{BluetoothCacheMode, BluetoothDevice, BluetoothError};
+use windows::Devices::Bluetooth::{BluetoothAdapter, BluetoothCacheMode, BluetoothDevice, BluetoothError};
 use windows::Devices::Enumeration::{
     DeviceInformation, DeviceInformationUpdate, DevicePairingKinds, DevicePairingRequestedEventArgs,
     DevicePairingResultStatus, DeviceWatcher,
@@ -303,6 +303,22 @@ impl Discovery for WinRtTransport {
 
     fn devices(&self) -> Vec<DiscoveredDevice> {
         self.snapshot()
+    }
+
+    fn local_address(&self) -> Option<DeviceId> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("bt-local-address".to_string())
+            .spawn(move || {
+                let address = BluetoothAdapter::GetDefaultAsync()
+                    .ok()
+                    .and_then(|operation| operation.join().ok())
+                    .and_then(|adapter| adapter.BluetoothAddress().ok());
+                let _ = sender.send(address);
+            })
+            .ok()?;
+        let address = receiver.recv_timeout(Duration::from_secs(2)).ok().flatten()?;
+        (address != 0).then(|| u64_to_device_id(address))
     }
 }
 
@@ -650,6 +666,11 @@ fn address_to_u64(device: &DeviceId) -> u64 {
     u64::from_be_bytes([0, 0, bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]])
 }
 
+fn u64_to_device_id(address: u64) -> DeviceId {
+    let bytes = address.to_be_bytes();
+    DeviceId::from_bytes([bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]])
+}
+
 fn parse_uuid(text: &str) -> Result<u128, BtError> {
     let digits: String = text.chars().filter(|ch| *ch != '-').collect();
     if digits.len() != 32 {
@@ -742,5 +763,6 @@ mod tests {
         assert_eq!(address_to_u64(&device), 0x0000_AABB_CCDD_EEFF);
         let paired = DeviceId::parse("00:A7:60:50:75:04").unwrap();
         assert_eq!(address_to_u64(&paired), 0x0000_00A7_6050_7504);
+        assert_eq!(u64_to_device_id(0x0000_00A7_6050_7504), paired);
     }
 }
