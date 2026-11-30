@@ -870,8 +870,8 @@ mod tests {
     #[test]
     fn device_deletion_and_meta_marker_round_trip() {
         let store = Store::open_in_memory().unwrap();
-        let local = DeviceId::parse("C8:6E:08:73:24:85").unwrap();
-        let peer = DeviceId::parse("00:A7:60:50:75:04").unwrap();
+        let local = DeviceId::parse("AA:BB:CC:00:11:22").unwrap();
+        let peer = DeviceId::parse("DD:EE:FF:00:11:33").unwrap();
         for id in [local, peer] {
             store
                 .upsert_device(&DeviceRecord {

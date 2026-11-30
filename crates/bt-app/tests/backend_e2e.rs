@@ -130,8 +130,8 @@ fn opp_send_end_to_end_records_completed_job() {
 fn local_adapter_device_cache_is_cleaned_once() {
     let dir = TempDir::new("cleanup");
     let paths = dir.paths();
-    let local = DeviceId::parse("C8:6E:08:73:24:85").unwrap();
-    let peer = DeviceId::parse("00:A7:60:50:75:04").unwrap();
+    let local = DeviceId::parse("AA:BB:CC:00:11:22").unwrap();
+    let peer = DeviceId::parse("DD:EE:FF:00:11:33").unwrap();
     {
         let store = Store::open(&paths.database_file).unwrap();
         for id in [local, peer] {

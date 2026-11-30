@@ -157,7 +157,7 @@ impl Inner {
         let cleaned = transport
             .as_ref()
             .and_then(|transport| {
-                crate::migration::cleanup_local_adapter_devices(&store, transport.local_address()).ok()
+                crate::migration::cleanup_local_adapter_devices(&store, || transport.local_address()).ok()
             })
             .unwrap_or(0);
         let password = read_secret(&paths.password_file);

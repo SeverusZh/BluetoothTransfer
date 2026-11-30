@@ -57,7 +57,7 @@ fn job_row(state: &mut UiState, ui: &mut egui::Ui, job: &JobSnapshot) {
                 });
             });
             let percent = job.percent();
-            let known_total = job.total_bytes > 0;
+            let known_total = job.total_bytes > 0 || job.state.is_terminal();
             ui.add(egui::ProgressBar::new(if known_total { percent as f32 / 100.0 } else { 0.0 }).desired_height(6.0));
             ui.horizontal_wrapped(|ui| {
                 if known_total {

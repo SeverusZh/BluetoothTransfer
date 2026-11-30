@@ -693,28 +693,28 @@ mod tests {
 
     #[test]
     fn remote_mac_is_parsed_from_winrt_id() {
-        let id = "Bluetooth#BluetoothC8:6E:08:73:24:85-00:A7:60:50:75:04";
-        assert_eq!(parse_mac_from_id(id).unwrap().to_string(), "00:A7:60:50:75:04");
+        let id = "Bluetooth#BluetoothAA:BB:CC:00:11:22-DD:EE:FF:00:11:33";
+        assert_eq!(parse_mac_from_id(id).unwrap().to_string(), "DD:EE:FF:00:11:33");
 
-        let service = "Bluetooth#BluetoothC8:6E:08:73:24:85-e8:f7:91:2e:cc:36#RFCOMM:00000000:{00001105-0000-1000-8000-00805f9b34fb}";
-        assert_eq!(parse_mac_from_id(service).unwrap().to_string(), "E8:F7:91:2E:CC:36");
+        let service = "Bluetooth#BluetoothAA:BB:CC:00:11:22-AA:BB:CC:00:11:44#RFCOMM:00000000:{00001105-0000-1000-8000-00805f9b34fb}";
+        assert_eq!(parse_mac_from_id(service).unwrap().to_string(), "AA:BB:CC:00:11:44");
     }
 
     #[test]
     fn local_only_or_malformed_ids_do_not_yield_a_peer() {
-        assert!(parse_mac_from_id("Bluetooth#BluetoothC8:6E:08:73:24:85").is_none());
-        assert!(parse_mac_from_id("Bluetooth#BluetoothC8:6E:08:73:24:85-9F3C0E2A").is_none());
-        assert!(parse_mac_from_id("Bluetooth#BluetoothC8:6E:08:73:24:85-00:A7:60:50:75:04x").is_none());
+        assert!(parse_mac_from_id("Bluetooth#BluetoothAA:BB:CC:00:11:22").is_none());
+        assert!(parse_mac_from_id("Bluetooth#BluetoothAA:BB:CC:00:11:22-9F3C0E2A").is_none());
+        assert!(parse_mac_from_id("Bluetooth#BluetoothAA:BB:CC:00:11:22-DD:EE:FF:00:11:33x").is_none());
         assert!(parse_mac_from_id("").is_none());
     }
 
     #[test]
     fn known_paired_ids_override_aep_pairing_state() {
-        let known = DeviceId::parse("00:A7:60:50:75:04").unwrap();
+        let known = DeviceId::parse("DD:EE:FF:00:11:33").unwrap();
         let paired = HashSet::from([known]);
         let mut device = DiscoveredDevice {
             id: known,
-            name: "PC-01952".to_string(),
+            name: "Peer PC".to_string(),
             rssi: None,
             paired: false,
             connected: false,
@@ -724,8 +724,8 @@ mod tests {
         assert!(device.paired);
 
         let mut other = DiscoveredDevice {
-            id: DeviceId::parse("F1:6F:80:82:1F:3B").unwrap(),
-            name: "XISEM-AVA2 Pro".to_string(),
+            id: DeviceId::parse("AA:BB:CC:00:11:44").unwrap(),
+            name: "Other Device".to_string(),
             rssi: None,
             paired: false,
             connected: false,
@@ -737,10 +737,10 @@ mod tests {
 
     #[test]
     fn pairing_updates_cached_device_state() {
-        let id = DeviceId::parse("00:A7:60:50:75:04").unwrap();
+        let id = DeviceId::parse("DD:EE:FF:00:11:33").unwrap();
         let mut devices = vec![DiscoveredDevice {
             id,
-            name: "PC-01952".to_string(),
+            name: "Peer PC".to_string(),
             rssi: None,
             paired: false,
             connected: false,
@@ -761,8 +761,8 @@ mod tests {
         );
         let device = DeviceId::parse("AA:BB:CC:DD:EE:FF").unwrap();
         assert_eq!(address_to_u64(&device), 0x0000_AABB_CCDD_EEFF);
-        let paired = DeviceId::parse("00:A7:60:50:75:04").unwrap();
-        assert_eq!(address_to_u64(&paired), 0x0000_00A7_6050_7504);
-        assert_eq!(u64_to_device_id(0x0000_00A7_6050_7504), paired);
+        let paired = DeviceId::parse("00:11:22:33:44:55").unwrap();
+        assert_eq!(address_to_u64(&paired), 0x0000_0011_2233_4455);
+        assert_eq!(u64_to_device_id(0x0000_0011_2233_4455), paired);
     }
 }
