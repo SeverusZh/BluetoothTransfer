@@ -548,17 +548,19 @@ fn upsert_device(devices: &mut Vec<DiscoveredDevice>, device: DiscoveredDevice) 
 }
 
 fn parse_mac_from_id(id: &str) -> Option<DeviceId> {
-    let bytes = id.as_bytes();
-    let mut start = None;
-    for index in 0..bytes.len().saturating_sub(17) {
-        let candidate = &id[index..index + 17];
-        if is_mac(candidate) {
-            start = Some(candidate);
-            break;
-        }
+    let (_, remote) = id.split_once('-')?;
+    let candidate = remote.get(..17)?;
+    if !is_mac(candidate) {
+        return None;
     }
-    let text = start?;
-    DeviceId::parse(text).ok()
+    let terminated = match remote.as_bytes().get(17) {
+        None => true,
+        Some(byte) => *byte == b'#',
+    };
+    if !terminated {
+        return None;
+    }
+    DeviceId::parse(candidate).ok()
 }
 
 fn is_mac(text: &str) -> bool {
@@ -580,7 +582,7 @@ fn is_mac(text: &str) -> bool {
 
 fn address_to_u64(device: &DeviceId) -> u64 {
     let bytes = device.as_bytes();
-    u64::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], 0, 0])
+    u64::from_be_bytes([0, 0, bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]])
 }
 
 fn parse_uuid(text: &str) -> Result<u128, BtError> {
@@ -604,10 +606,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mac_is_parsed_from_winrt_id() {
-        let id = parse_mac_from_id("Bluetooth#BluetoothAA:BB:CC:DD:EE:FF-9F3C0E2A").unwrap();
-        assert_eq!(id.to_string(), "AA:BB:CC:DD:EE:FF");
-        assert!(parse_mac_from_id("Bluetooth#BluetoothNoMac").is_none());
+    fn remote_mac_is_parsed_from_winrt_id() {
+        let id = "Bluetooth#BluetoothC8:6E:08:73:24:85-00:A7:60:50:75:04";
+        assert_eq!(parse_mac_from_id(id).unwrap().to_string(), "00:A7:60:50:75:04");
+
+        let service = "Bluetooth#BluetoothC8:6E:08:73:24:85-e8:f7:91:2e:cc:36#RFCOMM:00000000:{00001105-0000-1000-8000-00805f9b34fb}";
+        assert_eq!(parse_mac_from_id(service).unwrap().to_string(), "E8:F7:91:2E:CC:36");
+    }
+
+    #[test]
+    fn local_only_or_malformed_ids_do_not_yield_a_peer() {
+        assert!(parse_mac_from_id("Bluetooth#BluetoothC8:6E:08:73:24:85").is_none());
+        assert!(parse_mac_from_id("Bluetooth#BluetoothC8:6E:08:73:24:85-9F3C0E2A").is_none());
+        assert!(parse_mac_from_id("Bluetooth#BluetoothC8:6E:08:73:24:85-00:A7:60:50:75:04x").is_none());
+        assert!(parse_mac_from_id("").is_none());
     }
 
     #[test]
@@ -618,6 +630,8 @@ mod tests {
             ASSISTANT_UUID
         );
         let device = DeviceId::parse("AA:BB:CC:DD:EE:FF").unwrap();
-        assert_eq!(address_to_u64(&device), 0x0000_FFEE_DDCC_BBAA);
+        assert_eq!(address_to_u64(&device), 0x0000_AABB_CCDD_EEFF);
+        let paired = DeviceId::parse("00:A7:60:50:75:04").unwrap();
+        assert_eq!(address_to_u64(&paired), 0x0000_00A7_6050_7504);
     }
 }
