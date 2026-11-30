@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use bt_core::{BtError, BtErrorKind, Channel, DeviceId, ProtectionLevel};
 use windows::core::{Ref, GUID, HSTRING};
-use windows::Devices::Bluetooth::BluetoothDevice;
 use windows::Devices::Bluetooth::Rfcomm::{RfcommServiceId, RfcommServiceProvider};
+use windows::Devices::Bluetooth::{BluetoothCacheMode, BluetoothDevice};
 use windows::Devices::Enumeration::{
     DeviceInformation, DeviceInformationUpdate, DevicePairingKinds, DevicePairingRequestedEventArgs,
     DevicePairingResultStatus, DeviceWatcher,
@@ -417,7 +417,7 @@ impl RfcommConnector for WinRtTransport {
         let bluetooth = self.device_for(device)?;
         let service_id = Self::service_id(uuid)?;
         let services = bluetooth
-            .GetRfcommServicesForIdAsync(&service_id)
+            .GetRfcommServicesForIdWithCacheModeAsync(&service_id, BluetoothCacheMode::Uncached)
             .map_err(winrt_error)?
             .join()
             .map_err(winrt_error)?;
@@ -442,7 +442,7 @@ impl RfcommConnector for WinRtTransport {
         let bluetooth = self.device_for(device)?;
         let service_id = Self::service_id(uuid)?;
         let services = bluetooth
-            .GetRfcommServicesForIdAsync(&service_id)
+            .GetRfcommServicesForIdWithCacheModeAsync(&service_id, BluetoothCacheMode::Uncached)
             .map_err(winrt_error)?
             .join()
             .map_err(winrt_error)?;
