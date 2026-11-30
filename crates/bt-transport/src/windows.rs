@@ -2,6 +2,7 @@
 //!
 //! 本轮只能在 Linux 上做 msvc 目标检查，实际蓝牙行为需在 Windows 真机验收。
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -185,6 +186,27 @@ impl WinRtTransport {
         let value = parse_uuid(uuid)?;
         RfcommServiceId::FromUuid(GUID::from_u128(value)).map_err(winrt_error)
     }
+
+    fn paired_device_ids() -> Result<HashSet<DeviceId>, BtError> {
+        let selector = BluetoothDevice::GetDeviceSelectorFromPairingState(true).map_err(winrt_error)?;
+        let found = DeviceInformation::FindAllAsyncAqsFilter(&selector)
+            .map_err(winrt_error)?
+            .join()
+            .map_err(winrt_error)?;
+        let mut ids = HashSet::new();
+        for index in 0..found.Size().unwrap_or(0) {
+            let Ok(info) = found.GetAt(index) else {
+                continue;
+            };
+            let Ok(id) = info.Id() else {
+                continue;
+            };
+            if let Some(device) = parse_mac_from_id(&id.to_string()) {
+                ids.insert(device);
+            }
+        }
+        Ok(ids)
+    }
 }
 
 impl Discovery for WinRtTransport {
@@ -192,13 +214,16 @@ impl Discovery for WinRtTransport {
         self.stop_watcher();
         let devices = self.devices.clone();
         let cancel = Arc::new(AtomicBool::new(false));
+        let paired = Arc::new(Self::paired_device_ids().unwrap_or_default());
         let selector = BluetoothDevice::GetDeviceSelector().map_err(winrt_error)?;
         let watcher = DeviceInformation::CreateWatcherAqsFilter(&selector).map_err(winrt_error)?;
         let added_store = devices.clone();
+        let added_paired = paired.clone();
         let added = watcher
             .Added(&TypedEventHandler::new(move |_sender, info: Ref<DeviceInformation>| {
                 if let Some(info) = info.as_ref() {
-                    if let Some(device) = device_from_information(info) {
+                    if let Some(mut device) = device_from_information(info) {
+                        mark_paired(&mut device, &added_paired);
                         if let Ok(mut devices) = added_store.lock() {
                             upsert_device(&mut devices, device);
                         }
@@ -289,7 +314,12 @@ impl Pairing for WinRtTransport {
             .map_err(winrt_error)?;
         let _ = custom.RemovePairingRequested(requested);
         match result.Status().map_err(winrt_error)? {
-            DevicePairingResultStatus::Paired | DevicePairingResultStatus::AlreadyPaired => Ok(()),
+            DevicePairingResultStatus::Paired | DevicePairingResultStatus::AlreadyPaired => {
+                if let Ok(mut devices) = self.devices.lock() {
+                    set_device_paired(&mut devices, *device, true);
+                }
+                Ok(())
+            }
             other => Err(BtError::new(
                 BtErrorKind::Permission,
                 format!("WinRT 配对未成功：{other:?}"),
@@ -311,6 +341,9 @@ impl Pairing for WinRtTransport {
             .map_err(winrt_error)?
             .join()
             .map_err(winrt_error)?;
+        if let Ok(mut devices) = self.devices.lock() {
+            set_device_paired(&mut devices, *device, false);
+        }
         Ok(())
     }
 
@@ -547,18 +580,32 @@ fn upsert_device(devices: &mut Vec<DiscoveredDevice>, device: DiscoveredDevice) 
     }
 }
 
-fn parse_mac_from_id(id: &str) -> Option<DeviceId> {
-    let bytes = id.as_bytes();
-    let mut start = None;
-    for index in 0..bytes.len().saturating_sub(17) {
-        let candidate = &id[index..index + 17];
-        if is_mac(candidate) {
-            start = Some(candidate);
-            break;
-        }
+fn mark_paired(device: &mut DiscoveredDevice, paired: &HashSet<DeviceId>) {
+    if paired.contains(&device.id) {
+        device.paired = true;
     }
-    let text = start?;
-    DeviceId::parse(text).ok()
+}
+
+fn set_device_paired(devices: &mut [DiscoveredDevice], id: DeviceId, paired: bool) {
+    if let Some(device) = devices.iter_mut().find(|device| device.id == id) {
+        device.paired = paired;
+    }
+}
+
+fn parse_mac_from_id(id: &str) -> Option<DeviceId> {
+    let (_, remote) = id.split_once('-')?;
+    let candidate = remote.get(..17)?;
+    if !is_mac(candidate) {
+        return None;
+    }
+    let terminated = match remote.as_bytes().get(17) {
+        None => true,
+        Some(byte) => *byte == b'#',
+    };
+    if !terminated {
+        return None;
+    }
+    DeviceId::parse(candidate).ok()
 }
 
 fn is_mac(text: &str) -> bool {
@@ -580,7 +627,7 @@ fn is_mac(text: &str) -> bool {
 
 fn address_to_u64(device: &DeviceId) -> u64 {
     let bytes = device.as_bytes();
-    u64::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], 0, 0])
+    u64::from_be_bytes([0, 0, bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]])
 }
 
 fn parse_uuid(text: &str) -> Result<u128, BtError> {
@@ -604,10 +651,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mac_is_parsed_from_winrt_id() {
-        let id = parse_mac_from_id("Bluetooth#BluetoothAA:BB:CC:DD:EE:FF-9F3C0E2A").unwrap();
-        assert_eq!(id.to_string(), "AA:BB:CC:DD:EE:FF");
-        assert!(parse_mac_from_id("Bluetooth#BluetoothNoMac").is_none());
+    fn remote_mac_is_parsed_from_winrt_id() {
+        let id = "Bluetooth#BluetoothC8:6E:08:73:24:85-00:A7:60:50:75:04";
+        assert_eq!(parse_mac_from_id(id).unwrap().to_string(), "00:A7:60:50:75:04");
+
+        let service = "Bluetooth#BluetoothC8:6E:08:73:24:85-e8:f7:91:2e:cc:36#RFCOMM:00000000:{00001105-0000-1000-8000-00805f9b34fb}";
+        assert_eq!(parse_mac_from_id(service).unwrap().to_string(), "E8:F7:91:2E:CC:36");
+    }
+
+    #[test]
+    fn local_only_or_malformed_ids_do_not_yield_a_peer() {
+        assert!(parse_mac_from_id("Bluetooth#BluetoothC8:6E:08:73:24:85").is_none());
+        assert!(parse_mac_from_id("Bluetooth#BluetoothC8:6E:08:73:24:85-9F3C0E2A").is_none());
+        assert!(parse_mac_from_id("Bluetooth#BluetoothC8:6E:08:73:24:85-00:A7:60:50:75:04x").is_none());
+        assert!(parse_mac_from_id("").is_none());
+    }
+
+    #[test]
+    fn known_paired_ids_override_aep_pairing_state() {
+        let known = DeviceId::parse("00:A7:60:50:75:04").unwrap();
+        let paired = HashSet::from([known]);
+        let mut device = DiscoveredDevice {
+            id: known,
+            name: "PC-01952".to_string(),
+            rssi: None,
+            paired: false,
+            connected: false,
+            channels: vec![Channel::Opp],
+        };
+        mark_paired(&mut device, &paired);
+        assert!(device.paired);
+
+        let mut other = DiscoveredDevice {
+            id: DeviceId::parse("F1:6F:80:82:1F:3B").unwrap(),
+            name: "XISEM-AVA2 Pro".to_string(),
+            rssi: None,
+            paired: false,
+            connected: false,
+            channels: vec![Channel::Opp],
+        };
+        mark_paired(&mut other, &paired);
+        assert!(!other.paired);
+    }
+
+    #[test]
+    fn pairing_updates_cached_device_state() {
+        let id = DeviceId::parse("00:A7:60:50:75:04").unwrap();
+        let mut devices = vec![DiscoveredDevice {
+            id,
+            name: "PC-01952".to_string(),
+            rssi: None,
+            paired: false,
+            connected: false,
+            channels: vec![Channel::Opp],
+        }];
+        set_device_paired(&mut devices, id, true);
+        assert!(devices[0].paired);
+        set_device_paired(&mut devices, id, false);
+        assert!(!devices[0].paired);
     }
 
     #[test]
@@ -618,6 +719,8 @@ mod tests {
             ASSISTANT_UUID
         );
         let device = DeviceId::parse("AA:BB:CC:DD:EE:FF").unwrap();
-        assert_eq!(address_to_u64(&device), 0x0000_FFEE_DDCC_BBAA);
+        assert_eq!(address_to_u64(&device), 0x0000_AABB_CCDD_EEFF);
+        let paired = DeviceId::parse("00:A7:60:50:75:04").unwrap();
+        assert_eq!(address_to_u64(&paired), 0x0000_00A7_6050_7504);
     }
 }

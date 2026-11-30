@@ -1,5 +1,12 @@
 # 变更记录
 
+## 2.0.2 2026-11-30
+
+### 修复
+
+- Windows 配对超时：`DeviceInformation.Id` 的首个 MAC 是本机适配器地址，改为解析 `-` 之后的远端 MAC；`BluetoothAddress` 改用大端 48 位值，避免地址字节反转。
+- 扫描配对状态：扫描开始时枚举系统已配对设备，修正 AEP 的 `Pairing.IsPaired` 误报；已配对设备不再显示未配对，`--paired-only` 可正确过滤。
+
 ## 2.0.1 2026-11-28
 
 修复 Windows 真机反馈的四个缺陷。
