@@ -1,6 +1,6 @@
 //! UiState 的动作方法：所有后端调用集中在此，页面只负责布局与触发。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use bt_api::{ConfigPatch, ExportFormat, JobState, ReceiveOptions, SendItem};
 use bt_core::{BtError, BtErrorKind, DeviceId, Record, SendSource};
@@ -13,17 +13,64 @@ enum ClipboardPayload {
     File { path: PathBuf, display_name: String },
 }
 
+fn ensure_temp_dir() -> Result<PathBuf, BtError> {
+    let dir = temp_dir();
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
+}
+
+#[cfg(unix)]
+fn secure_private_file(path: &Path) -> Result<(), BtError> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn secure_private_file(_path: &Path) -> Result<(), BtError> {
+    Ok(())
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), BtError> {
+    std::fs::write(path, bytes)?;
+    secure_private_file(path)
+}
+
+fn retained_temp_paths(jobs: &[bt_api::JobSnapshot], temp_files: &[PathBuf]) -> Vec<PathBuf> {
+    jobs.iter()
+        .filter(|job| !job.state.is_terminal() || job.resumable)
+        .filter_map(|job| match &job.item.source {
+            SendSource::File(path) if temp_files.contains(path) => Some(path.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn collect_clipboard_payload(clipboard: &dyn bt_platform::Clipboard) -> Result<Option<ClipboardPayload>, BtError> {
-    let paths = clipboard.get_paths().unwrap_or_default();
+    let paths = match clipboard.get_paths() {
+        Ok(paths) => paths,
+        Err(error) if error.kind() == BtErrorKind::Unsupported => Vec::new(),
+        Err(error) => return Err(error),
+    };
     if !paths.is_empty() {
         return Ok(Some(ClipboardPayload::Paths(paths)));
     }
-    if let Ok(Some(image)) = clipboard.get_image() {
-        let dir = temp_dir();
-        std::fs::create_dir_all(&dir).map_err(BtError::from)?;
+    let image = match clipboard.get_image() {
+        Ok(image) => image,
+        Err(error) if error.kind() == BtErrorKind::Unsupported => None,
+        Err(error) => return Err(error),
+    };
+    if let Some(image) = image {
+        let dir = ensure_temp_dir()?;
         let name = format!("剪贴板图片-{}.png", now_stamp());
         let path = dir.join(&name);
         bt_platform::clipboard::save_png(&path, &image)?;
+        secure_private_file(&path)?;
         return Ok(Some(ClipboardPayload::File {
             path,
             display_name: name,
@@ -31,11 +78,10 @@ fn collect_clipboard_payload(clipboard: &dyn bt_platform::Clipboard) -> Result<O
     }
     if let Some(text) = clipboard.get_text()? {
         if !text.trim().is_empty() {
-            let dir = temp_dir();
-            std::fs::create_dir_all(&dir).map_err(BtError::from)?;
+            let dir = ensure_temp_dir()?;
             let name = format!("剪贴板文本-{}.txt", now_stamp());
             let path = dir.join(&name);
-            std::fs::write(&path, text.as_bytes()).map_err(BtError::from)?;
+            write_private_file(&path, text.as_bytes())?;
             return Ok(Some(ClipboardPayload::File {
                 path,
                 display_name: name,
@@ -221,14 +267,40 @@ impl UiState {
     }
 
     pub fn remove_send_item(&mut self, index: usize) {
+        let temp_path = self.send.items.get(index).and_then(|item| match &item.source {
+            SendSource::File(path) if is_own_temp_file(path) => Some(path.clone()),
+            _ => None,
+        });
+        if let Some(path) = temp_path {
+            self.discard_temp_file(&path);
+        }
         if index < self.send.items.len() {
             self.send.items.remove(index);
         }
     }
 
     pub fn clear_send_items(&mut self) {
+        let temp_paths: Vec<PathBuf> = self
+            .send
+            .items
+            .iter()
+            .filter_map(|item| match &item.source {
+                SendSource::File(path) if is_own_temp_file(path) => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        for path in temp_paths {
+            self.discard_temp_file(&path);
+        }
         self.send.items.clear();
         self.send.warnings.clear();
+    }
+
+    fn discard_temp_file(&mut self, path: &Path) {
+        if is_own_temp_file(path) {
+            let _ = std::fs::remove_file(path);
+        }
+        self.temp_files.retain(|entry| entry != path);
     }
 
     pub fn choose_send_files(&mut self) {
@@ -344,11 +416,14 @@ impl UiState {
     }
 
     fn zip_wire_name(name: &str) -> String {
-        let mut name = bt_core::paths::sanitize_file_name(name);
-        if !name.to_ascii_lowercase().ends_with(".zip") {
-            name.push_str(".zip");
+        let name = bt_core::paths::sanitize_file_name(name);
+        if name.to_ascii_lowercase().ends_with(".zip") {
+            return name;
         }
-        name
+        let limit = bt_core::paths::MAX_FILE_NAME_CHARS.saturating_sub(4);
+        let mut stem: String = name.chars().take(limit).collect();
+        stem.push_str(".zip");
+        stem
     }
 
     pub fn send_pending(&mut self) {
@@ -974,20 +1049,25 @@ impl UiState {
     }
 
     pub fn cleanup_temp_files(&mut self) {
+        // 可续传任务仍引用这些临时载荷，退出时保留。
+        let retained = retained_temp_paths(&self.jobs, &self.temp_files);
         for path in self.temp_files.drain(..) {
+            if retained.contains(&path) {
+                continue;
+            }
             if is_own_temp_file(&path) {
                 let _ = std::fs::remove_file(path);
             }
         }
         let dir = temp_dir();
         if dir.starts_with(std::env::temp_dir()) {
-            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir(&dir);
         }
     }
 }
 
 pub fn temp_dir() -> PathBuf {
-    std::env::temp_dir().join(format!("bluetooth-transfer-{}", std::process::id()))
+    bt_core::paths::app_temp_dir()
 }
 
 pub(super) fn is_own_temp_file(path: &std::path::Path) -> bool {
@@ -1080,6 +1160,13 @@ mod tests {
     }
 
     #[test]
+    fn zip_wire_name_reserves_suffix_for_long_names() {
+        let name = UiState::zip_wire_name(&"a".repeat(bt_core::paths::MAX_FILE_NAME_CHARS));
+        assert!(name.ends_with(".zip"));
+        assert_eq!(name.chars().count(), bt_core::paths::MAX_FILE_NAME_CHARS);
+    }
+
+    #[test]
     fn clipboard_paths_take_priority() {
         let paths = vec![PathBuf::from("a/b.txt")];
         let clipboard = FakeClipboard {
@@ -1135,5 +1222,76 @@ mod tests {
             image: None,
         };
         assert!(collect_clipboard_payload(&clipboard).unwrap().is_none());
+    }
+
+    struct ErrorClipboard;
+
+    impl Clipboard for ErrorClipboard {
+        fn set(&self, _content: ClipboardContent) -> Result<(), BtError> {
+            Ok(())
+        }
+
+        fn get_text(&self) -> Result<Option<String>, BtError> {
+            Ok(None)
+        }
+
+        fn get_image(&self) -> Result<Option<ClipboardImage>, BtError> {
+            Ok(None)
+        }
+
+        fn get_paths(&self) -> Result<Vec<PathBuf>, BtError> {
+            Err(BtError::new(BtErrorKind::Io, "读取剪贴板失败"))
+        }
+    }
+
+    #[test]
+    fn clipboard_io_error_is_reported() {
+        assert!(collect_clipboard_payload(&ErrorClipboard).is_err());
+    }
+
+    fn job_snapshot(state: JobState, resumable: bool, path: &Path) -> bt_api::JobSnapshot {
+        bt_api::JobSnapshot {
+            id: bt_api::JobId(1),
+            device_id: DeviceId::parse("AA:BB:CC:00:11:22").unwrap(),
+            device_name: "Peer".into(),
+            item: SendItem::from_source(SendSource::File(path.to_path_buf())),
+            channel: bt_core::Channel::Opp,
+            state,
+            bytes_sent: 0,
+            total_bytes: 0,
+            bps: 0,
+            eta_seconds: None,
+            attempts: 1,
+            error: None,
+            resumable,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn resumable_jobs_keep_temporary_payloads() {
+        let dir = ensure_temp_dir().unwrap();
+        let path = dir.join(format!("retain-{}.txt", now_stamp()));
+        write_private_file(&path, b"x").unwrap();
+        let temp_files = vec![path.clone()];
+
+        assert!(retained_temp_paths(&[job_snapshot(JobState::Paused, false, &path)], &temp_files).contains(&path));
+        assert!(!retained_temp_paths(&[job_snapshot(JobState::Completed, false, &path)], &temp_files).contains(&path));
+        assert!(retained_temp_paths(&[job_snapshot(JobState::Failed, true, &path)], &temp_files).contains(&path));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = ensure_temp_dir().unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        let path = dir.join(format!("perm-{}.txt", now_stamp()));
+        write_private_file(&path, b"x").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_file(path);
     }
 }

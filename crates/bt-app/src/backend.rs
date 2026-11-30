@@ -1234,6 +1234,10 @@ fn source_size(item: &SendItem) -> u64 {
     }
 }
 
+fn is_app_temp_source(path: &Path) -> bool {
+    path.starts_with(bt_core::paths::app_temp_dir())
+}
+
 fn send_record(job: &JobSnapshot) -> Record {
     let mut record = Record::running(
         Direction::Send,
@@ -1249,7 +1253,9 @@ fn send_record(job: &JobSnapshot) -> Record {
     record.resumable = job.resumable;
     match &job.item.source {
         bt_core::SendSource::File(path) | bt_core::SendSource::Folder(path) => {
-            record.path = Some(path.clone());
+            if !is_app_temp_source(path) {
+                record.path = Some(path.clone());
+            }
         }
         bt_core::SendSource::Files(paths) => {
             record.path = paths.first().cloned();
