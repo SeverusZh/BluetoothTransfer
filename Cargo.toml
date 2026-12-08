@@ -3,20 +3,20 @@ resolver = "2"
 members = ["crates/*", "xtask"]
 
 [workspace.package]
-version = "2.0.6"
+version = "2.0.7"
 edition = "2021"
 license = "MIT"
 rust-version = "1.95"
 
 [workspace.dependencies]
-bt-core = { path = "crates/bt-core", version = "2.0.6" }
-bt-api = { path = "crates/bt-api", version = "2.0.6" }
-bt-transport = { path = "crates/bt-transport", version = "2.0.6" }
-bt-store = { path = "crates/bt-store", version = "2.0.6" }
-bt-engine = { path = "crates/bt-engine", version = "2.0.6" }
-bt-app = { path = "crates/bt-app", version = "2.0.6" }
-bt-platform = { path = "crates/bt-platform", version = "2.0.6" }
-bt-gui = { path = "crates/bt-gui", version = "2.0.6" }
+bt-core = { path = "crates/bt-core", version = "2.0.7" }
+bt-api = { path = "crates/bt-api", version = "2.0.7" }
+bt-transport = { path = "crates/bt-transport", version = "2.0.7" }
+bt-store = { path = "crates/bt-store", version = "2.0.7" }
+bt-engine = { path = "crates/bt-engine", version = "2.0.7" }
+bt-app = { path = "crates/bt-app", version = "2.0.7" }
+bt-platform = { path = "crates/bt-platform", version = "2.0.7" }
+bt-gui = { path = "crates/bt-gui", version = "2.0.7" }
 
 [profile.release]
 opt-level = "z"
