@@ -578,7 +578,7 @@ impl UiState {
         }
     }
 
-    /// 只移除终态任务，正在运行与暂停的任务保留；失败逐条聚合后提示。
+    /// 只移除终态任务，正在运行与暂停的任务保留；后端已不存在的任务视为已清除，失败逐条聚合后提示。
     pub fn clear_finished_jobs(&mut self) {
         let finished: Vec<JobId> = self
             .jobs
@@ -593,13 +593,18 @@ impl UiState {
         let mut removed = 0usize;
         let mut failures = Vec::new();
         for id in finished {
-            match self.backend.remove_job(id) {
-                Ok(()) => {
-                    self.jobs.retain(|job| job.id != id);
-                    self.settle_zip_payload(id);
-                    removed += 1;
+            let cleared = match self.backend.remove_job(id) {
+                Ok(()) => true,
+                Err(error) if error.kind() == BtErrorKind::NotFound => true,
+                Err(error) => {
+                    failures.push(format!("{}：{}", id.0, error.message()));
+                    false
                 }
-                Err(error) => failures.push(format!("{}：{}", id.0, error.message())),
+            };
+            if cleared {
+                self.jobs.retain(|job| job.id != id);
+                self.settle_zip_payload(id);
+                removed += 1;
             }
         }
         if failures.is_empty() {
@@ -1414,6 +1419,39 @@ mod tests {
 
     #[test]
     fn clear_finished_jobs_keeps_removal_failures_and_aggregates_them() {
+        let device = DeviceId::parse("AA:BB:CC:DD:EE:02").unwrap();
+        let backend = Arc::new(bt_api::MockBackend::new(vec![bt_api::Device::new(device, "Peer")]));
+        let items = vec![
+            SendItem::from_source(SendSource::Text("一".to_string())),
+            SendItem::from_source(SendSource::Text("二".to_string())),
+        ];
+        let ids = backend.enqueue(&device, items, None).expect("入队成功");
+        backend.pause_job(ids[1]).expect("任务应可暂停");
+        let config = backend.config();
+        let mut state = UiState::new(backend.clone(), None, None, config, bt_platform::SendRequest::default());
+        state
+            .jobs
+            .iter_mut()
+            .find(|job| job.id == ids[1])
+            .expect("任务快照存在")
+            .state = JobState::Completed;
+
+        state.clear_finished_jobs();
+
+        assert_eq!(state.jobs.len(), 1, "后端拒绝移除的任务应保留");
+        assert_eq!(state.jobs[0].id, ids[1]);
+        assert_eq!(backend.jobs().len(), 1, "被拒绝的任务应留在后端");
+        let notice = state.notice.as_ref().expect("移除失败应有提示");
+        assert!(
+            notice.text.contains("已移除 1 个已结束任务，1 个移除失败"),
+            "{}",
+            notice.text
+        );
+        assert!(notice.text.contains(&ids[1].0.to_string()), "{}", notice.text);
+    }
+
+    #[test]
+    fn clear_finished_jobs_treats_missing_backend_job_as_removed() {
         let (mut state, _) = headless_state();
         let mut orphan = job_snapshot(JobState::Completed, false, Path::new("/tmp/孤儿.bin"));
         orphan.id = bt_api::JobId(42);
@@ -1421,10 +1459,34 @@ mod tests {
 
         state.clear_finished_jobs();
 
-        assert_eq!(state.jobs.len(), 1, "后端移除失败的任务应保留");
-        let notice = state.notice.as_ref().expect("移除失败应有提示");
-        assert!(notice.text.contains("移除失败"), "{}", notice.text);
-        assert!(notice.text.contains("42"));
+        assert!(state.jobs.is_empty(), "后端已不存在的终态任务应从界面移除");
+        let notice = state.notice.as_ref().expect("清空后应有提示");
+        assert!(notice.text.contains("已移除 1 个已结束任务"), "{}", notice.text);
+        assert!(!notice.text.contains("失败"), "{}", notice.text);
+    }
+
+    #[test]
+    fn clear_finished_jobs_is_idempotent() {
+        let device = DeviceId::parse("AA:BB:CC:DD:EE:03").unwrap();
+        let backend = Arc::new(bt_api::MockBackend::new(vec![bt_api::Device::new(device, "Peer")]));
+        let items = vec![SendItem::from_source(SendSource::Text("一".to_string()))];
+        backend.enqueue(&device, items, None).expect("入队成功");
+        let config = backend.config();
+        let mut state = UiState::new(backend.clone(), None, None, config, bt_platform::SendRequest::default());
+
+        state.clear_finished_jobs();
+        assert!(state.jobs.is_empty());
+        assert!(backend.jobs().is_empty());
+        let calls = backend.take_calls();
+        assert!(calls.iter().any(|call| call.method() == "remove_job"));
+
+        state.clear_finished_jobs();
+
+        assert!(state.jobs.is_empty(), "重复清空不应改变界面");
+        assert!(backend.jobs().is_empty(), "重复清空不应再次调用后端移除");
+        assert!(!backend.has_call("remove_job"), "重复清空不应再次调用后端移除");
+        let notice = state.notice.as_ref().expect("重复清空应有提示");
+        assert!(notice.text.contains("没有已结束的任务可清空"), "{}", notice.text);
     }
 
     #[test]

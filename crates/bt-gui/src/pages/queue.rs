@@ -28,7 +28,7 @@ pub fn show(state: &mut UiState, ui: &mut egui::Ui) {
         let response = ui
             .add_enabled(finished > 0, egui::Button::new("清空已完成"))
             .on_disabled_hover_text("没有已结束的任务")
-            .on_hover_text("只移除成功、失败与已取消的任务，正在传输与已暂停的任务保留");
+            .on_hover_text("只移除成功、失败与已取消的任务，正在传输、排队中与已暂停的任务保留");
         record_control(ui.ctx(), "queue-clear-finished", "清空已完成", response.enabled());
         if response.clicked() {
             state.queue_clear_confirm = true;
@@ -55,7 +55,7 @@ fn clear_finished_modal(state: &mut UiState, ui: &mut egui::Ui) {
         ui.label(RichText::new("清空已完成任务").strong());
         ui.add_space(6.0);
         ui.label(format!(
-            "将移除 {finished} 个已结束任务；正在传输与已暂停的任务保留，此操作不可撤销。"
+            "将移除 {finished} 个已结束任务；正在传输、排队中与已暂停的任务保留，此操作不可撤销。"
         ));
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -69,7 +69,7 @@ fn clear_finished_modal(state: &mut UiState, ui: &mut egui::Ui) {
     if confirm {
         state.queue_clear_confirm = false;
         state.clear_finished_jobs();
-    } else if cancel {
+    } else if cancel || response.should_close() {
         state.queue_clear_confirm = false;
     }
 }

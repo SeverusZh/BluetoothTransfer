@@ -178,6 +178,16 @@ mod tests {
         egui::Event::PointerMoved(egui::pos2(VIEWPORT[0] / 2.0, VIEWPORT[1] / 2.0))
     }
 
+    fn key_event(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
     fn seeded_state() -> UiState {
         let backend = Arc::new(MockBackend::default());
         let config = backend.config();
@@ -385,5 +395,27 @@ mod tests {
             "内存日志为空时清屏按钮应禁用"
         );
         let _ = time;
+    }
+
+    #[test]
+    fn queue_clear_modal_escape_cancels_without_clearing() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx);
+        let mut state = seeded_state();
+        state.jobs[0].state = JobState::Completed;
+        state.queue_clear_confirm = true;
+        let time = settle(&ctx, &mut state, Page::Queue, 0.0);
+        assert!(state.queue_clear_confirm, "无输入时确认弹窗应保持打开");
+
+        render(
+            &mut state,
+            Page::Queue,
+            &ctx,
+            frame_input(time, vec![key_event(egui::Key::Escape)]),
+        );
+
+        assert!(!state.queue_clear_confirm, "Esc 应关闭清空确认弹窗");
+        assert_eq!(state.jobs.len(), 6, "Esc 关闭弹窗不得移除任何任务");
+        assert_eq!(state.jobs[0].state, JobState::Completed);
     }
 }
