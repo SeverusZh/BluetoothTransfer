@@ -82,11 +82,12 @@ CLI e2e 用例位于 `crates/bt-cli/tests/e2e.rs` 与 `crates/bt-cli/tests/pair_
 
 | 编号 | 功能 | 验证方法 | 状态 |
 | --- | --- | --- | --- |
-| CFG-01 | 12 项配置查看与修改 | `bt config list/get/set`；e2e `config_flow_reports_effective_values` | 契约已验证 |
+| CFG-01 | 14 项配置查看与修改 | `bt config list/get/set`；e2e `config_flow_reports_effective_values` | 契约已验证 |
 | CFG-02 | 越界值归一化 | `config set opp_chunk_size 999999` 后实际值 65023 | 已验证 |
 | CFG-03 | OPP 认证密码只从 stdin/TTY 读取且不回显 | e2e `password_never_appears_in_argv_like_output_or_json` | 已验证 |
 | CFG-04 | 密码不进配置文件 | 真实后端设置密码后检查：`auth.token` 权限 0600、`config.toml` 不含密码 | 已验证（2026-11-27 本机） |
 | CFG-05 | 设置持久化 | 真实后端 `config set mode opp` 后新进程 `config get mode` 返回 opp，配置文件只含非默认值 | 已验证 |
+| CFG-06 | 行为设置：开机自启、完成通知、关闭时最小化到托盘 | GUI 设置页行为分组与 `bt config set notify_enabled/close_to_tray`；GUI 单元测试与 selftest 校验两个开关渲染、保存后立即生效与恢复默认值 | 渲染、保存与默认值已验证；系统通知实际弹出与关闭窗口托盘行为待真机验证 |
 | DAT-01 | 迁移旧 .NET 数据 | `bt migrate [--from DIR] --json`；e2e `migrate_reports_warnings_for_missing_legacy_root`；真实后端空目录返回 0 与警告，缺失目录返回 5 与可操作提示 | 部分验证：空/缺失目录已验证；带旧数据的真实迁移未验证（无旧数据样本） |
 | DAT-02 | 日志落盘与级别 | bt-gui LogStore 单元测试与 GUI selftest；CLI 日志走 stderr | 日志落盘已验证；CLI 不污染 --json |
 
@@ -99,10 +100,11 @@ CLI e2e 用例位于 `crates/bt-cli/tests/e2e.rs` 与 `crates/bt-cli/tests/pair_
 | SYS-03 | 托盘、通知、通知点击 | bt-platform 托盘与通知单元测试 | 调用路径已验证；无托盘宿主与通知守护进程，未验证实际显示 |
 | SYS-04 | Windows 资源管理器集成 | NSIS 脚本静态检查 | 脚本覆盖注册表项；无 Windows 运行环境，未验证 |
 | SYS-05 | Linux 桌面集成 | .desktop、AppRun 与打包脚本静态检查 | 文件存在且脚本可重复执行；未在桌面环境验证 |
-| SYS-06 | GUI 页面与交互 | 设备、发送、队列、接收、记录、日志、设置 | 页面状态与动作已接线；无显示环境未验证真实交互 |
-| SYS-07 | GUI selftest | `cargo run -p bt-gui -- --selftest` | 已验证：16 项检查退出 0；环境不满足项以 skipped 标记，不计入失败 |
+| SYS-06 | GUI 页面与交互 | 设备、发送、队列、接收、记录、日志、设置；接收清空列表、队列清空已完成、日志清屏 | 页面状态与动作已接线；无头测试覆盖三个清空按钮的渲染与空列表禁用态，无显示环境未验证真实交互 |
+| SYS-07 | GUI selftest | `cargo run -p bt-gui -- --selftest` | 已验证：17 项检查退出 0；环境不满足项以 skipped 标记，不计入失败 |
 | SYS-08 | Windows 安装器 | NSIS 构建与安装/卸载/升级 | CI 已生成安装器并通过 PE 与 15 MB 断言；未在 Windows 安装/卸载/升级 |
 | SYS-09 | GitHub Actions 发布 | `ci.yml` 在 GitHub 实际运行 | v2.0.1 由 `main` 自动发布；幂等重跑输出 notice 并跳过，未重复上传资产 |
+| SYS-10 | 三处清空能力 | GUI 单元测试断言接收列表、终态任务与内存日志清空；无头渲染测试断言按钮可用与空列表禁用 | 动作与渲染已验证；真实窗口交互未验证 |
 
 ## CLI 契约专项
 

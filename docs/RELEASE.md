@@ -128,6 +128,7 @@ NSIS 安装器：
 - 默认安装主程序、开始菜单快捷方式与卸载项；升级安装只覆盖程序文件，不触碰 `%LOCALAPPDATA%\BlueToothTransfer` 与 `%APPDATA%\BlueToothTransfer` 中的配置、记录和日志。
 - 可选组件：
   - 资源管理器右键菜单：写 `HKCU\Software\Classes` 下本应用的 5 个静态 Verb（文件、文件夹、文件夹背景、驱动器、`.txt` 文本），并创建 `%APPDATA%\Microsoft\Windows\SendTo\蓝牙传输.lnk`。Windows 11 需在「显示更多选项」中查看。
+  - 右键菜单多选：文件、文件夹、文件夹背景与驱动器 4 个发送 Verb 的 `MultiSelectModel` 为 `Player`，框选多个项目后菜单项保持显示；Explorer 对每个选中项各启动一次进程，单实例收件箱在 400ms 去抖窗口内合并成一次发送。静态 Verb 的 `Player` 模型最多接受 100 项选中，超过后 Explorer 不显示该菜单项；收件箱同样最多合并 100 项，超出部分丢弃并在界面提示。`.txt` 文本 Verb 保持 `Single`，只处理单个文件。
   - 开机自启：写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `BluetoothTransfer` 值，带 `--minimized`。
 - 卸载：删除开始菜单快捷方式、SendTo 快捷方式、本应用的 Verb 键、卸载项与 Run 值；询问是否同时删除用户数据，选择否时保留数据。
 - 重复执行：安装器使用覆盖写入并先删除旧 `uninstall.exe`；重复安装不会累积菜单项或注册表项，卸载后再次安装可恢复。
@@ -186,14 +187,14 @@ v2.0.1 发布产物：
 - `cargo build --workspace --release` 通过，记录 cli-only、GUI 与完整 bt 的体积。
 - `cargo fmt -p bt-platform -p bt-gui --check` 通过。
 - `cargo clippy -p bt-platform -p bt-gui --all-targets -- -D warnings` 通过。
-- `cargo test -p bt-platform -p bt-gui` 通过：bt-platform 22 项（另有 1 项需要桌面会话 D-Bus 的 ignored）、bt-gui 17 项单元测试（含设置页滚轮与全部页面滚动度量、内嵌图标解码、自检报告落盘）加 2 项载荷生命周期集成测试。
-- `cargo run -p bt-gui -- --selftest --report /tmp/bt-gui-report.json` 退出 0，生成含 16 项检查的合法 JSON；Linux 下不传 `--report` 时行为与之前一致，只写标准输出。
+- `cargo test --workspace` 通过：bt-platform 22 项（另有 1 项需要桌面会话 D-Bus 的 ignored）、bt-gui 38 项单元测试（含三处清空、设置页行为开关、设置页滚轮与全部页面滚动度量、内嵌图标解码、自检报告落盘）加 2 项载荷生命周期集成测试。
+- `cargo run -p bt-gui -- --selftest --report /tmp/bt-gui-report.json` 退出 0，生成含 17 项检查的合法 JSON；Linux 下不传 `--report` 时行为与之前一致，只写标准输出。
 - `cargo check -p bt-transport -p bt-platform -p bt-engine --target x86_64-pc-windows-msvc` 通过；`cargo check -p bt-gui --target x86_64-pc-windows-msvc` 仍被依赖 `libsqlite3-sys` 的 C 构建脚本阻断，缺少 MSVC `lib.exe`。
 - `python3 packaging/windows/check-nsi-encoding.py` 通过；复制一份无 BOM 的样本到临时目录后脚本按预期退出 1。
 - `python3 packaging/windows/verify-pe.py` 对合成的 GUI 与控制台 PE 样本校验通过；对本机 ELF 二进制按预期报「缺少 MZ 头，不是 PE 文件」并以非 0 退出。
 - `.github/workflows/ci.yml` 经 PyYAML 解析通过；`packaging/release-notes.py --version 2.0.1` 抽取到 CHANGELOG 对应段落，缺失版本按设计以退出码 3 结束。
 - `packaging/windows/build-installer.py` 在 PATH 无 `makensis` 时按预期退出 2；指定 `target/t3/nsis` 副本时可编译安装器并读回中文。
-- `cargo run -p bt-gui -- --selftest` 在无显示环境退出 0，16 项检查覆盖 7 个页面、配对对话框、PIN 回填、GUI zip 入队与清理、后端 mock 事件、收件箱往返、zip 往返与日志落盘；并行与重复执行的自检用例连续 5 轮通过。
+- `cargo run -p bt-gui -- --selftest` 在无显示环境退出 0，17 项检查覆盖 7 个页面、设置页行为分组、配对对话框、PIN 回填、GUI zip 入队与清理、后端 mock 事件、收件箱往返、zip 往返与日志落盘；并行与重复执行的自检用例连续 5 轮通过。
 - `cargo check -p bt-platform --target x86_64-pc-windows-msvc` 通过。
 - `cargo build -p bt-gui --release` 与 `cargo build -p bt-cli --no-default-features --release` 通过并记录体积。
 - Linux 托盘：在会话 D-Bus 上启动并持有 `org.kde.StatusNotifierItem` 名称；本机没有托盘宿主面板，图标未实际显示。
@@ -204,7 +205,7 @@ v2.0.1 发布产物：
 
 未验证（环境缺失，不伪造结论）：
 
-- Windows 真机上的安装、升级、静默安装、卸载、右键菜单、SendTo、开机自启与托盘显示。
+- Windows 真机上的安装、升级、静默安装、卸载、右键菜单、多选合并、SendTo、开机自启与托盘显示。新增的 Windows Shell 注册表测试与 NSIS 交叉校验测试只在 CI 的 windows-latest 质量作业编译执行，本机 Linux 未运行。
 - Windows GUI 运行与 Windows 通知；本机 `cargo check -p bt-gui --target x86_64-pc-windows-msvc` 被依赖 `libsqlite3-sys` 的 C 构建脚本阻断：缺少 MSVC `lib.exe`，不是 GUI 代码类型错误。bt-platform 的 Windows 目标检查已通过。
 - 真实蓝牙设备发现、配对、OPP/助手通道传输与接收；本机无蓝牙硬件与 BlueZ 服务。
 - 真实窗口渲染：本机只验证无窗口 `--selftest`；尝试启动窗口进程时事件循环持续到超时，但 EGL 驱动告警且无人眼观察，不作为窗口可用结论。

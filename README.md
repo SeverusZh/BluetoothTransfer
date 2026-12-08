@@ -135,11 +135,11 @@ bt records list --direction send --limit 5 --json
 | --- | --- |
 | 设备 | 扫描与取消、设备列表、配对与配对口令回填、助手通道三态探测、收藏、别名、打开系统蓝牙设置 |
 | 发送 | 单文件、多文件、文本、文件夹、剪贴板与拖放发起；单文件 zip 选项；通道 auto/assistant/opp；总进度与速率 |
-| 队列 | 逐任务暂停、继续、取消、重试、移除，状态与错误展示 |
-| 接收 | 启停监听、落盘目录、接收前询问与待决询问、进度与完成列表、SHA-256 校验结果 |
+| 队列 | 逐任务暂停、继续、取消、重试、移除，清空已完成任务，状态与错误展示 |
+| 接收 | 启停监听、落盘目录、接收前询问与待决询问、进度与完成列表、清空本会话列表、SHA-256 校验结果 |
 | 记录 | 按方向、通道、状态、设备与关键字筛选，复制、单条删除、清空、CSV 与 JSONL 导出 |
-| 日志 | 最近事件、状态栏提示、日志落盘位置 |
-| 设置 | 12 项普通配置、OPP 认证密码、迁移入口、自检入口 |
+| 日志 | 最近事件、状态栏提示、日志落盘位置、清屏并复位自动滚动 |
+| 设置 | 14 项普通配置（含完成通知、关闭窗口到托盘）、开机自启、OPP 认证密码、迁移入口、自检入口 |
 
 桌面集成：
 
@@ -148,6 +148,8 @@ bt records list --direction send --limit 5 --json
 - Windows 集成：安装器可选写入 5 个资源管理器静态 Verb（文件、文件夹、文件夹背景、驱动器、`.txt`）与 SendTo 快捷方式；Windows 11 需在「显示更多选项」中查看。
 - Linux 集成：安装 `.desktop` 文件与图标；用户级右键菜单与开机自启由设置页写入 `~/.local/share` 与 `~/.config/autostart`。
 - 窗口状态记忆与可选开机自启。
+- 行为设置：传输完成通知与关闭窗口最小化到托盘保存后立即生效；系统托盘不可用时关闭窗口直接退出。
+- 清空操作只影响界面：接收完成列表不清除已保存文件与记录库，内存日志清屏不截断已落盘日志，队列清空仅移除已结束任务且操作前二次确认。
 
 ## 命令行
 
@@ -162,7 +164,7 @@ bt records list --direction send --limit 5 --json
 | `bt recv`、`btrecv` | 接收服务，`--dir`、`--ask`/`--no-ask`、`--once` |
 | `bt records list/delete/clear/stats` | 记录查询、单条删除、清空、统计 |
 | `bt export csv\|jsonl` | 流式导出记录 |
-| `bt config list/get/set` | 读写 12 项配置与 OPP 认证密码 |
+| `bt config list/get/set` | 读写 14 项配置与 OPP 认证密码 |
 | `bt resume list/run/cancel` | 按 BTJ1 journal 查询、恢复与取消待续传发送 |
 | `bt migrate` | 迁移旧 .NET 数据，`--from`、`--dry-run` |
 | `bt selftest` | 无硬件自检 |
@@ -190,7 +192,7 @@ bt records list --direction send --limit 5 --json
 
 ### 密码处理
 
-OPP 认证密码是第 13 项设置，不属于 12 项普通配置：
+OPP 认证密码是第 15 项设置，不属于 14 项普通配置：
 
 ```bash
 printf '%s' "$PASSWORD" | bt config set auth-password
