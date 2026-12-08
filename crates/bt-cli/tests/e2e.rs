@@ -165,6 +165,8 @@ fn usage_errors_exit_2() {
     assert_eq!(code(&run(&env, "bt", &["records", "list", "--peer", "bad"])), 2);
     assert_eq!(code(&run(&env, "bt", &["records", "clear"])), 2);
     assert_eq!(code(&run(&env, "bt", &["config", "set", "mode"])), 2);
+    assert_eq!(code(&run(&env, "bt", &["config", "set", "notify", "maybe"])), 2);
+    assert_eq!(code(&run(&env, "bt", &["config", "set", "close-to-tray", "maybe"])), 2);
     assert_eq!(code(&run(&env, "bt", &["devices", "pair", "bad-address"])), 2);
 }
 
@@ -472,15 +474,33 @@ fn config_flow_reports_effective_values() {
             "config get mode --json",
             "config set opp_chunk_size 999999 --json",
             "config set receive_ask false --json",
+            "config set notify false --json",
+            "config get notify --json",
+            "config set close-to-tray false --json",
+            "config get minimize-to-tray --json",
         ],
     );
     let config = &outputs[0]["config"];
-    assert_eq!(config.as_object().unwrap().len(), 12);
+    assert_eq!(config.as_object().unwrap().len(), 14);
     assert_eq!(config["opp_chunk_size"], 65023);
+    assert_eq!(config["notify_enabled"], true);
+    assert_eq!(config["close_to_tray"], true);
     assert_eq!(outputs[1]["value"], "opp");
     assert_eq!(outputs[2]["value"], "opp");
     assert_eq!(outputs[3]["value"], 65023);
     assert_eq!(outputs[4]["value"], false);
+    assert_eq!(outputs[5]["key"], "notify_enabled");
+    assert_eq!(outputs[5]["value"], false);
+    assert_eq!(outputs[6]["value"], false);
+    assert_eq!(outputs[7]["key"], "close_to_tray");
+    assert_eq!(outputs[7]["value"], false);
+    assert_eq!(outputs[8]["value"], false);
+
+    let human = run(&env, "bt", &["config", "list"]);
+    assert_eq!(code(&human), 0);
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(text.contains("notify_enabled = true"), "{text}");
+    assert!(text.contains("close_to_tray = true"), "{text}");
 }
 
 #[test]

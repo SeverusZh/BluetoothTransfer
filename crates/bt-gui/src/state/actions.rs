@@ -836,20 +836,7 @@ impl UiState {
             self.fail(error);
             return;
         }
-        let patch = ConfigPatch {
-            opp_chunk_size: Some(draft.opp_chunk_size),
-            opp_connect_timeout_s: Some(draft.opp_connect_timeout_s),
-            opp_send_idle_timeout_s: Some(draft.opp_send_idle_timeout_s),
-            opp_retry_count: Some(draft.opp_retry_count),
-            opp_retry_delay_s: Some(draft.opp_retry_delay_s),
-            opp_protection: Some(draft.opp_protection),
-            opp_name_bom: Some(draft.opp_name_bom),
-            assistant_chunk_size: Some(draft.assistant_chunk_size),
-            push_text_file_name: Some(draft.push_text_file_name.clone()),
-            receive_dir: Some(draft.receive_dir.clone()),
-            receive_ask: Some(draft.receive_ask),
-            mode: Some(draft.mode),
-        };
+        let patch = Self::config_patch(&draft);
         let old_dir = self.config.receive_dir.clone();
         let old_ask = self.config.receive_ask;
         match self.backend.update_config(patch) {
@@ -868,6 +855,25 @@ impl UiState {
                 self.succeed("设置已保存");
             }
             Err(error) => self.fail(error),
+        }
+    }
+
+    fn config_patch(draft: &Config) -> ConfigPatch {
+        ConfigPatch {
+            opp_chunk_size: Some(draft.opp_chunk_size),
+            opp_connect_timeout_s: Some(draft.opp_connect_timeout_s),
+            opp_send_idle_timeout_s: Some(draft.opp_send_idle_timeout_s),
+            opp_retry_count: Some(draft.opp_retry_count),
+            opp_retry_delay_s: Some(draft.opp_retry_delay_s),
+            opp_protection: Some(draft.opp_protection),
+            opp_name_bom: Some(draft.opp_name_bom),
+            assistant_chunk_size: Some(draft.assistant_chunk_size),
+            push_text_file_name: Some(draft.push_text_file_name.clone()),
+            receive_dir: Some(draft.receive_dir.clone()),
+            receive_ask: Some(draft.receive_ask),
+            mode: Some(draft.mode),
+            notify_enabled: Some(draft.notify_enabled),
+            close_to_tray: Some(draft.close_to_tray),
         }
     }
 

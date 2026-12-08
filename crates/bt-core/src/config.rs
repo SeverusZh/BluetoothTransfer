@@ -105,8 +105,9 @@ impl FromStr for TransferMode {
 
 /// 持久化配置。
 ///
-/// 共 13 项设置语义：此结构承载其中 12 项；第 13 项 OPP 认证密码不进配置与配置文件，
+/// 共 15 项设置语义：此结构承载其中 14 项；第 15 项 OPP 认证密码不进配置与配置文件，
 /// 由 `bt_api::Backend::set_auth_password` 写入操作系统私密存储或权限受限的独立文件。
+/// 开机自启由平台层注册 OS 级启动项实现，不属于本结构。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     pub opp_chunk_size: u32,
@@ -121,6 +122,16 @@ pub struct Config {
     pub receive_dir: PathBuf,
     pub receive_ask: bool,
     pub mode: TransferMode,
+    /// 传输完成后是否发送系统通知。
+    #[serde(default = "default_true")]
+    pub notify_enabled: bool,
+    /// 关闭窗口时是否最小化到托盘；false 表示关闭即退出。
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Config {
@@ -139,6 +150,8 @@ impl Config {
             receive_dir,
             receive_ask: true,
             mode: TransferMode::Auto,
+            notify_enabled: true,
+            close_to_tray: true,
         }
     }
 
@@ -219,6 +232,21 @@ mod tests {
         assert!(!config.opp_name_bom);
         assert_eq!(config.mode, TransferMode::Auto);
         assert!(config.receive_ask);
+        assert!(config.notify_enabled);
+        assert!(config.close_to_tray);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn new_flags_are_app_level_and_survive_normalize() {
+        let mut config = Config {
+            notify_enabled: false,
+            close_to_tray: false,
+            ..Config::default()
+        };
+        config.normalize();
+        assert!(!config.notify_enabled);
+        assert!(!config.close_to_tray);
         assert!(config.validate().is_ok());
     }
 
