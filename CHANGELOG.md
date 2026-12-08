@@ -7,6 +7,7 @@
 - 接收页、队列页与日志页新增清空操作。
 - Windows 资源管理器右键菜单支持多选文件发送。
 - 设置页新增三个开关。
+- bt-api 契约版本升至 3：Config 与 ConfigPatch 新增 notify_enabled、close_to_tray，旧数据缺键保持默认 true。
 
 ## 2.0.6 2026-11-30
 

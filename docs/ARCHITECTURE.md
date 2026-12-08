@@ -181,7 +181,9 @@ Windows：
 - CI 矩阵覆盖 ubuntu-latest 与 windows-latest，执行格式化、静态检查、测试、发布构建与 GUI 自检。
 - 发布产物：cli-only 压缩包、GUI 单文件可执行、NSIS 安装器、deb 与 AppImage；发布流程只允许在 CI 里执行。
 - CLI 的 --version、GUI 标题版本、安装器脚本与 CI 版本校验都读取同一份 workspace.package.version；变更记录写入 CHANGELOG.md。
-- 契约版本记在 bt-api 的 CONTRACT_VERSION，当前为 2；公开结构新增字段等破坏性变更必须同时递增版本并在本文档记录。
+- 契约版本记在 bt-api 的 CONTRACT_VERSION，当前为 3；经 bt-api 暴露的公开结构新增或删除字段属于不兼容变更，必须同时递增版本并在本节记录。
+- 版本 3：Config 与 ConfigPatch 新增 notify_enabled、close_to_tray；Config 旧配置文件缺键时取默认 true，ConfigPatch 缺键时保持原值。
+- 版本 2：SendItem 新增 produced、recovered，SelftestCheck 新增 skipped。
 
 ## 界面页面清单
 

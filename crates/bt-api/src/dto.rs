@@ -490,8 +490,8 @@ pub struct MigrateReport {
 
 /// 配置增量补丁，未出现的字段保持原值。
 ///
-/// 新增字段保持兼容：旧客户端不传新字段时反序列化为 `None`，应用补丁不会改变原配置，
-/// 因此新增可选字段不递增 `CONTRACT_VERSION`。
+/// 旧客户端不传新字段时反序列化为 `None`，应用补丁不会改变原配置；但新增 pub 字段会使
+/// 结构体字面量构造失效，属于不兼容变更，必须递增 `CONTRACT_VERSION` 并在架构文档记录。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigPatch {
     pub opp_chunk_size: Option<u32>,
