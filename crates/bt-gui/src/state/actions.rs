@@ -578,6 +578,45 @@ impl UiState {
         }
     }
 
+    /// 只移除终态任务，正在运行与暂停的任务保留；失败逐条聚合后提示。
+    pub fn clear_finished_jobs(&mut self) {
+        let finished: Vec<JobId> = self
+            .jobs
+            .iter()
+            .filter(|job| job.state.is_terminal())
+            .map(|job| job.id)
+            .collect();
+        if finished.is_empty() {
+            self.warn("没有已结束的任务可清空");
+            return;
+        }
+        let mut removed = 0usize;
+        let mut failures = Vec::new();
+        for id in finished {
+            match self.backend.remove_job(id) {
+                Ok(()) => {
+                    self.jobs.retain(|job| job.id != id);
+                    self.settle_zip_payload(id);
+                    removed += 1;
+                }
+                Err(error) => failures.push(format!("{}：{}", id.0, error.message())),
+            }
+        }
+        if failures.is_empty() {
+            self.succeed(format!("已移除 {removed} 个已结束任务"));
+            return;
+        }
+        let detail = failures.join("；");
+        if removed > 0 {
+            self.warn(format!(
+                "已移除 {removed} 个已结束任务，{} 个移除失败：{detail}",
+                failures.len()
+            ));
+        } else {
+            self.warn(format!("已结束任务移除失败：{detail}"));
+        }
+    }
+
     pub fn cancel_all_jobs(&mut self) {
         match self.backend.cancel_all_jobs() {
             Ok(()) => self.info("已请求取消全部任务"),
@@ -696,6 +735,18 @@ impl UiState {
         }
     }
 
+    /// 只清空本会话列表，已保存文件与记录库不受影响。
+    pub fn clear_received(&mut self) {
+        let count = self.receive.completed.len();
+        if count == 0 {
+            return;
+        }
+        self.receive.completed.clear();
+        self.succeed(format!(
+            "已清空本会话接收列表（{count} 项）；已落盘文件与记录库不受影响"
+        ));
+    }
+
     pub fn answer_receive(&mut self, accept: bool) {
         let Some(ask) = self.receive.pending_ask.take() else {
             return;
@@ -811,6 +862,19 @@ impl UiState {
         if let Err(error) = bt_platform::open::open_path(&dir) {
             self.fail(error);
         }
+    }
+
+    /// 清空内存日志并复位自动滚动；已落盘日志文件保留。
+    pub fn clear_logs(&mut self) {
+        self.logs.clear();
+        self.logs.flush();
+        self.log_follow = true;
+        let text = "内存日志已清空；已落盘日志文件保留，可在日志目录中查看".to_string();
+        self.status = text.clone();
+        self.notice = Some(Notice {
+            kind: NoticeKind::Info,
+            text,
+        });
     }
 
     pub fn open_receive_dir(&mut self) {
@@ -1113,8 +1177,17 @@ fn export_message(summary: &bt_api::ExportSummary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bt_api::Backend;
     use bt_platform::{Clipboard, ClipboardContent, ClipboardImage};
     use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn headless_state() -> (UiState, Arc<bt_api::MockBackend>) {
+        let backend = Arc::new(bt_api::MockBackend::default());
+        let config = backend.config();
+        let state = UiState::new(backend.clone(), None, None, config, bt_platform::SendRequest::default());
+        (state, backend)
+    }
 
     struct FakeClipboard {
         paths: Vec<PathBuf>,
@@ -1286,6 +1359,80 @@ mod tests {
         assert!(!retained_temp_paths(&[job_snapshot(JobState::Completed, false, &path)], &temp_files).contains(&path));
         assert!(retained_temp_paths(&[job_snapshot(JobState::Failed, true, &path)], &temp_files).contains(&path));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn clear_received_empties_only_the_session_list() {
+        let (mut state, _) = headless_state();
+        state.receive.completed.push(crate::state::ReceivedEntry {
+            name: "接收.bin".to_string(),
+            path: Some(PathBuf::from("/tmp/接收.bin")),
+            size: 1024,
+            ok: true,
+            error: None,
+            at: "2026-12-08T10:00:00Z".to_string(),
+        });
+        state.clear_received();
+        assert!(state.receive.completed.is_empty());
+        let notice = state.notice.as_ref().expect("清空后应有提示");
+        assert!(notice.text.contains("已落盘文件与记录库不受影响"));
+    }
+
+    #[test]
+    fn clear_finished_jobs_removes_terminal_jobs_and_keeps_active() {
+        let device = DeviceId::parse("AA:BB:CC:DD:EE:01").unwrap();
+        let backend = Arc::new(bt_api::MockBackend::new(vec![bt_api::Device::new(device, "Peer")]));
+        let items = vec![
+            SendItem::from_source(SendSource::Text("一".to_string())),
+            SendItem::from_source(SendSource::Text("二".to_string())),
+        ];
+        let ids = backend.enqueue(&device, items, None).expect("入队成功");
+        assert_eq!(ids.len(), 2);
+        let config = backend.config();
+        let mut state = UiState::new(backend.clone(), None, None, config, bt_platform::SendRequest::default());
+        let mut active = state.jobs[0].clone();
+        active.id = bt_api::JobId(99);
+        active.state = JobState::Paused;
+        state.jobs.push(active);
+
+        state.clear_finished_jobs();
+
+        assert_eq!(state.jobs.len(), 1);
+        assert_eq!(state.jobs[0].id, bt_api::JobId(99));
+        assert_eq!(state.jobs[0].state, JobState::Paused);
+        assert!(backend.jobs().is_empty(), "终态任务应从后端移除");
+        let notice = state.notice.as_ref().expect("清空后应有提示");
+        assert!(notice.text.contains("已移除 2 个已结束任务"));
+    }
+
+    #[test]
+    fn clear_finished_jobs_keeps_removal_failures_and_aggregates_them() {
+        let (mut state, _) = headless_state();
+        let mut orphan = job_snapshot(JobState::Completed, false, Path::new("/tmp/孤儿.bin"));
+        orphan.id = bt_api::JobId(42);
+        state.jobs = vec![orphan];
+
+        state.clear_finished_jobs();
+
+        assert_eq!(state.jobs.len(), 1, "后端移除失败的任务应保留");
+        let notice = state.notice.as_ref().expect("移除失败应有提示");
+        assert!(notice.text.contains("移除失败"), "{}", notice.text);
+        assert!(notice.text.contains("42"));
+    }
+
+    #[test]
+    fn clear_logs_empties_memory_and_resets_follow() {
+        let (mut state, _) = headless_state();
+        state.logs.info("清屏前");
+        assert!(!state.logs.is_empty());
+        state.log_follow = false;
+
+        state.clear_logs();
+
+        assert!(state.logs.is_empty(), "内存日志应清空");
+        assert!(state.log_follow, "清屏后自动滚动应复位");
+        let notice = state.notice.as_ref().expect("清屏后应有提示");
+        assert!(notice.text.contains("日志文件保留"));
     }
 
     #[cfg(unix)]

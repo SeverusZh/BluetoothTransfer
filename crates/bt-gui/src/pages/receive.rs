@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, RichText};
 
-use super::{empty_state, section_title, status_chip, StatusKind};
+use super::{empty_state, record_control, section_title, status_chip, StatusKind};
 use crate::format;
 use crate::state::UiState;
 use crate::theme;
@@ -105,7 +105,18 @@ pub fn show(state: &mut UiState, ui: &mut egui::Ui) {
     }
 
     ui.add_space(8.0);
-    section_title(ui, "本会话接收");
+    ui.horizontal(|ui| {
+        section_title(ui, "本会话接收");
+        let enabled = !state.receive.completed.is_empty();
+        let response = ui
+            .add_enabled(enabled, egui::Button::new("清空列表"))
+            .on_disabled_hover_text("本会话接收列表已经为空；清空只影响界面列表，不影响已落盘文件与记录库")
+            .on_hover_text("只清空界面列表，已落盘文件与记录库不受影响");
+        record_control(ui.ctx(), "receive-clear", "清空列表", response.enabled());
+        if response.clicked() {
+            state.clear_received();
+        }
+    });
     if state.receive.completed.is_empty() {
         empty_state(ui, "本会话暂无接收文件", "点击开始接收后，收到的文件会显示在这里");
         return;

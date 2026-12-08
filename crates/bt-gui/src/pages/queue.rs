@@ -3,7 +3,7 @@
 use bt_api::{JobSnapshot, JobState};
 use eframe::egui::{self, RichText};
 
-use super::{empty_state, section_title, status_chip, StatusKind};
+use super::{empty_state, record_control, section_title, status_chip, StatusKind};
 use crate::format;
 use crate::state::UiState;
 use crate::theme;
@@ -15,6 +15,7 @@ pub fn show(state: &mut UiState, ui: &mut egui::Ui) {
         .iter()
         .filter(|job| job.state.is_running() || job.state == JobState::Queued)
         .count();
+    let finished = state.jobs.iter().filter(|job| job.state.is_terminal()).count();
     section_title(ui, "队列");
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("共 {total} 个任务，进行中 {running} 个")).color(theme::TEXT_SECONDARY));
@@ -24,8 +25,19 @@ pub fn show(state: &mut UiState, ui: &mut egui::Ui) {
         if ui.add_enabled(total > 0, egui::Button::new("取消全部")).clicked() {
             state.cancel_all_jobs();
         }
+        let response = ui
+            .add_enabled(finished > 0, egui::Button::new("清空已完成"))
+            .on_disabled_hover_text("没有已结束的任务")
+            .on_hover_text("只移除成功、失败与已取消的任务，正在传输与已暂停的任务保留");
+        record_control(ui.ctx(), "queue-clear-finished", "清空已完成", response.enabled());
+        if response.clicked() {
+            state.queue_clear_confirm = true;
+        }
     });
     ui.separator();
+    if state.queue_clear_confirm {
+        clear_finished_modal(state, ui);
+    }
     if state.jobs.is_empty() {
         empty_state(ui, "队列为空", "在发送页选择内容与设备后即可入队");
         return;
@@ -33,6 +45,32 @@ pub fn show(state: &mut UiState, ui: &mut egui::Ui) {
     let jobs: Vec<JobSnapshot> = state.jobs.clone();
     for job in &jobs {
         job_row(state, ui, job);
+    }
+}
+
+fn clear_finished_modal(state: &mut UiState, ui: &mut egui::Ui) {
+    let finished = state.jobs.iter().filter(|job| job.state.is_terminal()).count();
+    let response = egui::Modal::new(egui::Id::unique("clear-finished-jobs")).show(ui.ctx(), |ui| {
+        ui.set_width(380.0);
+        ui.label(RichText::new("清空已完成任务").strong());
+        ui.add_space(6.0);
+        ui.label(format!(
+            "将移除 {finished} 个已结束任务；正在传输与已暂停的任务保留，此操作不可撤销。"
+        ));
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let confirm = ui.button("确认清空").clicked();
+            let cancel = ui.button("取消").clicked();
+            (confirm, cancel)
+        })
+        .inner
+    });
+    let (confirm, cancel) = response.inner;
+    if confirm {
+        state.queue_clear_confirm = false;
+        state.clear_finished_jobs();
+    } else if cancel {
+        state.queue_clear_confirm = false;
     }
 }
 

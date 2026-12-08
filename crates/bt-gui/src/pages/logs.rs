@@ -3,7 +3,7 @@
 use bt_api::LogLevel;
 use eframe::egui::{self, RichText};
 
-use super::{section_title, status_chip, StatusKind};
+use super::{record_control, section_title, status_chip, StatusKind};
 use crate::format;
 use crate::state::UiState;
 use crate::theme;
@@ -20,6 +20,15 @@ pub fn show(state: &mut UiState, ui: &mut egui::Ui) {
                 }
             });
         ui.checkbox(&mut state.log_follow, "自动滚动");
+        let enabled = !state.logs.is_empty();
+        let response = ui
+            .add_enabled(enabled, egui::Button::new("清屏"))
+            .on_disabled_hover_text("内存日志已经为空；已落盘的日志文件不受影响")
+            .on_hover_text("只清空内存日志，已落盘的日志文件保留");
+        record_control(ui.ctx(), "logs-clear", "清屏", response.enabled());
+        if response.clicked() {
+            state.clear_logs();
+        }
         if ui.button("打开日志目录").clicked() {
             state.open_log_dir();
         }

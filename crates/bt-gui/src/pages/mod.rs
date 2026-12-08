@@ -8,6 +8,8 @@ pub mod records;
 pub mod send;
 pub mod settings;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use eframe::egui::{self, Color32, RichText};
 
 use crate::state::UiState;
@@ -93,6 +95,39 @@ pub fn empty_state(ui: &mut egui::Ui, title: &str, hint: &str) {
         ui.label(RichText::new(hint).color(theme::TEXT_SECONDARY).size(12.0));
     });
     ui.add_space(24.0);
+}
+
+static PROBE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// 控件渲染状态，供无头测试与自检读取。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlState {
+    pub text: String,
+    pub enabled: bool,
+}
+
+/// 开启控件探针；正常运行时保持关闭，不产生额外记录。
+pub fn enable_probe() {
+    PROBE_ENABLED.store(true, Ordering::Relaxed);
+}
+
+pub fn record_control(ctx: &egui::Context, key: &str, text: &str, enabled: bool) {
+    if !PROBE_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    ctx.data_mut(|data| {
+        data.insert_temp(
+            egui::Id::unique(("ui-control", key)),
+            ControlState {
+                text: text.to_string(),
+                enabled,
+            },
+        );
+    });
+}
+
+pub fn control_state(ctx: &egui::Context, key: &str) -> Option<ControlState> {
+    ctx.data(|data| data.get_temp::<ControlState>(egui::Id::unique(("ui-control", key))))
 }
 
 pub fn path_label(ui: &mut egui::Ui, path: &std::path::Path) {
@@ -302,5 +337,53 @@ mod tests {
                 view.scroll_offset
             );
         }
+    }
+
+    #[test]
+    fn clear_controls_render_and_disable_when_empty() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx);
+        enable_probe();
+        let mut state = seeded_state();
+        let mut time = 0.0;
+
+        time = settle(&ctx, &mut state, Page::Receive, time);
+        let receive = control_state(&ctx, "receive-clear").expect("接收页应渲染清空列表按钮");
+        assert_eq!(receive.text, "清空列表");
+        assert!(receive.enabled, "接收列表非空时清空按钮应可用");
+        state.clear_received();
+        time = settle(&ctx, &mut state, Page::Receive, time);
+        assert!(
+            !control_state(&ctx, "receive-clear")
+                .expect("接收页应渲染清空列表按钮")
+                .enabled,
+            "接收列表为空时清空按钮应禁用"
+        );
+
+        state.jobs[0].state = JobState::Completed;
+        time = settle(&ctx, &mut state, Page::Queue, time);
+        let queue = control_state(&ctx, "queue-clear-finished").expect("队列页应渲染清空已完成按钮");
+        assert_eq!(queue.text, "清空已完成");
+        assert!(queue.enabled, "存在终态任务时清空按钮应可用");
+        state.jobs.retain(|job| !job.state.is_terminal());
+        time = settle(&ctx, &mut state, Page::Queue, time);
+        assert!(
+            !control_state(&ctx, "queue-clear-finished")
+                .expect("队列页应渲染清空已完成按钮")
+                .enabled,
+            "没有终态任务时清空按钮应禁用"
+        );
+
+        time = settle(&ctx, &mut state, Page::Logs, time);
+        let logs = control_state(&ctx, "logs-clear").expect("日志页应渲染清屏按钮");
+        assert_eq!(logs.text, "清屏");
+        assert!(logs.enabled, "有内存日志时清屏按钮应可用");
+        state.clear_logs();
+        time = settle(&ctx, &mut state, Page::Logs, time);
+        assert!(
+            !control_state(&ctx, "logs-clear").expect("日志页应渲染清屏按钮").enabled,
+            "内存日志为空时清屏按钮应禁用"
+        );
+        let _ = time;
     }
 }
