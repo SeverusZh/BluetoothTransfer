@@ -19,6 +19,7 @@ const DIRECTORY_VERB: &str = "Software\\Classes\\Directory\\shell\\BluetoothTran
 const BACKGROUND_VERB: &str = "Software\\Classes\\Directory\\Background\\shell\\BluetoothTransfer.Send";
 const DRIVE_VERB: &str = "Software\\Classes\\Drive\\shell\\BluetoothTransfer.Send";
 const TEXT_VERB: &str = "Software\\Classes\\SystemFileAssociations\\.txt\\shell\\BluetoothTransfer.SendText";
+const VERB_POSITION: &str = "Top";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MultiSelectModel {
@@ -160,7 +161,7 @@ fn write_verb(verb: &VerbSpec, icon: &str, exe: &Path) -> Result<(), BtError> {
         set_string(key, Some("MUIVerb"), verb.menu_text)?;
         set_string(key, Some("Icon"), icon)?;
         set_string(key, Some("MultiSelectModel"), verb.multi_select.registry_value())?;
-        set_string(key, Some("Position"), "Top")?;
+        set_string(key, Some("Position"), VERB_POSITION)?;
         Ok::<(), BtError>(())
     })();
     unsafe {
@@ -390,6 +391,8 @@ mod tests {
                 verb.multi_select.registry_value()
             );
             assert_eq!(installer_line_count(&model), 1, "MultiSelectModel 不一致：{}", verb.key);
+            let position = format!("WriteRegStr HKCU \"{}\" \"Position\" \"{}\"", verb.key, VERB_POSITION);
+            assert_eq!(installer_line_count(&position), 1, "Position 不一致：{}", verb.key);
             let command = format!(
                 "WriteRegStr HKCU \"{}\\command\" \"\" '\"$INSTDIR\\${{APP_EXE}}\" {} \"{}\"'",
                 verb.key, verb.argument, verb.placeholder

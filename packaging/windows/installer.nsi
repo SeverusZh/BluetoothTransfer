@@ -116,24 +116,28 @@ Section /o "资源管理器右键菜单" SEC_SHELL
   WriteRegStr HKCU "Software\Classes\Directory\shell\BluetoothTransfer.Send" "MUIVerb" "用蓝牙传输发送"
   WriteRegStr HKCU "Software\Classes\Directory\shell\BluetoothTransfer.Send" "Icon" '"$INSTDIR\${APP_EXE}",0'
   WriteRegStr HKCU "Software\Classes\Directory\shell\BluetoothTransfer.Send" "MultiSelectModel" "Player"
+  WriteRegStr HKCU "Software\Classes\Directory\shell\BluetoothTransfer.Send" "Position" "Top"
   WriteRegStr HKCU "Software\Classes\Directory\shell\BluetoothTransfer.Send\command" "" '"$INSTDIR\${APP_EXE}" --send "%1"'
 
   WriteRegStr HKCU "Software\Classes\Directory\Background\shell\BluetoothTransfer.Send" "" "用蓝牙传输发送当前文件夹"
   WriteRegStr HKCU "Software\Classes\Directory\Background\shell\BluetoothTransfer.Send" "MUIVerb" "用蓝牙传输发送当前文件夹"
   WriteRegStr HKCU "Software\Classes\Directory\Background\shell\BluetoothTransfer.Send" "Icon" '"$INSTDIR\${APP_EXE}",0'
   WriteRegStr HKCU "Software\Classes\Directory\Background\shell\BluetoothTransfer.Send" "MultiSelectModel" "Player"
+  WriteRegStr HKCU "Software\Classes\Directory\Background\shell\BluetoothTransfer.Send" "Position" "Top"
   WriteRegStr HKCU "Software\Classes\Directory\Background\shell\BluetoothTransfer.Send\command" "" '"$INSTDIR\${APP_EXE}" --send "%V"'
 
   WriteRegStr HKCU "Software\Classes\Drive\shell\BluetoothTransfer.Send" "" "用蓝牙传输发送此驱动器"
   WriteRegStr HKCU "Software\Classes\Drive\shell\BluetoothTransfer.Send" "MUIVerb" "用蓝牙传输发送此驱动器"
   WriteRegStr HKCU "Software\Classes\Drive\shell\BluetoothTransfer.Send" "Icon" '"$INSTDIR\${APP_EXE}",0'
   WriteRegStr HKCU "Software\Classes\Drive\shell\BluetoothTransfer.Send" "MultiSelectModel" "Player"
+  WriteRegStr HKCU "Software\Classes\Drive\shell\BluetoothTransfer.Send" "Position" "Top"
   WriteRegStr HKCU "Software\Classes\Drive\shell\BluetoothTransfer.Send\command" "" '"$INSTDIR\${APP_EXE}" --send "%1"'
 
   WriteRegStr HKCU "Software\Classes\SystemFileAssociations\.txt\shell\BluetoothTransfer.SendText" "" "用蓝牙发送文本内容"
   WriteRegStr HKCU "Software\Classes\SystemFileAssociations\.txt\shell\BluetoothTransfer.SendText" "MUIVerb" "用蓝牙发送文本内容"
   WriteRegStr HKCU "Software\Classes\SystemFileAssociations\.txt\shell\BluetoothTransfer.SendText" "Icon" '"$INSTDIR\${APP_EXE}",0'
   WriteRegStr HKCU "Software\Classes\SystemFileAssociations\.txt\shell\BluetoothTransfer.SendText" "MultiSelectModel" "Single"
+  WriteRegStr HKCU "Software\Classes\SystemFileAssociations\.txt\shell\BluetoothTransfer.SendText" "Position" "Top"
   WriteRegStr HKCU "Software\Classes\SystemFileAssociations\.txt\shell\BluetoothTransfer.SendText\command" "" '"$INSTDIR\${APP_EXE}" --send-text "%1"'
 
   CreateShortCut "$APPDATA\Microsoft\Windows\SendTo\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "--send" "$INSTDIR\${APP_EXE}" 0
