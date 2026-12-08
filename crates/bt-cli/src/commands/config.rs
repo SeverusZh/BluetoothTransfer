@@ -155,6 +155,11 @@ fn canonical_key(raw: &str) -> Result<String, CliError> {
         "receivedir" | "receive-dir" | "receive_dir" => "receive_dir".to_string(),
         "receiveask" | "receive-ask" | "receive_ask" => "receive_ask".to_string(),
         "transfermode" | "mode" => "mode".to_string(),
+        "notify" | "notifications" | "notify-enabled" | "notifyenabled" | "notify_enabled" => {
+            "notify_enabled".to_string()
+        }
+        "close-to-tray" | "minimize-to-tray" | "closetotray" | "minimizetotray" | "close_to_tray"
+        | "minimize_to_tray" => "close_to_tray".to_string(),
         other => {
             return Err(
                 CliError::usage(format!("未知配置项：{other}")).with_hint("运行 bt config list --json 查看全部合法键")
@@ -178,6 +183,8 @@ fn config_entries(config: &Config) -> Vec<(&'static str, String)> {
         ("receive_dir", config.receive_dir.display().to_string()),
         ("receive_ask", config.receive_ask.to_string()),
         ("mode", config.mode.to_string()),
+        ("notify_enabled", config.notify_enabled.to_string()),
+        ("close_to_tray", config.close_to_tray.to_string()),
     ]
 }
 
@@ -195,6 +202,8 @@ fn key_value(config: &Config, key: &str) -> Result<Value, CliError> {
         "receive_dir" => json!(config.receive_dir.display().to_string()),
         "receive_ask" => json!(config.receive_ask),
         "mode" => json!(config.mode),
+        "notify_enabled" => json!(config.notify_enabled),
+        "close_to_tray" => json!(config.close_to_tray),
         other => return Err(CliError::usage(format!("未知配置项：{other}"))),
     };
     Ok(value)
@@ -234,6 +243,8 @@ fn patch_for(key: &str, raw: &str) -> Result<ConfigPatch, CliError> {
         }
         "receive_ask" => patch.receive_ask = Some(parse_bool(key, raw)?),
         "mode" => patch.mode = Some(parse_enum::<TransferMode>(key, raw, &["auto", "assistant", "opp"])?),
+        "notify_enabled" => patch.notify_enabled = Some(parse_bool(key, raw)?),
+        "close_to_tray" => patch.close_to_tray = Some(parse_bool(key, raw)?),
         other => return Err(CliError::usage(format!("未知配置项：{other}"))),
     }
     Ok(patch)
@@ -261,4 +272,48 @@ fn parse_enum<T: std::str::FromStr<Err = bt_core::BtError>>(
     raw.trim()
         .parse::<T>()
         .map_err(|_| CliError::usage(format!("{key} 需要 {}，收到：{raw}", allowed.join("|"))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_key_maps_notify_and_tray_aliases() {
+        for alias in [
+            "notify",
+            "notifications",
+            "notify-enabled",
+            "notifyenabled",
+            "notify_enabled",
+            "NotifyEnabled",
+        ] {
+            assert_eq!(canonical_key(alias).unwrap(), "notify_enabled");
+        }
+        for alias in [
+            "close-to-tray",
+            "minimize-to-tray",
+            "closetotray",
+            "minimizetotray",
+            "close_to_tray",
+            "minimize_to_tray",
+            "CloseToTray",
+        ] {
+            assert_eq!(canonical_key(alias).unwrap(), "close_to_tray");
+        }
+    }
+
+    #[test]
+    fn boolean_config_values_accept_common_spellings() {
+        for raw in ["true", "1", "on", "yes", "TRUE"] {
+            assert_eq!(patch_for("notify_enabled", raw).unwrap().notify_enabled, Some(true));
+            assert_eq!(patch_for("close_to_tray", raw).unwrap().close_to_tray, Some(true));
+        }
+        for raw in ["false", "0", "off", "no", "False"] {
+            assert_eq!(patch_for("notify_enabled", raw).unwrap().notify_enabled, Some(false));
+            assert_eq!(patch_for("close_to_tray", raw).unwrap().close_to_tray, Some(false));
+        }
+        assert!(patch_for("notify_enabled", "maybe").is_err());
+        assert!(patch_for("close_to_tray", "maybe").is_err());
+    }
 }

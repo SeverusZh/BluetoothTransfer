@@ -993,7 +993,7 @@ impl Inner {
     fn selftest(&self) -> Result<SelftestReport, BtError> {
         let mut report = SelftestReport::default();
         let config = self.config();
-        report.push("config", config.validate().is_ok(), "12 项设置已归一化");
+        report.push("config", config.validate().is_ok(), "14 项设置已归一化");
         if let Ok(Some(error)) = self.config_error.lock().map(|error| error.clone()) {
             report.push("config_file", false, format!("配置文件读取失败：{error}"));
         } else {

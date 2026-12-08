@@ -578,6 +578,50 @@ impl UiState {
         }
     }
 
+    /// 只移除终态任务，正在运行与暂停的任务保留；后端已不存在的任务视为已清除，失败逐条聚合后提示。
+    pub fn clear_finished_jobs(&mut self) {
+        let finished: Vec<JobId> = self
+            .jobs
+            .iter()
+            .filter(|job| job.state.is_terminal())
+            .map(|job| job.id)
+            .collect();
+        if finished.is_empty() {
+            self.warn("没有已结束的任务可清空");
+            return;
+        }
+        let mut removed = 0usize;
+        let mut failures = Vec::new();
+        for id in finished {
+            let cleared = match self.backend.remove_job(id) {
+                Ok(()) => true,
+                Err(error) if error.kind() == BtErrorKind::NotFound => true,
+                Err(error) => {
+                    failures.push(format!("{}：{}", id.0, error.message()));
+                    false
+                }
+            };
+            if cleared {
+                self.jobs.retain(|job| job.id != id);
+                self.settle_zip_payload(id);
+                removed += 1;
+            }
+        }
+        if failures.is_empty() {
+            self.succeed(format!("已移除 {removed} 个已结束任务"));
+            return;
+        }
+        let detail = failures.join("；");
+        if removed > 0 {
+            self.warn(format!(
+                "已移除 {removed} 个已结束任务，{} 个移除失败：{detail}",
+                failures.len()
+            ));
+        } else {
+            self.warn(format!("已结束任务移除失败：{detail}"));
+        }
+    }
+
     pub fn cancel_all_jobs(&mut self) {
         match self.backend.cancel_all_jobs() {
             Ok(()) => self.info("已请求取消全部任务"),
@@ -694,6 +738,18 @@ impl UiState {
             }
             Err(error) => self.fail(error),
         }
+    }
+
+    /// 只清空本会话列表，已保存文件与记录库不受影响。
+    pub fn clear_received(&mut self) {
+        let count = self.receive.completed.len();
+        if count == 0 {
+            return;
+        }
+        self.receive.completed.clear();
+        self.succeed(format!(
+            "已清空本会话接收列表（{count} 项）；已落盘文件与记录库不受影响"
+        ));
     }
 
     pub fn answer_receive(&mut self, accept: bool) {
@@ -813,6 +869,19 @@ impl UiState {
         }
     }
 
+    /// 清空内存日志并复位自动滚动；已落盘日志文件保留。
+    pub fn clear_logs(&mut self) {
+        self.logs.clear();
+        self.logs.flush();
+        self.log_follow = true;
+        let text = "内存日志已清空；已落盘日志文件保留，可在日志目录中查看".to_string();
+        self.status = text.clone();
+        self.notice = Some(Notice {
+            kind: NoticeKind::Info,
+            text,
+        });
+    }
+
     pub fn open_receive_dir(&mut self) {
         if let Err(error) = bt_platform::open::open_path(&self.config.receive_dir) {
             self.fail(error);
@@ -836,20 +905,7 @@ impl UiState {
             self.fail(error);
             return;
         }
-        let patch = ConfigPatch {
-            opp_chunk_size: Some(draft.opp_chunk_size),
-            opp_connect_timeout_s: Some(draft.opp_connect_timeout_s),
-            opp_send_idle_timeout_s: Some(draft.opp_send_idle_timeout_s),
-            opp_retry_count: Some(draft.opp_retry_count),
-            opp_retry_delay_s: Some(draft.opp_retry_delay_s),
-            opp_protection: Some(draft.opp_protection),
-            opp_name_bom: Some(draft.opp_name_bom),
-            assistant_chunk_size: Some(draft.assistant_chunk_size),
-            push_text_file_name: Some(draft.push_text_file_name.clone()),
-            receive_dir: Some(draft.receive_dir.clone()),
-            receive_ask: Some(draft.receive_ask),
-            mode: Some(draft.mode),
-        };
+        let patch = Self::config_patch(&draft);
         let old_dir = self.config.receive_dir.clone();
         let old_ask = self.config.receive_ask;
         match self.backend.update_config(patch) {
@@ -868,6 +924,25 @@ impl UiState {
                 self.succeed("设置已保存");
             }
             Err(error) => self.fail(error),
+        }
+    }
+
+    fn config_patch(draft: &Config) -> ConfigPatch {
+        ConfigPatch {
+            opp_chunk_size: Some(draft.opp_chunk_size),
+            opp_connect_timeout_s: Some(draft.opp_connect_timeout_s),
+            opp_send_idle_timeout_s: Some(draft.opp_send_idle_timeout_s),
+            opp_retry_count: Some(draft.opp_retry_count),
+            opp_retry_delay_s: Some(draft.opp_retry_delay_s),
+            opp_protection: Some(draft.opp_protection),
+            opp_name_bom: Some(draft.opp_name_bom),
+            assistant_chunk_size: Some(draft.assistant_chunk_size),
+            push_text_file_name: Some(draft.push_text_file_name.clone()),
+            receive_dir: Some(draft.receive_dir.clone()),
+            receive_ask: Some(draft.receive_ask),
+            mode: Some(draft.mode),
+            notify_enabled: Some(draft.notify_enabled),
+            close_to_tray: Some(draft.close_to_tray),
         }
     }
 
@@ -1027,25 +1102,32 @@ impl UiState {
                     self.settings.autostart_enabled = false;
                     self.info("已关闭开机自启");
                 }
-                Err(error) => self.fail(error),
+                Err(error) => self.autostart_failed("关闭", error),
             }
-        } else {
-            let exe = match bt_platform::shell::current_exe() {
-                Ok(exe) => exe,
-                Err(error) => {
-                    self.fail(error);
-                    return;
-                }
-            };
-            let entry = bt_platform::AutostartEntry::new(exe).with_args(vec!["--minimized".to_string()]);
-            match autostart.enable(&entry) {
-                Ok(()) => {
-                    self.settings.autostart_enabled = true;
-                    self.info("已开启开机自启（最小化到托盘）");
-                }
-                Err(error) => self.fail(error),
-            }
+            return;
         }
+        let exe = match bt_platform::shell::current_exe() {
+            Ok(exe) => exe,
+            Err(error) => {
+                self.autostart_failed("开启", error);
+                return;
+            }
+        };
+        let entry = bt_platform::AutostartEntry::new(exe).with_args(vec!["--minimized".to_string()]);
+        match autostart.enable(&entry) {
+            Ok(()) => {
+                self.settings.autostart_enabled = true;
+                self.info("已开启开机自启（最小化到托盘）");
+            }
+            Err(error) => self.autostart_failed("开启", error),
+        }
+    }
+
+    fn autostart_failed(&mut self, action: &str, error: BtError) {
+        self.warn(format!(
+            "开机自启{action}失败：{}；请检查当前用户对配置目录或自启项的写入权限后重试",
+            error.message()
+        ));
     }
 
     pub fn cleanup_temp_files(&mut self) {
@@ -1107,8 +1189,17 @@ fn export_message(summary: &bt_api::ExportSummary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bt_api::Backend;
     use bt_platform::{Clipboard, ClipboardContent, ClipboardImage};
     use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn headless_state() -> (UiState, Arc<bt_api::MockBackend>) {
+        let backend = Arc::new(bt_api::MockBackend::default());
+        let config = backend.config();
+        let state = UiState::new(backend.clone(), None, None, config, bt_platform::SendRequest::default());
+        (state, backend)
+    }
 
     struct FakeClipboard {
         paths: Vec<PathBuf>,
@@ -1280,6 +1371,191 @@ mod tests {
         assert!(!retained_temp_paths(&[job_snapshot(JobState::Completed, false, &path)], &temp_files).contains(&path));
         assert!(retained_temp_paths(&[job_snapshot(JobState::Failed, true, &path)], &temp_files).contains(&path));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn clear_received_empties_only_the_session_list() {
+        let (mut state, _) = headless_state();
+        state.receive.completed.push(crate::state::ReceivedEntry {
+            name: "接收.bin".to_string(),
+            path: Some(PathBuf::from("/tmp/接收.bin")),
+            size: 1024,
+            ok: true,
+            error: None,
+            at: "2026-12-08T10:00:00Z".to_string(),
+        });
+        state.clear_received();
+        assert!(state.receive.completed.is_empty());
+        let notice = state.notice.as_ref().expect("清空后应有提示");
+        assert!(notice.text.contains("已落盘文件与记录库不受影响"));
+    }
+
+    #[test]
+    fn clear_finished_jobs_removes_terminal_jobs_and_keeps_active() {
+        let device = DeviceId::parse("AA:BB:CC:DD:EE:01").unwrap();
+        let backend = Arc::new(bt_api::MockBackend::new(vec![bt_api::Device::new(device, "Peer")]));
+        let items = vec![
+            SendItem::from_source(SendSource::Text("一".to_string())),
+            SendItem::from_source(SendSource::Text("二".to_string())),
+        ];
+        let ids = backend.enqueue(&device, items, None).expect("入队成功");
+        assert_eq!(ids.len(), 2);
+        let config = backend.config();
+        let mut state = UiState::new(backend.clone(), None, None, config, bt_platform::SendRequest::default());
+        let mut active = state.jobs[0].clone();
+        active.id = bt_api::JobId(99);
+        active.state = JobState::Paused;
+        state.jobs.push(active);
+
+        state.clear_finished_jobs();
+
+        assert_eq!(state.jobs.len(), 1);
+        assert_eq!(state.jobs[0].id, bt_api::JobId(99));
+        assert_eq!(state.jobs[0].state, JobState::Paused);
+        assert!(backend.jobs().is_empty(), "终态任务应从后端移除");
+        let notice = state.notice.as_ref().expect("清空后应有提示");
+        assert!(notice.text.contains("已移除 2 个已结束任务"));
+    }
+
+    #[test]
+    fn clear_finished_jobs_keeps_removal_failures_and_aggregates_them() {
+        let device = DeviceId::parse("AA:BB:CC:DD:EE:02").unwrap();
+        let backend = Arc::new(bt_api::MockBackend::new(vec![bt_api::Device::new(device, "Peer")]));
+        let items = vec![
+            SendItem::from_source(SendSource::Text("一".to_string())),
+            SendItem::from_source(SendSource::Text("二".to_string())),
+        ];
+        let ids = backend.enqueue(&device, items, None).expect("入队成功");
+        backend.pause_job(ids[1]).expect("任务应可暂停");
+        let config = backend.config();
+        let mut state = UiState::new(backend.clone(), None, None, config, bt_platform::SendRequest::default());
+        state
+            .jobs
+            .iter_mut()
+            .find(|job| job.id == ids[1])
+            .expect("任务快照存在")
+            .state = JobState::Completed;
+
+        state.clear_finished_jobs();
+
+        assert_eq!(state.jobs.len(), 1, "后端拒绝移除的任务应保留");
+        assert_eq!(state.jobs[0].id, ids[1]);
+        assert_eq!(backend.jobs().len(), 1, "被拒绝的任务应留在后端");
+        let notice = state.notice.as_ref().expect("移除失败应有提示");
+        assert!(
+            notice.text.contains("已移除 1 个已结束任务，1 个移除失败"),
+            "{}",
+            notice.text
+        );
+        assert!(notice.text.contains(&ids[1].0.to_string()), "{}", notice.text);
+    }
+
+    #[test]
+    fn clear_finished_jobs_treats_missing_backend_job_as_removed() {
+        let (mut state, _) = headless_state();
+        let mut orphan = job_snapshot(JobState::Completed, false, Path::new("/tmp/孤儿.bin"));
+        orphan.id = bt_api::JobId(42);
+        state.jobs = vec![orphan];
+
+        state.clear_finished_jobs();
+
+        assert!(state.jobs.is_empty(), "后端已不存在的终态任务应从界面移除");
+        let notice = state.notice.as_ref().expect("清空后应有提示");
+        assert!(notice.text.contains("已移除 1 个已结束任务"), "{}", notice.text);
+        assert!(!notice.text.contains("失败"), "{}", notice.text);
+    }
+
+    #[test]
+    fn clear_finished_jobs_is_idempotent() {
+        let device = DeviceId::parse("AA:BB:CC:DD:EE:03").unwrap();
+        let backend = Arc::new(bt_api::MockBackend::new(vec![bt_api::Device::new(device, "Peer")]));
+        let items = vec![SendItem::from_source(SendSource::Text("一".to_string()))];
+        backend.enqueue(&device, items, None).expect("入队成功");
+        let config = backend.config();
+        let mut state = UiState::new(backend.clone(), None, None, config, bt_platform::SendRequest::default());
+
+        state.clear_finished_jobs();
+        assert!(state.jobs.is_empty());
+        assert!(backend.jobs().is_empty());
+        let calls = backend.take_calls();
+        assert!(calls.iter().any(|call| call.method() == "remove_job"));
+
+        state.clear_finished_jobs();
+
+        assert!(state.jobs.is_empty(), "重复清空不应改变界面");
+        assert!(backend.jobs().is_empty(), "重复清空不应再次调用后端移除");
+        assert!(!backend.has_call("remove_job"), "重复清空不应再次调用后端移除");
+        let notice = state.notice.as_ref().expect("重复清空应有提示");
+        assert!(notice.text.contains("没有已结束的任务可清空"), "{}", notice.text);
+    }
+
+    #[test]
+    fn clear_logs_empties_memory_and_resets_follow() {
+        let (mut state, _) = headless_state();
+        state.logs.info("清屏前");
+        assert!(!state.logs.is_empty());
+        state.log_follow = false;
+
+        state.clear_logs();
+
+        assert!(state.logs.is_empty(), "内存日志应清空");
+        assert!(state.log_follow, "清屏后自动滚动应复位");
+        let notice = state.notice.as_ref().expect("清屏后应有提示");
+        assert!(notice.text.contains("日志文件保留"));
+    }
+
+    #[test]
+    fn disabled_notifications_still_log_job_outcome() {
+        let (mut state, _) = headless_state();
+        state.config.notify_enabled = false;
+        let before = state.logs.len();
+
+        state.notify_job(JobState::Completed, "文件.bin", "Peer", None);
+
+        assert_eq!(state.logs.len(), before + 1, "关闭通知后完成事件仍应写日志");
+        let entry = state.logs.entries().last().expect("应有日志条目");
+        assert!(entry.message.contains("发送完成"));
+        assert!(entry.message.contains("文件.bin"));
+    }
+
+    #[test]
+    fn config_patch_carries_behavior_switches_from_draft() {
+        let draft = Config {
+            notify_enabled: false,
+            close_to_tray: false,
+            ..Config::default()
+        };
+
+        let patch = UiState::config_patch(&draft);
+
+        assert_eq!(patch.notify_enabled, Some(false));
+        assert_eq!(patch.close_to_tray, Some(false));
+    }
+
+    #[test]
+    fn save_settings_applies_behavior_switches_immediately() {
+        let (mut state, backend) = headless_state();
+        state.settings.draft.notify_enabled = false;
+        state.settings.draft.close_to_tray = false;
+
+        state.save_settings();
+
+        assert!(!state.config.notify_enabled);
+        assert!(!state.config.close_to_tray);
+        assert!(!backend.config().notify_enabled);
+        assert!(!backend.config().close_to_tray);
+    }
+
+    #[test]
+    fn reset_settings_restores_behavior_switch_defaults() {
+        let (mut state, _) = headless_state();
+        state.settings.draft.notify_enabled = false;
+        state.settings.draft.close_to_tray = false;
+
+        state.reset_settings();
+
+        assert!(state.settings.draft.notify_enabled);
+        assert!(state.settings.draft.close_to_tray);
     }
 
     #[cfg(unix)]

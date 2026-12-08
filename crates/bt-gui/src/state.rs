@@ -230,6 +230,7 @@ pub struct UiState {
     pub settings: SettingsPage,
     pub log_min_level: LogLevel,
     pub log_follow: bool,
+    pub queue_clear_confirm: bool,
     pub events_seen: u64,
     pub data_dir: Option<PathBuf>,
     pub app_paths: Option<bt_app::AppPaths>,
@@ -309,6 +310,7 @@ impl UiState {
             },
             log_min_level: LogLevel::Info,
             log_follow: true,
+            queue_clear_confirm: false,
             events_seen: 0,
             data_dir,
             app_paths,
@@ -607,6 +609,9 @@ impl UiState {
     }
 
     fn notify_receive(&mut self, ok: bool, name: &str, error: Option<&str>) {
+        if !self.config.notify_enabled {
+            return;
+        }
         let notification = if ok {
             bt_platform::Notification::new("接收完成", name)
         } else {
@@ -624,6 +629,16 @@ impl UiState {
     }
 
     fn notify_job(&mut self, state: JobState, name: &str, device: &str, error: Option<&str>) {
+        if !self.config.notify_enabled {
+            match state {
+                JobState::Completed => self.logs.info(format!("发送完成：{name} → {device}")),
+                JobState::Failed => self
+                    .logs
+                    .warn(format!("发送失败：{name}：{}", error.unwrap_or("未知原因"))),
+                _ => {}
+            }
+            return;
+        }
         let notification = match state {
             JobState::Completed => bt_platform::Notification::new("发送完成", format!("{name} → {device}")),
             JobState::Failed => {

@@ -21,7 +21,7 @@
 - 迁移工具
 - 自检
 
-当前交付为 2.0.6 重构版本：GUI、CLI、引擎、存储与平台集成均已接线，真实蓝牙与 Windows 路径的验证边界见下文。
+当前交付为 2.0.7 重构版本：GUI、CLI、引擎、存储与平台集成均已接线，真实蓝牙与 Windows 路径的验证边界见下文。
 
 ## crate 依赖图与职责边界
 
@@ -68,7 +68,7 @@ Log、ScanStarted、ScanFinished、DeviceList、DeviceUpdated、PairPrompt、Pai
 
 错误模型：统一 BtError，带 BtErrorKind 分类，便于上层按类分支而不解析文本。
 
-密码边界：配置共 13 项设置语义，Config 承载其中 12 项；第 13 项 OPP 认证密码不进入 Config 与配置文件，只经 set_auth_password 落到系统私密存储或权限 0600 的独立文件。
+密码边界：配置共 15 项设置语义，Config 承载其中 14 项；第 15 项 OPP 认证密码不进入 Config 与配置文件，只经 set_auth_password 落到系统私密存储或权限 0600 的独立文件。
 
 配对应答：confirm 类请求走 answer_prompt，PIN 类请求走 answer_pin；传输层的 PromptHandler 返回 Accept、Reject 或携带 PIN 的应答，PIN 只用于本次配对，不进入日志、记录与 JSON。
 
@@ -88,6 +88,10 @@ Log、ScanStarted、ScanFinished、DeviceList、DeviceUpdated、PairPrompt、Pai
 | receive_dir | 平台下载目录下的 BluetoothReceive | 非空 |
 | receive_ask | true | 布尔 |
 | mode | auto | auto、assistant、opp |
+| notify_enabled | true | 布尔 |
+| close_to_tray | true | 布尔 |
+
+开机自启由 bt-platform 以 OS 级方式实现：Windows 写入当前用户注册表启动项，Linux 写入用户级 desktop 文件。该开关不属于 Config，也不进入配置文件；GUI 直接查询 OS 状态判定当前是否启用。
 
 opp_chunk_size 的默认值取协议单包上限 65023；设计说明曾给出超过上限的默认值，两者不能同时成立，故以「取上限」实现，避免默认值被静默钳制。
 
@@ -170,14 +174,16 @@ Windows：
 
 ## 版本与发布
 
-- 整个工作区共用单一版本号，当前为 2.0.6，写在根 Cargo.toml 的 workspace.package 中。
+- 整个工作区共用单一版本号，当前为 2.0.7，写在根 Cargo.toml 的 workspace.package 中。
 - 构建工具链固定在根 `rust-toolchain.toml`，当前为 1.100.1，含 rustfmt 与 clippy；质量门禁与发布构建使用同一版本。
 - MSRV 当前为 1.95，与 `clippy.toml` 的 `msrv`、README 和 CI 的 MSRV 构建任务一致；`cargo xtask msrv` 校验 workspace 声明不低于依赖要求。
-- 发布标签形如 v2.0.6；标签必须与工作区版本一致，由 CI 校验。
+- 发布标签形如 v2.0.7；标签必须与工作区版本一致，由 CI 校验。
 - CI 矩阵覆盖 ubuntu-latest 与 windows-latest，执行格式化、静态检查、测试、发布构建与 GUI 自检。
 - 发布产物：cli-only 压缩包、GUI 单文件可执行、NSIS 安装器、deb 与 AppImage；发布流程只允许在 CI 里执行。
 - CLI 的 --version、GUI 标题版本、安装器脚本与 CI 版本校验都读取同一份 workspace.package.version；变更记录写入 CHANGELOG.md。
-- 契约版本记在 bt-api 的 CONTRACT_VERSION，当前为 2；公开结构新增字段等破坏性变更必须同时递增版本并在本文档记录。
+- 契约版本记在 bt-api 的 CONTRACT_VERSION，当前为 3；经 bt-api 暴露的公开结构新增或删除字段属于不兼容变更，必须同时递增版本并在本节记录。
+- 版本 3：Config 与 ConfigPatch 新增 notify_enabled、close_to_tray；Config 旧配置文件缺键时取默认 true，ConfigPatch 缺键时保持原值。
+- 版本 2：SendItem 新增 produced、recovered，SelftestCheck 新增 skipped。
 
 ## 界面页面清单
 
@@ -186,7 +192,7 @@ Windows：
 - 队列页：任务列表、状态与错误、暂停恢复取消重试移除、总进度
 - 接收页：启停接收、落盘目录、接收询问开关、待决询问、接收进度
 - 记录页：按方向、通道、状态、设备与关键字筛选，复制、删除、清空、导出
-- 设置页：12 项配置、OPP 认证密码、迁移入口、自检入口
+- 设置页：14 项配置、OPP 认证密码、迁移入口、自检入口
 - 状态与日志：最近事件、状态栏提示、日志落盘位置
 - 托盘与单实例联动：最小化到托盘、通知、外部投递唤起
 
@@ -201,7 +207,7 @@ Windows：
 | `bt recv`、`btrecv` | 接收服务；`btrecv` 无参直接监听 | Ctrl+C 停止 0；启动失败 1/3/4 |
 | `bt records list/delete/clear/stats` | 记录查询、单条删除、清空与统计 | 成功 0；记录不存在 5；清空缺少 --yes 2 |
 | `bt export csv\|jsonl` | 流式导出记录 | 成功 0；目标不可写 1/5 |
-| `bt config list/get/set` | 查看与修改 12 项配置 | 成功 0；未知键或非法值 2/5 |
+| `bt config list/get/set` | 查看与修改 14 项配置 | 成功 0；未知键或非法值 2/5 |
 | `bt resume list/run/cancel` | 按 BTJ1 journal 查询、恢复与取消 | 成功 0；有条目但全部跳过 1 |
 | `bt migrate` | 迁移旧版 .NET 数据 | 成功 0；来源不存在 5 |
 | `bt selftest` | 无硬件自检 | 全部通过 0，否则 1 |

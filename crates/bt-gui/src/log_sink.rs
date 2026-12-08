@@ -106,6 +106,12 @@ impl LogStore {
         }
     }
 
+    /// 只清空内存条目，保留日志文件句柄与已有落盘内容。
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.pending_writes = 0;
+    }
+
     /// 诊断文本：版本、平台、目录、日志与内存中的全部记录。
     pub fn diagnostics(&self, extra: &[(&str, String)]) -> String {
         let mut text = String::new();
@@ -171,6 +177,26 @@ mod tests {
         let path = store.path.clone().unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("hello"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_drops_memory_entries_and_keeps_writer() {
+        let dir = std::env::temp_dir().join(format!("bt-gui-log-clear-{}", std::process::id()));
+        let mut store = LogStore::open(&dir);
+        store.info("清屏前");
+        store.flush();
+        let path = store.path.clone().expect("日志文件已打开");
+        store.clear();
+        assert!(store.is_empty(), "清屏后内存条目应为空");
+        assert_eq!(store.path.as_ref(), Some(&path), "清屏应保留日志文件路径");
+        assert!(store.writer.is_some(), "清屏应保留日志写入句柄");
+        store.info("清屏后");
+        store.flush();
+        assert_eq!(store.len(), 1);
+        let text = std::fs::read_to_string(&path).expect("读取日志文件");
+        assert!(text.contains("清屏前"), "清屏不截断已落盘日志");
+        assert!(text.contains("清屏后"), "清屏后仍能继续写盘");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

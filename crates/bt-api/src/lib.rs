@@ -19,5 +19,5 @@ pub use dto::{
 pub use event::Event;
 pub use mock::{MockBackend, MockCall};
 
-/// 契约版本；`bt-api` 的不兼容改动必须同时递增该值并在架构文档记录。
-pub const CONTRACT_VERSION: u32 = 2;
+/// 契约版本；经 `bt-api` 暴露的公开结构新增或删除字段等不兼容改动必须同时递增该值并在架构文档记录。
+pub const CONTRACT_VERSION: u32 = 3;

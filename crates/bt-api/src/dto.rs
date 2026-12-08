@@ -489,6 +489,9 @@ pub struct MigrateReport {
 }
 
 /// 配置增量补丁，未出现的字段保持原值。
+///
+/// 旧客户端不传新字段时反序列化为 `None`，应用补丁不会改变原配置；但新增 pub 字段会使
+/// 结构体字面量构造失效，属于不兼容变更，必须递增 `CONTRACT_VERSION` 并在架构文档记录。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigPatch {
     pub opp_chunk_size: Option<u32>,
@@ -503,6 +506,8 @@ pub struct ConfigPatch {
     pub receive_dir: Option<PathBuf>,
     pub receive_ask: Option<bool>,
     pub mode: Option<TransferMode>,
+    pub notify_enabled: Option<bool>,
+    pub close_to_tray: Option<bool>,
 }
 
 impl ConfigPatch {
@@ -548,6 +553,12 @@ impl ConfigPatch {
         if let Some(value) = self.mode {
             config.mode = value;
         }
+        if let Some(value) = self.notify_enabled {
+            config.notify_enabled = value;
+        }
+        if let Some(value) = self.close_to_tray {
+            config.close_to_tray = value;
+        }
     }
 }
 
@@ -589,14 +600,64 @@ mod tests {
         let patch = ConfigPatch {
             opp_retry_count: Some(7),
             mode: Some(TransferMode::Opp),
+            notify_enabled: Some(false),
             ..Default::default()
         };
         patch.apply(&mut config);
         assert_eq!(config.opp_retry_count, 7);
         assert_eq!(config.mode, TransferMode::Opp);
+        assert!(!config.notify_enabled);
+        assert!(config.close_to_tray);
         assert_eq!(config.opp_chunk_size, bt_core::DEFAULT_OPP_CHUNK_SIZE);
         assert!(!patch.is_empty());
         assert!(ConfigPatch::default().is_empty());
+        assert!(!ConfigPatch {
+            close_to_tray: Some(false),
+            ..Default::default()
+        }
+        .is_empty());
+    }
+
+    #[test]
+    fn legacy_config_patch_json_leaves_new_flags_untouched() {
+        let patch: ConfigPatch = serde_json::from_value(serde_json::json!({
+            "opp_retry_count": 5,
+            "mode": "opp",
+        }))
+        .unwrap();
+        assert_eq!(patch.notify_enabled, None);
+        assert_eq!(patch.close_to_tray, None);
+
+        let mut config = Config {
+            notify_enabled: false,
+            ..Config::default()
+        };
+        patch.apply(&mut config);
+        assert_eq!(config.opp_retry_count, 5);
+        assert_eq!(config.mode, TransferMode::Opp);
+        assert!(!config.notify_enabled);
+        assert!(config.close_to_tray);
+    }
+
+    #[test]
+    fn config_json_round_trip_and_missing_flags_use_defaults() {
+        let config = Config {
+            notify_enabled: false,
+            close_to_tray: false,
+            ..Config::default()
+        };
+        let mut value = serde_json::to_value(&config).unwrap();
+        assert_eq!(value["notify_enabled"], false);
+        assert_eq!(value["close_to_tray"], false);
+        let back: Config = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(back, config);
+
+        let object = value.as_object_mut().unwrap();
+        object.remove("notify_enabled");
+        object.remove("close_to_tray");
+        let legacy: Config = serde_json::from_value(value).unwrap();
+        assert!(legacy.notify_enabled, "旧 JSON 缺键取默认 true");
+        assert!(legacy.close_to_tray, "旧 JSON 缺键取默认 true");
     }
 
     #[test]

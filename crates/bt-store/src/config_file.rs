@@ -51,6 +51,12 @@ pub fn load_config(path: &Path, defaults: Config) -> Result<Config, BtError> {
     if let Some(value) = take_string(table, "mode") {
         config.mode = value.parse::<TransferMode>()?;
     }
+    if let Some(value) = take_boolean(table, "notify_enabled") {
+        config.notify_enabled = value;
+    }
+    if let Some(value) = take_boolean(table, "close_to_tray") {
+        config.close_to_tray = value;
+    }
 
     config.normalize();
     Ok(config)
@@ -137,6 +143,12 @@ pub fn render_config(config: &Config, defaults: &Config) -> String {
     if config.mode != defaults.mode {
         table.insert("mode".into(), Value::String(config.mode.to_string()));
     }
+    if config.notify_enabled != defaults.notify_enabled {
+        table.insert("notify_enabled".into(), Value::Boolean(config.notify_enabled));
+    }
+    if config.close_to_tray != defaults.close_to_tray {
+        table.insert("close_to_tray".into(), Value::Boolean(config.close_to_tray));
+    }
     toml::to_string(&table).unwrap_or_default()
 }
 
@@ -182,9 +194,13 @@ mod tests {
         let mut changed = defaults.clone();
         changed.opp_retry_count = 5;
         changed.mode = TransferMode::Opp;
+        changed.notify_enabled = false;
+        changed.close_to_tray = false;
         let text = render_config(&changed, &defaults);
         assert!(text.contains("opp_retry_count = 5"));
         assert!(text.contains("mode = \"opp\""));
+        assert!(text.contains("notify_enabled = false"));
+        assert!(text.contains("close_to_tray = false"));
         assert!(!text.contains("receive_ask"));
     }
 
@@ -193,11 +209,17 @@ mod tests {
         let dir = std::env::temp_dir().join("bt-store-config-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
-        std::fs::write(&path, "opp_retry_count = 7\nmode = \"assistant\"\n").unwrap();
+        std::fs::write(
+            &path,
+            "opp_retry_count = 7\nmode = \"assistant\"\nunknown_future_key = 1\n",
+        )
+        .unwrap();
 
         let config = load_config(&path, Config::default()).unwrap();
         assert_eq!(config.opp_retry_count, 7);
         assert_eq!(config.mode, TransferMode::Assistant);
+        assert!(config.notify_enabled, "旧文件缺 notify_enabled 取默认 true");
+        assert!(config.close_to_tray, "旧文件缺 close_to_tray 取默认 true");
         assert_eq!(config.opp_chunk_size, defaults_chunk());
         let _ = std::fs::remove_file(&path);
     }
@@ -211,11 +233,33 @@ mod tests {
         let mut config = defaults.clone();
         config.receive_ask = false;
         config.push_text_file_name = "note.txt".to_string();
+        config.notify_enabled = false;
+        config.close_to_tray = false;
 
         save_config(&path, &config, &defaults).unwrap();
         let loaded = load_config(&path, defaults.clone()).unwrap();
         assert_eq!(loaded, config);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn config_serde_round_trip_and_legacy_toml_defaults() {
+        let config = Config {
+            notify_enabled: false,
+            close_to_tray: false,
+            ..Config::default()
+        };
+        let text = toml::to_string(&config).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back, config);
+
+        let mut table: Table = toml::from_str(&text).unwrap();
+        table.remove("notify_enabled");
+        table.remove("close_to_tray");
+        let legacy = toml::to_string(&table).unwrap();
+        let loaded: Config = toml::from_str(&legacy).unwrap();
+        assert!(loaded.notify_enabled, "旧 TOML 缺键取默认 true");
+        assert!(loaded.close_to_tray, "旧 TOML 缺键取默认 true");
     }
 
     fn defaults_chunk() -> u32 {

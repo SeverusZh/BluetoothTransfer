@@ -78,6 +78,7 @@ fn write_report(report: &SelftestReport, path: &Path) -> Result<(), bt_core::BtE
 
 pub fn self_check() -> SelftestReport {
     let mut report = SelftestReport::default();
+    crate::pages::enable_probe();
     let backend = seeded_backend();
     let config = backend.config();
     let temp_dir = unique_temp_dir();
@@ -114,6 +115,14 @@ pub fn self_check() -> SelftestReport {
     }
     state.page = Page::Queue;
     render_headless(&mut state, &ctx);
+    let behavior_group = crate::pages::control_state(&ctx, "settings-behavior").is_some();
+    let behavior_switches = ["behavior-autostart", "behavior-notify", "behavior-close-to-tray"]
+        .iter()
+        .all(|key| crate::pages::control_state(&ctx, key).is_some());
+    let behavior_labels = crate::pages::control_state(&ctx, "behavior-notify")
+        .is_some_and(|control| control.text == "传输完成时发送系统通知")
+        && crate::pages::control_state(&ctx, "behavior-close-to-tray")
+            .is_some_and(|control| control.text == "关闭窗口时最小化到托盘");
     let pairing_ready = state.pairing.is_some();
     let dialog_output = ctx.run_ui(egui::RawInput::default(), |_ui| {
         crate::app::show_pairing_dialog(&mut state, &ctx);
@@ -151,6 +160,11 @@ pub fn self_check() -> SelftestReport {
         "pages",
         Page::ALL.len() == 7,
         "设备、发送、队列、接收、记录、日志、设置全部渲染",
+    );
+    report.push(
+        "settings_behavior",
+        behavior_group && behavior_switches && behavior_labels,
+        "行为分组已渲染：开机自启、传输完成通知、关闭窗口最小化到托盘",
     );
     report.push("dialogs", pairing_ready, "配对确认对话框已渲染");
     if font.found() {
@@ -483,6 +497,19 @@ mod tests {
     fn all_pages_render() {
         let report = self_check();
         assert!(report.checks.iter().any(|check| check.name == "pages" && check.ok));
+    }
+
+    #[test]
+    fn behavior_settings_group_is_rendered() {
+        let report = self_check();
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|check| check.name == "settings_behavior" && check.ok),
+            "{:?}",
+            report.checks
+        );
     }
 
     #[test]
