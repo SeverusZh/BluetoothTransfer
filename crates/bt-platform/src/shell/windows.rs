@@ -20,7 +20,67 @@ const BACKGROUND_VERB: &str = "Software\\Classes\\Directory\\Background\\shell\\
 const DRIVE_VERB: &str = "Software\\Classes\\Drive\\shell\\BluetoothTransfer.Send";
 const TEXT_VERB: &str = "Software\\Classes\\SystemFileAssociations\\.txt\\shell\\BluetoothTransfer.SendText";
 
-const VERBS: [&str; 5] = [FILE_VERB, DIRECTORY_VERB, BACKGROUND_VERB, DRIVE_VERB, TEXT_VERB];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MultiSelectModel {
+    Single,
+    Player,
+}
+
+impl MultiSelectModel {
+    const fn registry_value(self) -> &'static str {
+        match self {
+            Self::Single => "Single",
+            Self::Player => "Player",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct VerbSpec {
+    key: &'static str,
+    menu_text: &'static str,
+    placeholder: &'static str,
+    argument: &'static str,
+    multi_select: MultiSelectModel,
+}
+
+const VERBS: [VerbSpec; 5] = [
+    VerbSpec {
+        key: FILE_VERB,
+        menu_text: "用蓝牙传输发送",
+        placeholder: "%1",
+        argument: "--send",
+        multi_select: MultiSelectModel::Player,
+    },
+    VerbSpec {
+        key: DIRECTORY_VERB,
+        menu_text: "用蓝牙传输发送",
+        placeholder: "%1",
+        argument: "--send",
+        multi_select: MultiSelectModel::Player,
+    },
+    VerbSpec {
+        key: BACKGROUND_VERB,
+        menu_text: "用蓝牙传输发送当前文件夹",
+        placeholder: "%V",
+        argument: "--send",
+        multi_select: MultiSelectModel::Player,
+    },
+    VerbSpec {
+        key: DRIVE_VERB,
+        menu_text: "用蓝牙传输发送此驱动器",
+        placeholder: "%1",
+        argument: "--send",
+        multi_select: MultiSelectModel::Player,
+    },
+    VerbSpec {
+        key: TEXT_VERB,
+        menu_text: "用蓝牙发送文本内容",
+        placeholder: "%1",
+        argument: "--send-text",
+        multi_select: MultiSelectModel::Single,
+    },
+];
 
 #[derive(Debug, Default)]
 pub struct WindowsShell;
@@ -30,14 +90,8 @@ impl ShellIntegration for WindowsShell {
         let exe = current_exe()?;
         let icon = format!("\"{}\",0", exe.display());
         let mut report = ShellReport::ok("已安装资源管理器右键菜单");
-        for (verb, menu_text, placeholder, argument) in [
-            (FILE_VERB, "用蓝牙传输发送", "%1", "--send"),
-            (DIRECTORY_VERB, "用蓝牙传输发送", "%1", "--send"),
-            (BACKGROUND_VERB, "用蓝牙传输发送当前文件夹", "%V", "--send"),
-            (DRIVE_VERB, "用蓝牙传输发送此驱动器", "%1", "--send"),
-            (TEXT_VERB, "用蓝牙发送文本内容", "%1", "--send-text"),
-        ] {
-            write_verb(verb, menu_text, &icon, &exe, placeholder, argument)?;
+        for verb in &VERBS {
+            write_verb(verb, &icon, &exe)?;
         }
         match send_to_shortcut_path() {
             Some(path) => match create_shortcut(&path, &exe) {
@@ -61,8 +115,8 @@ impl ShellIntegration for WindowsShell {
 
     fn uninstall(&self) -> Result<ShellReport, BtError> {
         let mut removed = 0usize;
-        for verb in VERBS {
-            if delete_key_tree(verb)? {
+        for key in registered_keys() {
+            if delete_key_tree(key)? {
                 removed += 1;
             }
         }
@@ -95,21 +149,17 @@ impl ShellIntegration for WindowsShell {
     }
 }
 
-fn write_verb(
-    verb: &str,
-    menu_text: &str,
-    icon: &str,
-    exe: &Path,
-    placeholder: &str,
-    argument: &str,
-) -> Result<(), BtError> {
-    let command = format!("\"{}\" {argument} \"{placeholder}\"", exe.display());
-    let key = create_key(verb)?;
+fn registered_keys() -> impl Iterator<Item = &'static str> {
+    VERBS.iter().map(|verb| verb.key)
+}
+
+fn write_verb(verb: &VerbSpec, icon: &str, exe: &Path) -> Result<(), BtError> {
+    let key = create_key(verb.key)?;
     let result = (|| {
-        set_string(key, None, menu_text)?;
-        set_string(key, Some("MUIVerb"), menu_text)?;
+        set_string(key, None, verb.menu_text)?;
+        set_string(key, Some("MUIVerb"), verb.menu_text)?;
         set_string(key, Some("Icon"), icon)?;
-        set_string(key, Some("MultiSelectModel"), "Single")?;
+        set_string(key, Some("MultiSelectModel"), verb.multi_select.registry_value())?;
         set_string(key, Some("Position"), "Top")?;
         Ok::<(), BtError>(())
     })();
@@ -117,12 +167,16 @@ fn write_verb(
         RegCloseKey(key);
     }
     result?;
-    let command_key = create_key(&format!("{verb}\\command"))?;
-    let result = set_string(command_key, None, &command);
+    let command_key = create_key(&format!("{}\\command", verb.key))?;
+    let result = set_string(command_key, None, &command_line(exe, verb));
     unsafe {
         RegCloseKey(command_key);
     }
     result
+}
+
+fn command_line(exe: &Path, verb: &VerbSpec) -> String {
+    format!("\"{}\" {} \"{}\"", exe.display(), verb.argument, verb.placeholder)
 }
 
 fn create_key(path: &str) -> Result<HKEY, BtError> {
@@ -252,16 +306,95 @@ fn assert_classes_constant() {
 mod tests {
     use super::*;
 
+    const INSTALLER: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../packaging/windows/installer.nsi"
+    ));
+    const SAMPLE_EXE: &str = "C:\\Program Files\\蓝牙传输\\bt-gui.exe";
+
+    fn spec(key: &str) -> &'static VerbSpec {
+        VERBS
+            .iter()
+            .find(|verb| verb.key == key)
+            .expect("Verb 键必须存在于注册表")
+    }
+
+    fn installer_line_count(expected: &str) -> usize {
+        INSTALLER.lines().filter(|line| line.trim() == expected).count()
+    }
+
     #[test]
     fn powershell_quotes_apostrophes() {
         assert_eq!(ps_quote("it's"), "it''s");
     }
 
     #[test]
-    fn command_line_keeps_placeholder_quoted() {
-        let exe = Path::new("C:\\Program Files\\蓝牙传输\\bt-gui.exe");
-        let command = format!("\"{}\" --send \"%1\"", exe.display());
-        assert!(command.ends_with("--send \"%1\""));
-        assert!(command.starts_with("\"C:\\Program Files"));
+    fn send_verbs_accept_multi_selection() {
+        let send_verbs: Vec<&VerbSpec> = VERBS.iter().filter(|verb| verb.argument == "--send").collect();
+        assert_eq!(send_verbs.len(), 4);
+        for verb in send_verbs {
+            assert_eq!(verb.multi_select, MultiSelectModel::Player, "{}", verb.key);
+        }
+        assert_eq!(spec(BACKGROUND_VERB).placeholder, "%V");
+    }
+
+    #[test]
+    fn text_verb_stays_single_item() {
+        let text = spec(TEXT_VERB);
+        assert_eq!(text.argument, "--send-text");
+        assert_eq!(text.placeholder, "%1");
+        assert_eq!(text.multi_select, MultiSelectModel::Single);
+    }
+
+    #[test]
+    fn command_templates_keep_argument_and_placeholder() {
+        let expected = [
+            (FILE_VERB, "--send", "%1"),
+            (DIRECTORY_VERB, "--send", "%1"),
+            (BACKGROUND_VERB, "--send", "%V"),
+            (DRIVE_VERB, "--send", "%1"),
+            (TEXT_VERB, "--send-text", "%1"),
+        ];
+        for (key, argument, placeholder) in expected {
+            let verb = spec(key);
+            assert_eq!(verb.argument, argument);
+            assert_eq!(verb.placeholder, placeholder);
+            assert_eq!(
+                command_line(Path::new(SAMPLE_EXE), verb),
+                format!("\"{SAMPLE_EXE}\" {argument} \"{placeholder}\"")
+            );
+        }
+    }
+
+    #[test]
+    fn uninstall_cleans_all_registered_keys() {
+        let keys: Vec<&str> = registered_keys().collect();
+        assert_eq!(
+            keys,
+            vec![FILE_VERB, DIRECTORY_VERB, BACKGROUND_VERB, DRIVE_VERB, TEXT_VERB]
+        );
+        let mut unique = keys.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), keys.len());
+    }
+
+    #[test]
+    fn installer_registers_and_removes_same_keys() {
+        for verb in &VERBS {
+            let delete = format!("DeleteRegKey HKCU \"{}\"", verb.key);
+            assert!(installer_line_count(&delete) >= 2, "安装前清理或卸载缺少 {}", verb.key);
+            let model = format!(
+                "WriteRegStr HKCU \"{}\" \"MultiSelectModel\" \"{}\"",
+                verb.key,
+                verb.multi_select.registry_value()
+            );
+            assert_eq!(installer_line_count(&model), 1, "MultiSelectModel 不一致：{}", verb.key);
+            let command = format!(
+                "WriteRegStr HKCU \"{}\\command\" \"\" '\"$INSTDIR\\${{APP_EXE}}\" {} \"{}\"'",
+                verb.key, verb.argument, verb.placeholder
+            );
+            assert_eq!(installer_line_count(&command), 1, "命令行不一致：{}", verb.key);
+        }
     }
 }
