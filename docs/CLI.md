@@ -320,24 +320,24 @@ bt config get <KEY> [--json]
 bt config set <KEY> [VALUE] [--json]
 ```
 
-普通配置键如下，键名大小写不敏感，连字符、下划线与无分隔写法等价：
+普通配置键如下，键名大小写不敏感；每个键接受第一列标准写法与「别名」列列出的别名，其余写法按未知键处理并退出 2：
 
 | 键 | 别名 | 类型 | 默认值 | 含义 |
 | --- | --- | --- | --- | --- |
-| `opp_chunk_size` | `oppchunk`、`opp-chunk-size` | 整数 | 65023 | OPP 分片字节数，4096 至 65023 |
+| `opp_chunk_size` | `oppchunk`、`oppchunksize`、`opp-chunk-size` | 整数 | 65023 | OPP 分片字节数，4096 至 65023 |
 | `opp_connect_timeout_s` | `oppconnecttimeout`、`opp-connect-timeout` | 整数 | 30 | OPP 连接超时秒数，1 至 3600 |
 | `opp_send_idle_timeout_s` | `oppsendtimeout`、`opp-send-idle-timeout` | 整数 | 300 | OPP 发送空闲超时秒数，1 至 86400 |
 | `opp_retry_count` | `oppretrycount`、`opp-retry-count` | 整数 | 3 | OPP 重试次数，0 至 10 |
 | `opp_retry_delay_s` | `oppretrydelay`、`opp-retry-delay` | 整数 | 3 | OPP 重试间隔秒数，0 至 300 |
-| `opp_protection` | `oppprotectionlevel`、`opp-protection` | 枚举 | auto | OPP 保护级别：auto、plain、encrypt |
+| `opp_protection` | `oppprotectionlevel`、`oppprotection`、`opp-protection` | 枚举 | auto | OPP 保护级别：auto、plain、encrypt |
 | `opp_name_bom` | `oppnameusebom`、`oppbom`、`opp-name-bom` | 布尔 | false | OPP 文件名是否携带 BOM |
-| `assistant_chunk_size` | `assistantchunk`、`assistant-chunk-size` | 整数 | 262144 | 助手通道分片字节数，4096 至 1048557 |
+| `assistant_chunk_size` | `assistantchunk`、`assistantchunksize`、`assistant-chunk-size` | 整数 | 262144 | 助手通道分片字节数，4096 至 1048557 |
 | `push_text_file_name` | `pushtextfilename`、`push-text-file-name` | 字符串 | bt-note.txt | 文本推送落盘文件名 |
 | `receive_dir` | `receivedir`、`receive-dir` | 路径 | 平台下载目录下的 BluetoothReceive | 接收目录 |
 | `receive_ask` | `receiveask`、`receive-ask` | 布尔 | true | 接收前是否询问 |
 | `mode` | `transfermode` | 枚举 | auto | 发送通道：auto、assistant、opp |
-| `notify_enabled` | `notify`、`notifications`、`notify-enabled` | 布尔 | true | 传输完成后是否发送系统通知 |
-| `close_to_tray` | `close-to-tray`、`minimize-to-tray` | 布尔 | true | 关闭窗口时最小化到托盘；false 表示关闭即退出 |
+| `notify_enabled` | `notify`、`notifications`、`notifyenabled`、`notify-enabled` | 布尔 | true | 传输完成后是否发送系统通知 |
+| `close_to_tray` | `closetotray`、`close-to-tray`、`minimizetotray`、`minimize-to-tray`、`minimize_to_tray` | 布尔 | true | 关闭窗口时最小化到托盘；false 表示关闭即退出 |
 
 布尔值接受 `true`、`false`、`1`、`0`、`on`、`off`、`yes`、`no`。两个开关默认开启，旧配置文件缺键时保持默认，升级不改变现有行为；显式设为 false 才写入配置文件。
 
