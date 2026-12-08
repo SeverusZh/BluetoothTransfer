@@ -157,7 +157,7 @@ impl BtApp {
             if self.allow_exit {
                 return;
             }
-            if self.state.tray_active {
+            if self.state.tray_active && self.state.config.close_to_tray {
                 self.save_window_state(ctx);
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));

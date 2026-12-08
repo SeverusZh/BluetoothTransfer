@@ -1,11 +1,11 @@
-//! 设置页：12 项配置、认证密码、自检、旧数据迁移与平台集成。
+//! 设置页：14 项配置、行为开关、认证密码、自检、旧数据迁移与平台集成。
 
 use std::path::PathBuf;
 
 use bt_core::{ProtectionLevel, TransferMode};
 use eframe::egui::{self, RichText};
 
-use super::{section_title, status_chip, StatusKind};
+use super::{record_control, section_title, status_chip, StatusKind};
 use crate::state::UiState;
 use crate::theme;
 
@@ -122,6 +122,38 @@ pub fn show(state: &mut UiState, ui: &mut egui::Ui) {
             ui.end_row();
         });
 
+    section_title(ui, "行为");
+    let mut autostart = state.settings.autostart_enabled;
+    if ui.checkbox(&mut autostart, "开机自启").changed() {
+        state.toggle_autostart();
+    }
+    ui.checkbox(&mut state.settings.draft.notify_enabled, "传输完成时发送系统通知");
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut state.settings.draft.close_to_tray, "关闭窗口时最小化到托盘");
+        if !state.tray_active {
+            ui.label(hint("系统托盘不可用，关闭窗口会直接退出应用"));
+        }
+    });
+    record_control(ui.ctx(), "settings-behavior", "行为", true);
+    record_control(
+        ui.ctx(),
+        "behavior-autostart",
+        "开机自启",
+        state.settings.autostart_enabled,
+    );
+    record_control(
+        ui.ctx(),
+        "behavior-notify",
+        "传输完成时发送系统通知",
+        state.settings.draft.notify_enabled,
+    );
+    record_control(
+        ui.ctx(),
+        "behavior-close-to-tray",
+        "关闭窗口时最小化到托盘",
+        state.settings.draft.close_to_tray,
+    );
+
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         if ui.add_enabled(dirty, egui::Button::new("保存设置")).clicked() {
@@ -181,10 +213,6 @@ pub fn show(state: &mut UiState, ui: &mut egui::Ui) {
         }
         if ui.button("移除").clicked() {
             state.uninstall_shell();
-        }
-        let mut autostart = state.settings.autostart_enabled;
-        if ui.checkbox(&mut autostart, "开机自启").changed() {
-            state.toggle_autostart();
         }
         if ui.button("打开数据目录").clicked() {
             state.open_data_dir();

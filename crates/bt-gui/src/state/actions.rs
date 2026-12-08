@@ -1097,25 +1097,32 @@ impl UiState {
                     self.settings.autostart_enabled = false;
                     self.info("已关闭开机自启");
                 }
-                Err(error) => self.fail(error),
+                Err(error) => self.autostart_failed("关闭", error),
             }
-        } else {
-            let exe = match bt_platform::shell::current_exe() {
-                Ok(exe) => exe,
-                Err(error) => {
-                    self.fail(error);
-                    return;
-                }
-            };
-            let entry = bt_platform::AutostartEntry::new(exe).with_args(vec!["--minimized".to_string()]);
-            match autostart.enable(&entry) {
-                Ok(()) => {
-                    self.settings.autostart_enabled = true;
-                    self.info("已开启开机自启（最小化到托盘）");
-                }
-                Err(error) => self.fail(error),
-            }
+            return;
         }
+        let exe = match bt_platform::shell::current_exe() {
+            Ok(exe) => exe,
+            Err(error) => {
+                self.autostart_failed("开启", error);
+                return;
+            }
+        };
+        let entry = bt_platform::AutostartEntry::new(exe).with_args(vec!["--minimized".to_string()]);
+        match autostart.enable(&entry) {
+            Ok(()) => {
+                self.settings.autostart_enabled = true;
+                self.info("已开启开机自启（最小化到托盘）");
+            }
+            Err(error) => self.autostart_failed("开启", error),
+        }
+    }
+
+    fn autostart_failed(&mut self, action: &str, error: BtError) {
+        self.warn(format!(
+            "开机自启{action}失败：{}；请检查当前用户对配置目录或自启项的写入权限后重试",
+            error.message()
+        ));
     }
 
     pub fn cleanup_temp_files(&mut self) {
@@ -1433,6 +1440,60 @@ mod tests {
         assert!(state.log_follow, "清屏后自动滚动应复位");
         let notice = state.notice.as_ref().expect("清屏后应有提示");
         assert!(notice.text.contains("日志文件保留"));
+    }
+
+    #[test]
+    fn disabled_notifications_still_log_job_outcome() {
+        let (mut state, _) = headless_state();
+        state.config.notify_enabled = false;
+        let before = state.logs.len();
+
+        state.notify_job(JobState::Completed, "文件.bin", "Peer", None);
+
+        assert_eq!(state.logs.len(), before + 1, "关闭通知后完成事件仍应写日志");
+        let entry = state.logs.entries().last().expect("应有日志条目");
+        assert!(entry.message.contains("发送完成"));
+        assert!(entry.message.contains("文件.bin"));
+    }
+
+    #[test]
+    fn config_patch_carries_behavior_switches_from_draft() {
+        let draft = Config {
+            notify_enabled: false,
+            close_to_tray: false,
+            ..Config::default()
+        };
+
+        let patch = UiState::config_patch(&draft);
+
+        assert_eq!(patch.notify_enabled, Some(false));
+        assert_eq!(patch.close_to_tray, Some(false));
+    }
+
+    #[test]
+    fn save_settings_applies_behavior_switches_immediately() {
+        let (mut state, backend) = headless_state();
+        state.settings.draft.notify_enabled = false;
+        state.settings.draft.close_to_tray = false;
+
+        state.save_settings();
+
+        assert!(!state.config.notify_enabled);
+        assert!(!state.config.close_to_tray);
+        assert!(!backend.config().notify_enabled);
+        assert!(!backend.config().close_to_tray);
+    }
+
+    #[test]
+    fn reset_settings_restores_behavior_switch_defaults() {
+        let (mut state, _) = headless_state();
+        state.settings.draft.notify_enabled = false;
+        state.settings.draft.close_to_tray = false;
+
+        state.reset_settings();
+
+        assert!(state.settings.draft.notify_enabled);
+        assert!(state.settings.draft.close_to_tray);
     }
 
     #[cfg(unix)]
