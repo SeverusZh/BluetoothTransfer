@@ -35,6 +35,7 @@ pub struct BtApp {
     last_window_save: Instant,
     minimized: bool,
     minimized_handled: bool,
+    hidden_for_tray: bool,
     allow_exit: bool,
     cleaned: bool,
 }
@@ -93,6 +94,7 @@ impl BtApp {
             last_window_save: Instant::now(),
             minimized: runtime.minimized,
             minimized_handled: false,
+            hidden_for_tray: false,
             allow_exit: false,
             cleaned: false,
         }
@@ -107,11 +109,13 @@ impl BtApp {
             while let Ok(message) = guard.messages().try_recv() {
                 let request = bt_platform::SendRequest::parse_cli(&message.args);
                 self.state.schedule_external(request);
+                self.hidden_for_tray = false;
                 show_and_focus(ctx);
             }
         }
         if self.state.focus_requested {
             self.state.focus_requested = false;
+            self.hidden_for_tray = false;
             show_and_focus(ctx);
         }
         let mut commands = Vec::new();
@@ -123,6 +127,11 @@ impl BtApp {
             match (reason, self.state.tray_active) {
                 (Some(reason), true) => {
                     self.state.set_tray(false, Some(reason));
+                    if self.hidden_for_tray {
+                        self.hidden_for_tray = false;
+                        show_and_focus(ctx);
+                        self.state.info("系统托盘已中断，主窗口已恢复");
+                    }
                 }
                 (None, false) => {
                     self.state.set_tray(true, None);
@@ -132,9 +141,16 @@ impl BtApp {
         }
         for command in commands {
             match command {
-                bt_platform::TrayCommand::Show => show_and_focus(ctx),
+                bt_platform::TrayCommand::Show => {
+                    self.hidden_for_tray = false;
+                    show_and_focus(ctx);
+                }
                 bt_platform::TrayCommand::Hide => {
+                    if !self.state.tray_active {
+                        continue;
+                    }
                     self.save_window_state(ctx);
+                    self.hidden_for_tray = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 }
                 bt_platform::TrayCommand::Exit => {
@@ -149,6 +165,7 @@ impl BtApp {
         if !self.minimized_handled {
             self.minimized_handled = true;
             if self.minimized && self.state.tray_active {
+                self.hidden_for_tray = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
         }
@@ -159,6 +176,7 @@ impl BtApp {
             }
             if self.state.tray_active && self.state.config.close_to_tray {
                 self.save_window_state(ctx);
+                self.hidden_for_tray = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 self.state.info("已隐藏到系统托盘，可从托盘菜单退出");
@@ -231,6 +249,7 @@ impl eframe::App for BtApp {
         });
         if !dropped.is_empty() {
             self.state.add_paths(dropped);
+            self.hidden_for_tray = false;
             show_and_focus(&ctx);
         }
         show_chrome(&mut self.state, ui);

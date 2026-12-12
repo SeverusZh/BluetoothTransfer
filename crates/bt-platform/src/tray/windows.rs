@@ -1,7 +1,7 @@
 //! Windows 托盘：独立消息线程上的 Shell_NotifyIcon 与弹出菜单。
 
-use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::Mutex;
 
 use bt_core::BtError;
 use crossbeam_channel::{Receiver, Sender};
@@ -16,19 +16,23 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW, PostThreadMessageW, RegisterClassW, SetForegroundWindow,
-    TrackPopupMenu, TranslateMessage, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, TPM_NONOTIFY, TPM_RETURNCMD,
-    WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WNDCLASSW,
+    DispatchMessageW, GetCursorPos, GetMessageW, IsWindow, KillTimer, PeekMessageW, PostMessageW, PostThreadMessageW,
+    RegisterClassW, SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, HICON, ICONINFO, MF_SEPARATOR,
+    MF_STRING, MSG, PM_NOREMOVE, TPM_NONOTIFY, TPM_RETURNCMD, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 
 use super::{icon_rgba, TrayCommand, TrayHandle};
 
 const TRAY_ID: u32 = 1;
+const RETRY_TIMER_ID: usize = 1;
 const CALLBACK_MESSAGE: u32 = WM_APP + 1;
 const TIP: &str = "蓝牙传输";
 
-static COMMANDS: OnceLock<Sender<TrayCommand>> = OnceLock::new();
 static ICON: AtomicIsize = AtomicIsize::new(0);
+static ICON_AVAILABLE: AtomicBool = AtomicBool::new(false);
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static COMMANDS: Mutex<Option<Sender<TrayCommand>>> = Mutex::new(None);
 
 pub struct WindowsTrayHandle {
     commands: Receiver<TrayCommand>,
@@ -41,43 +45,71 @@ impl TrayHandle for WindowsTrayHandle {
     fn commands(&self) -> Receiver<TrayCommand> {
         self.commands.clone()
     }
+
+    fn unavailable_reason(&self) -> Option<String> {
+        (!ICON_AVAILABLE.load(Ordering::SeqCst)).then(|| "Windows 系统托盘图标暂时不可用，正在重试".to_string())
+    }
 }
 
 impl Drop for WindowsTrayHandle {
     fn drop(&mut self) {
         unsafe {
-            PostMessageW(self.hwnd as HWND, WM_CLOSE, 0, 0);
-            PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+            if PostMessageW(self.hwnd as HWND, WM_CLOSE, 0, 0) == 0 {
+                PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+            }
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        let icon = ICON.swap(0, Ordering::SeqCst);
-        if icon != 0 {
-            unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(icon as HICON);
-            }
+        ICON_AVAILABLE.store(false, Ordering::SeqCst);
+        TASKBAR_CREATED.store(0, Ordering::SeqCst);
+        if let Ok(mut commands) = COMMANDS.lock() {
+            *commands = None;
         }
+        destroy_icon();
     }
 }
 
 pub fn start(_state: super::TrayMenuState) -> Result<Box<dyn TrayHandle>, BtError> {
     let (sender, receiver) = crossbeam_channel::unbounded();
-    if COMMANDS.set(sender).is_err() {
+    let Ok(mut commands) = COMMANDS.lock() else {
+        return Err(BtError::internal("系统托盘命令通道无法锁定"));
+    };
+    if commands.is_some() {
         return Err(BtError::busy("系统托盘已经启动"));
     }
+    *commands = Some(sender);
+    drop(commands);
+    let (thread_id_tx, thread_id_rx) = std::sync::mpsc::sync_channel(1);
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     let thread = std::thread::Builder::new()
         .name("bt-tray".to_string())
-        .spawn(move || run_message_loop(ready_tx))
-        .map_err(|error| BtError::internal(format!("启动托盘线程失败：{error}")))?;
+        .spawn(move || run_message_loop(thread_id_tx, ready_tx))
+        .map_err(|error| {
+            reset_commands();
+            BtError::internal(format!("启动托盘线程失败：{error}"))
+        })?;
+    let thread_id = match thread_id_rx.recv() {
+        Ok(thread_id) => thread_id,
+        Err(_) => {
+            let _ = thread.join();
+            reset_commands();
+            return Err(BtError::internal("托盘线程在初始化前退出"));
+        }
+    };
     let (hwnd, thread_id) = match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
         Ok(Ok(value)) => value,
         Ok(Err(message)) => {
             let _ = thread.join();
+            reset_commands();
             return Err(BtError::internal(message));
         }
         Err(_) => {
+            unsafe {
+                PostThreadMessageW(thread_id, WM_QUIT, 0, 0);
+            }
+            let _ = thread.join();
+            reset_commands();
             return Err(BtError::internal("托盘线程在 5 秒内未完成初始化"));
         }
     };
@@ -89,7 +121,18 @@ pub fn start(_state: super::TrayMenuState) -> Result<Box<dyn TrayHandle>, BtErro
     }))
 }
 
-fn run_message_loop(ready: std::sync::mpsc::SyncSender<Result<(isize, u32), String>>) {
+fn run_message_loop(
+    thread_id_ready: std::sync::mpsc::SyncSender<u32>,
+    ready: std::sync::mpsc::SyncSender<Result<(isize, u32), String>>,
+) {
+    let thread_id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    unsafe {
+        let mut message = zeroed_message();
+        PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+    }
+    if thread_id_ready.send(thread_id).is_err() {
+        return;
+    }
     unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
         let class_name = wide(&format!("BluetoothTransferTray-{}", std::process::id()));
@@ -106,10 +149,18 @@ fn run_message_loop(ready: std::sync::mpsc::SyncSender<Result<(isize, u32), Stri
             lpszMenuName: std::ptr::null(),
             lpszClassName: class_name.as_ptr(),
         };
-        if RegisterClassW(&window_class) == 0 {
+        if RegisterClassW(&window_class) == 0 && windows_error() != 1410 {
             let _ = ready.send(Err(format!("注册托盘窗口类失败：{}", windows_error())));
             return;
         }
+        let taskbar_created = wide("TaskbarCreated");
+        let taskbar_created =
+            windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(taskbar_created.as_ptr());
+        if taskbar_created == 0 {
+            let _ = ready.send(Err(format!("注册托盘恢复消息失败：{}", windows_error())));
+            return;
+        }
+        TASKBAR_CREATED.store(taskbar_created, Ordering::SeqCst);
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -150,13 +201,18 @@ fn run_message_loop(ready: std::sync::mpsc::SyncSender<Result<(isize, u32), Stri
         if Shell_NotifyIconW(NIM_ADD, &data) == 0 {
             let _ = ready.send(Err(format!("添加托盘图标失败：{}", windows_error())));
             windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(icon);
+            ICON.store(0, Ordering::SeqCst);
             DestroyWindow(hwnd);
             return;
         }
-        let thread_id = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+        ICON_AVAILABLE.store(true, Ordering::SeqCst);
+        schedule_retry(hwnd, false);
         if ready.send(Ok((hwnd as isize, thread_id))).is_err() {
             Shell_NotifyIconW(NIM_DELETE, &data);
             DestroyWindow(hwnd);
+            windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(icon);
+            ICON.store(0, Ordering::SeqCst);
+            ICON_AVAILABLE.store(false, Ordering::SeqCst);
             return;
         }
         let mut message = zeroed_message();
@@ -168,10 +224,29 @@ fn run_message_loop(ready: std::sync::mpsc::SyncSender<Result<(isize, u32), Stri
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+        if IsWindow(hwnd) != 0 {
+            DestroyWindow(hwnd);
+        } else {
+            remove_notification(hwnd);
+        }
+        let icon = ICON.swap(0, Ordering::SeqCst);
+        if icon != 0 {
+            windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(icon as HICON);
+        }
     }
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let taskbar_created = TASKBAR_CREATED.load(Ordering::SeqCst);
+    if taskbar_created != 0 && message == taskbar_created {
+        ICON_AVAILABLE.store(false, Ordering::SeqCst);
+        schedule_retry(hwnd, !restore_notification(hwnd));
+        return 0;
+    }
+    if message == WM_TIMER && wparam == RETRY_TIMER_ID {
+        schedule_retry(hwnd, !restore_notification(hwnd));
+        return 0;
+    }
     match message {
         CALLBACK_MESSAGE => {
             let event = lparam as u32;
@@ -183,14 +258,61 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             0
         }
         WM_DESTROY => {
-            let mut data = zeroed_notify_data();
-            data.hWnd = hwnd;
-            data.uID = TRAY_ID;
-            Shell_NotifyIconW(NIM_DELETE, &data);
+            ICON_AVAILABLE.store(false, Ordering::SeqCst);
+            remove_notification(hwnd);
             windows_sys::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
             0
         }
         _ => DefWindowProcW(hwnd, message, wparam, lparam),
+    }
+}
+
+unsafe fn remove_notification(hwnd: HWND) {
+    let mut data = zeroed_notify_data();
+    data.hWnd = hwnd;
+    data.uID = TRAY_ID;
+    Shell_NotifyIconW(NIM_DELETE, &data);
+}
+
+/// 重新注册托盘图标；返回是否成功。
+unsafe fn restore_notification(hwnd: HWND) -> bool {
+    let mut data = zeroed_notify_data();
+    data.hWnd = hwnd;
+    data.uID = TRAY_ID;
+    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    data.uCallbackMessage = CALLBACK_MESSAGE;
+    data.hIcon = ICON.load(Ordering::SeqCst) as HICON;
+    let tip: Vec<u16> = TIP.encode_utf16().collect();
+    for (slot, value) in data.szTip.iter_mut().zip(tip) {
+        *slot = value;
+    }
+    let added = Shell_NotifyIconW(NIM_ADD, &data) != 0;
+    ICON_AVAILABLE.store(added, Ordering::SeqCst);
+    added
+}
+
+/// 图标不可用时每 5 秒重试，恢复后停止定时器，避免线程空转。
+unsafe fn schedule_retry(hwnd: HWND, needed: bool) {
+    const RETRY_INTERVAL_MS: u32 = 5_000;
+    if needed {
+        SetTimer(hwnd, RETRY_TIMER_ID, RETRY_INTERVAL_MS, None);
+    } else {
+        KillTimer(hwnd, RETRY_TIMER_ID);
+    }
+}
+
+fn reset_commands() {
+    if let Ok(mut commands) = COMMANDS.lock() {
+        *commands = None;
+    }
+}
+
+fn destroy_icon() {
+    let icon = ICON.swap(0, Ordering::SeqCst);
+    if icon != 0 {
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(icon as HICON);
+        }
     }
 }
 
@@ -231,8 +353,10 @@ unsafe fn show_menu(hwnd: HWND) {
 }
 
 fn send_command(command: TrayCommand) {
-    if let Some(sender) = COMMANDS.get() {
-        let _ = sender.send(command);
+    if let Ok(commands) = COMMANDS.lock() {
+        if let Some(sender) = commands.as_ref() {
+            let _ = sender.send(command);
+        }
     }
 }
 
@@ -296,11 +420,24 @@ unsafe fn create_icon() -> Result<HICON, String> {
 }
 
 unsafe fn zeroed_notify_data() -> NOTIFYICONDATAW {
-    std::mem::zeroed()
+    let mut data: NOTIFYICONDATAW = std::mem::zeroed();
+    data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    data
 }
 
 unsafe fn zeroed_message() -> MSG {
     std::mem::zeroed()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_data_includes_the_windows_structure_size() {
+        let data = unsafe { zeroed_notify_data() };
+        assert_eq!(data.cbSize as usize, std::mem::size_of::<NOTIFYICONDATAW>());
+    }
 }
 
 fn windows_error() -> u32 {
