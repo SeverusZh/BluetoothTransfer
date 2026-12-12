@@ -1,7 +1,7 @@
 # 蓝牙传输
 
 [![CI](https://github.com/SeverusZh/BluetoothTransfer/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SeverusZh/BluetoothTransfer/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-2.0.7-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.0.8-blue)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 跨平台蓝牙文件传输工具，Rust 重写版本。图形界面与命令行共用同一套后端，覆盖设备发现、配对、OPP 与私有助手通道发送、断点续传、接收、记录、迁移与自检。
@@ -9,7 +9,7 @@
 发送页支持文本框 Ctrl+V 原生粘贴；剪贴板中的文件、图片或文本可作为待发送文件加入，单文件待发送项可直接编辑发送文件名，改动只影响发送名称，不修改本地文件。
 
 - 仓库：https://github.com/SeverusZh/BluetoothTransfer
-- 版本：2.0.7
+- 版本：2.0.8
 - 许可证：MIT
 - 工具链：固定 1.100.1，MSRV 1.95
 
@@ -26,27 +26,27 @@
 
 ## 下载与安装
 
-发布由 `.github/workflows/ci.yml` 负责：`main` 上的质量门禁与 Windows、Linux 打包全部通过后，自动读取根 `Cargo.toml` 的 `workspace.package.version`，创建 `v<version>` 标签并发布 Release，不需要人工打标签或手动触发。推送 `v*` 标签与在 `main` 上手动 dispatch 是兼容与兜底路径；同名 Release 已存在时幂等跳过。v2.0.7 资产在流水线首次于 `main` 通过后生成。
+发布由 `.github/workflows/ci.yml` 负责：`main` 上的质量门禁与 Windows、Linux 打包全部通过后，自动读取根 `Cargo.toml` 的 `workspace.package.version`，创建 `v<version>` 标签并发布 Release，不需要人工打标签或手动触发。推送 `v*` 标签与在 `main` 上手动 dispatch 是兼容与兜底路径；同名 Release 已存在时幂等跳过。v2.0.8 资产在流水线首次于 `main` 通过后生成。
 
 | 平台 | 产物 | 文件名 |
 | --- | --- | --- |
-| Windows | 安装器 | `BluetoothTransfer-2.0.7-setup.exe` |
-| Windows | 图形界面绿色包 | `BluetoothTransfer-2.0.7-windows-x64.zip` |
-| Windows | cli-only 包 | `BluetoothTransfer-2.0.7-cli-windows-x64.zip` |
-| Linux | deb 包 | `bluetooth-transfer_2.0.7_amd64.deb` |
-| Linux | AppImage | `BluetoothTransfer-2.0.7-x86_64.AppImage` |
+| Windows | 安装器 | `BluetoothTransfer-2.0.8-setup.exe` |
+| Windows | 图形界面绿色包 | `BluetoothTransfer-2.0.8-windows-x64.zip` |
+| Windows | cli-only 包 | `BluetoothTransfer-2.0.8-cli-windows-x64.zip` |
+| Linux | deb 包 | `bluetooth-transfer_2.0.8_amd64.deb` |
+| Linux | AppImage | `BluetoothTransfer-2.0.8-x86_64.AppImage` |
 
-下载地址形如 `https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.0.7/<文件名>`：
+下载地址形如 `https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.0.8/<文件名>`：
 
-- [BluetoothTransfer-2.0.7-setup.exe](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.0.7/BluetoothTransfer-2.0.7-setup.exe)
-- [BluetoothTransfer-2.0.7-windows-x64.zip](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.0.7/BluetoothTransfer-2.0.7-windows-x64.zip)
-- [BluetoothTransfer-2.0.7-cli-windows-x64.zip](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.0.7/BluetoothTransfer-2.0.7-cli-windows-x64.zip)
-- [bluetooth-transfer_2.0.7_amd64.deb](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.0.7/bluetooth-transfer_2.0.7_amd64.deb)
-- [BluetoothTransfer-2.0.7-x86_64.AppImage](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.0.7/BluetoothTransfer-2.0.7-x86_64.AppImage)
+- [BluetoothTransfer-2.0.8-setup.exe](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.0.8/BluetoothTransfer-2.0.8-setup.exe)
+- [BluetoothTransfer-2.0.8-windows-x64.zip](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.0.8/BluetoothTransfer-2.0.8-windows-x64.zip)
+- [BluetoothTransfer-2.0.8-cli-windows-x64.zip](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.0.8/BluetoothTransfer-2.0.8-cli-windows-x64.zip)
+- [bluetooth-transfer_2.0.8_amd64.deb](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.0.8/bluetooth-transfer_2.0.8_amd64.deb)
+- [BluetoothTransfer-2.0.8-x86_64.AppImage](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.0.8/BluetoothTransfer-2.0.8-x86_64.AppImage)
 
 ### Windows
 
-- 安装器：per-user 安装到 `%LOCALAPPDATA%\Programs\BluetoothTransfer`，写入 `HKCU`，不申请管理员权限；默认创建开始菜单项与卸载入口，可选资源管理器右键菜单、SendTo 快捷方式与开机自启。静默安装为 `BluetoothTransfer-2.0.7-setup.exe /S`。
+- 安装器：per-user 安装到 `%LOCALAPPDATA%\Programs\BluetoothTransfer`，写入 `HKCU`，不申请管理员权限；默认创建开始菜单项与卸载入口，可选资源管理器右键菜单、SendTo 快捷方式与开机自启。静默安装为 `BluetoothTransfer-2.0.8-setup.exe /S`。
 - 绿色包：解压后直接运行 `bt-gui.exe`，包内附 `LICENSE`，仓库存在 `README.md` 时一并打入。
 - cli-only 包：`bt.exe` 与 `btrecv.exe`，不链接 GUI 依赖，适合脚本与服务器环境。
 - 升级只覆盖程序文件，保留 `%LOCALAPPDATA%\BlueToothTransfer` 与 `%APPDATA%\BlueToothTransfer` 下的配置、记录与日志。
@@ -56,7 +56,7 @@
 
 ### Linux
 
-- deb 包：`sudo apt install ./bluetooth-transfer_2.0.7_amd64.deb`，安装 `/usr/bin/bt-gui`、`/usr/bin/bt`、`/usr/bin/btrecv`、桌面文件与图标。`postinst`/`postrm` 只尝试刷新桌面数据库与图标缓存，失败不阻断安装。
+- deb 包：`sudo apt install ./bluetooth-transfer_2.0.8_amd64.deb`，安装 `/usr/bin/bt-gui`、`/usr/bin/bt`、`/usr/bin/btrecv`、桌面文件与图标。`postinst`/`postrm` 只尝试刷新桌面数据库与图标缓存，失败不阻断安装。
 - AppImage：`chmod +x` 后直接运行；无 FUSE 环境使用 `APPIMAGE_EXTRACT_AND_RUN=1`。
 - 运行依赖 BlueZ 提供的 `org.bluez` D-Bus 服务；图形界面还需要 X11 或 Wayland 会话。
 
@@ -319,6 +319,7 @@ CI 在 `.github/workflows/ci.yml` 中按触发事件运行：`版本校验` 读�
 7. Ctrl+C 打断真实长传输与真实断线重连；续传语义用脚本化传输与 CLI 端到端用例验证。
 8. Android 等第三方 OPP 接收端的互操作；本次仅验证 Windows 系统蓝牙接收端。
 9. 2.0.7 新增的接收、队列与日志三处清空的真实窗口交互；完成通知与关闭到托盘两个开关的实际生效，包括通知弹出与抑制、关闭到托盘与直接退出；Windows 多选右键菜单的可见性与逐项调用在 400ms 内的合并。
+10. 2.0.8 的 Windows 托盘图标在真实桌面的显示、最小化与关闭到托盘、资源管理器重启后的图标恢复，以及托盘失效时的窗口自动恢复；本机只验证 Windows 目标类型检查与图标资源结构。
 
 开发阶段的验收记录与上述边界的细节见 `docs/ACCEPTANCE.md`，发布侧边界见 `docs/RELEASE.md`。
 

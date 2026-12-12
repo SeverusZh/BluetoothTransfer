@@ -2,7 +2,7 @@
 
 ## 版本
 
-- 工作区单一版本号写在根 `Cargo.toml` 的 `workspace.package.version`，当前为 2.0.7。
+- 工作区单一版本号写在根 `Cargo.toml` 的 `workspace.package.version`，当前为 2.0.8。
 - 发布标签必须是 `v<version>`；版本校验作业会在标签与工作区版本不一致时直接失败。
 - `main` 上的质量门禁与打包全部通过后自动创建标签并发布，不需要人工打标签或手动触发。
 - 发布流程只允许在 CI 中执行；本地脚本用于验证打包逻辑，不代替 Windows 真机安装验证。
@@ -181,6 +181,16 @@ v2.0.1 发布产物：
 
 ## 本地与 CI 验证记录
 
+### 2.0.8
+
+- `cargo test --workspace` 通过：343 项通过、0 失败，1 项需要桌面会话 D-Bus 的用例忽略；该用例在本机会话总线用 `--ignored` 单独运行通过。
+- `cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check`、`git diff --check` 通过。
+- `cargo check -p bt-platform --tests --target x86_64-pc-windows-msvc` 通过，托盘通知结构体大小断言在 Windows 目标的测试构建中编译通过；`bt-gui` 的 Windows 目标检查仍被 `libsqlite3-sys` 的 C 构建脚本阻断，缺少 MSVC `lib.exe`。
+- `packaging/generate-icons.py` 重复执行结果稳定；PNG 为 8 位 RGBA、四角透明，ICO 含 16/32/48/64/128/256 六个 32bpp 条目。
+- `packaging/release-notes.py --version 2.0.8` 抽取到 CHANGELOG 对应段落。
+
+### 历史记录
+
 已验证：
 
 - `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 通过。
@@ -222,20 +232,20 @@ cargo build --release -p bt-gui -p bt-cli
 cargo build --release -p bt-cli --no-default-features
 
 # Linux 包
-VERSION=2.0.7 packaging/linux/build-deb.sh
-VERSION=2.0.7 APPIMAGETOOL=/path/to/appimagetool packaging/linux/build-appimage.sh
+VERSION=2.0.8 packaging/linux/build-deb.sh
+VERSION=2.0.8 APPIMAGETOOL=/path/to/appimagetool packaging/linux/build-appimage.sh
 
-# Windows 安装器：显式 UTF-8 输入字符集，输出 dist/BluetoothTransfer-2.0.7-setup.exe
-python3 packaging/windows/build-installer.py --version 2.0.7 --build-dir target/release
+# Windows 安装器：显式 UTF-8 输入字符集，输出 dist/BluetoothTransfer-2.0.8-setup.exe
+python3 packaging/windows/build-installer.py --version 2.0.8 --build-dir target/release
 
 # 安装器源码编码与 PE 子系统校验
 python3 packaging/windows/check-nsi-encoding.py
 python3 packaging/windows/verify-pe.py target/release/bt-gui.exe target/release/bt.exe target/release/btrecv.exe
 
 # 从 CHANGELOG 抽取发布说明
-python3 packaging/release-notes.py --version 2.0.7 --output release-notes.md
+python3 packaging/release-notes.py --version 2.0.8 --output release-notes.md
 ```
 
 ## 图标
 
-`packaging/generate-icons.py` 生成 `packaging/windows/app.ico`、窗口图标源 `packaging/windows/app.png` 与 Linux hicolor 图标。`bt-gui` 在 Windows 构建时通过 `build.rs` 把 ico 编译进 exe 资源，并在启动时把 app.png 解码为窗口图标；托盘图标由代码绘制。修改品牌色或图形后重新执行该脚本。
+`packaging/generate-icons.py` 生成 `packaging/windows/app.ico`、窗口图标源 `packaging/windows/app.png` 与 Linux hicolor 图标。`bt-gui` 在 Windows 构建时通过 `build.rs` 把 ico 编译进 exe 资源，并在启动时把 app.png 解码为窗口图标；托盘图标由 app.png 缩放生成，与窗口和安装包共用同一图案。修改品牌色或图形后重新执行该脚本。
