@@ -429,6 +429,14 @@ unsafe fn zeroed_message() -> MSG {
     std::mem::zeroed()
 }
 
+fn windows_error() -> u32 {
+    unsafe { windows_sys::Win32::Foundation::GetLastError() }
+}
+
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,12 +446,4 @@ mod tests {
         let data = unsafe { zeroed_notify_data() };
         assert_eq!(data.cbSize as usize, std::mem::size_of::<NOTIFYICONDATAW>());
     }
-}
-
-fn windows_error() -> u32 {
-    unsafe { windows_sys::Win32::Foundation::GetLastError() }
-}
-
-fn wide(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
 }
