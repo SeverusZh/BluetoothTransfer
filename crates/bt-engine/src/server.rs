@@ -177,6 +177,12 @@ pub fn serve_connection(
                     let _ = send_error(stream, ErrorCode::Mismatch, &message);
                     return failed(Some(hello), &message, true);
                 }
+                if data.bytes.is_empty() {
+                    let message = "DATA 分片不能为空".to_string();
+                    let _ = sink.abort(&hello, false);
+                    let _ = send_error(stream, ErrorCode::Mismatch, &message);
+                    return failed(Some(hello), &message, true);
+                }
                 if data.bytes.len() as u64 > total - current {
                     let message = format!(
                         "数据超出文件大小：偏移 {current}+长度 {} 超过 {total}",
@@ -319,6 +325,9 @@ pub fn done_frame(done: &Done) -> Result<Frame, BtError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{encode_data, encode_hello, ErrorMessage};
+    use bt_core::{hex_lower, sha256};
+    use bt_transport::mock::MockStream;
 
     #[test]
     fn outcome_exposes_hello() {
@@ -337,5 +346,46 @@ mod tests {
         let frame = encode_offer(&Offer::busy()).unwrap();
         assert!(expect_kind(&frame, FrameKind::Offer).is_ok());
         assert!(expect_kind(&frame, FrameKind::Ack).is_err());
+    }
+
+    #[test]
+    fn empty_data_chunk_is_rejected() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("bt-engine-empty-data-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let content = b"data";
+        let hello = Hello::new(
+            "empty-data.bin",
+            content.len() as i64,
+            hex_lower(&sha256(content)),
+            4096,
+        );
+        let mut inbound = encode_hello(&hello).unwrap().encode();
+        inbound.extend_from_slice(
+            &Frame::new(FrameKind::Data, encode_data(0, &[]).unwrap())
+                .unwrap()
+                .encode(),
+        );
+        let mut stream = MockStream::new(None, inbound);
+        let sink = FileSink::new(&dir).unwrap();
+
+        let outcome = serve_connection(&mut stream, &sink, &mut ServerHooks::default());
+
+        assert!(matches!(outcome, ServerOutcome::Failed { .. }));
+        let mut written = std::io::Cursor::new(stream.written());
+        assert_eq!(Frame::read_from(&mut written).unwrap().kind(), FrameKind::Offer);
+        let error = Frame::read_from(&mut written).unwrap();
+        assert_eq!(error.kind(), FrameKind::Error);
+        assert_eq!(
+            ErrorMessage::decode(error.payload()).unwrap().code,
+            ErrorCode::Mismatch as i32
+        );
+        assert!(!dir.join("empty-data.bin").exists());
+        let partial = dir.join("empty-data.bin.btpart");
+        assert_eq!(std::fs::metadata(partial).unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

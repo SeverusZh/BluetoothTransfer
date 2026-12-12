@@ -158,13 +158,7 @@ pub fn send_source(
             )));
         }
         let ack = Ack::decode(frame.payload())?;
-        if ack.offset < current as i64 || ack.offset > total as i64 {
-            return Err(BtError::protocol(format!(
-                "非法 ACK 偏移 {}（当前发送偏移 {current}，文件大小 {total}）",
-                ack.offset
-            )));
-        }
-        current = ack.offset as u64;
+        current = validate_ack(end, &ack, total)?;
         progress(current, total);
     }
 
@@ -255,12 +249,17 @@ fn canceled_outcome(bytes_sent: u64, total: u64, resume_offset: u64) -> SendOutc
     }
 }
 
-/// 校验接收端返回的 ACK 是否落在允许区间。
-pub fn validate_ack(current: u64, ack: &Ack, total: u64) -> Result<u64, BtError> {
-    if ack.offset < current as i64 || ack.offset > total as i64 {
-        return Err(BtError::protocol("非法 ACK 偏移"));
+/// 校验接收端返回的 ACK 是否精确确认已发送数据块的末尾。
+pub fn validate_ack(expected_end: u64, ack: &Ack, total: u64) -> Result<u64, BtError> {
+    let expected_end_i64 = i64::try_from(expected_end).map_err(|_| BtError::protocol("ACK 偏移超出协议范围"))?;
+    let total_i64 = i64::try_from(total).map_err(|_| BtError::protocol("文件大小超出协议范围"))?;
+    if expected_end > total || ack.offset != expected_end_i64 {
+        return Err(BtError::protocol(format!(
+            "非法 ACK 偏移 {}（期望 {expected_end}，文件大小 {total_i64}）",
+            ack.offset
+        )));
     }
-    Ok(ack.offset as u64)
+    Ok(expected_end)
 }
 
 /// 便于测试的字节源发送入口。
@@ -293,11 +292,14 @@ mod tests {
     }
 
     #[test]
-    fn ack_validation_rejects_regression_and_overflow() {
+    fn ack_validation_requires_the_exact_chunk_end() {
         let ack = Ack::new(5);
         assert_eq!(validate_ack(5, &ack, 10).unwrap(), 5);
-        assert!(validate_ack(6, &ack, 10).is_err());
-        assert!(validate_ack(0, &Ack::new(11), 10).is_err());
-        assert!(validate_ack(0, &Ack::new(-1), 10).is_err());
+        assert!(validate_ack(5, &Ack::new(0), 10).is_err());
+        assert!(validate_ack(5, &Ack::new(4), 10).is_err());
+        assert!(validate_ack(5, &Ack::new(6), 10).is_err());
+        assert!(validate_ack(5, &Ack::new(11), 10).is_err());
+        assert!(validate_ack(5, &Ack::new(-1), 10).is_err());
+        assert!(validate_ack(i64::MAX as u64 + 1, &Ack::new(i64::MAX), u64::MAX).is_err());
     }
 }

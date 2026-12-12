@@ -54,14 +54,14 @@ Busy 语义：接收端单活跃。第二个并发连接在读到 HELLO 之前�
 | 顺序 | 类型 | 字段 | 约束 |
 | --- | --- | --- | --- |
 | 1 | i64 | offset | 必须等于接收端当前偏移 |
-| 2 | i32 | payloadLength | 必须等于载荷剩余字节数，且不大于 fileSize 减 offset |
-| 3 | bytes | payload | 分片内容 |
+| 2 | i32 | payloadLength | 必须等于载荷剩余字节数，且为正数、不大于 fileSize 减 offset |
+| 3 | bytes | payload | 非空分片内容 |
 
 接收端写盘并 flush 到磁盘后才回 ACK。写入越过文件末尾或偏移不连续时回 ERROR 码 3，保留半成品。
 
 ### ACK
 
-i64 偏移，表示接收端已落盘并确认的累计偏移。发送端要求 ACK 不小于当前发送偏移且不大于 fileSize，否则协议错误。
+i64 偏移，表示接收端已落盘并确认的累计偏移。协议使用停等发送：每个 DATA 后等待一个 ACK，因此 ACK 必须精确等于刚发送分片的结束偏移（`offset + payloadLength`）；无进展、跳跃或超出 `fileSize` 都是协议错误。滑动窗口与累计 ACK 不属于本版本语义。
 
 ### DONE
 
