@@ -60,8 +60,19 @@ impl WindowState {
     }
 
     fn clamp(mut self) -> Self {
-        self.width = self.width.clamp(480.0, 7680.0);
-        self.height = self.height.clamp(360.0, 4320.0);
+        let default = Self::default();
+        self.width = if self.width.is_finite() {
+            self.width.clamp(480.0, 7680.0)
+        } else {
+            default.width
+        };
+        self.height = if self.height.is_finite() {
+            self.height.clamp(360.0, 4320.0)
+        } else {
+            default.height
+        };
+        self.x = if self.x.is_finite() { self.x } else { default.x };
+        self.y = if self.y.is_finite() { self.y } else { default.y };
         self
     }
 }
@@ -91,6 +102,34 @@ mod tests {
         };
         state.save(&path).unwrap();
         assert_eq!(WindowState::load(&path), state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_replaces_non_finite_geometry_with_defaults() {
+        let dir = std::env::temp_dir().join(format!("bt-platform-window-nan-{}", std::process::id()));
+        let path = dir.join("window.state");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "width=NaN\nheight=inf\nx=-inf\ny=NaN\n").unwrap();
+
+        assert_eq!(WindowState::load(&path), WindowState::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_replaces_non_finite_geometry_with_defaults() {
+        let dir = std::env::temp_dir().join(format!("bt-platform-window-save-nan-{}", std::process::id()));
+        let path = dir.join("window.state");
+        let state = WindowState {
+            width: f32::NAN,
+            height: f32::INFINITY,
+            x: f32::NEG_INFINITY,
+            y: f32::NAN,
+            maximized: false,
+        };
+
+        state.save(&path).unwrap();
+        assert_eq!(WindowState::load(&path), WindowState::default());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
