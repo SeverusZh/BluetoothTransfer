@@ -73,7 +73,7 @@ pub fn package_entries(entries: &[ZipEntry], target: &Path) -> Result<(), BtErro
     write_zip_items_checked(target, &items)
 }
 
-/// 递归收集文件夹内文件；跳过符号链接，条目名为相对路径加前缀。
+/// 递归收集文件夹内文件；跳过符号链接，条目名逐段清洗并按大小写不敏感去重。
 pub fn collect_folder_entries(folder: &Path, prefix: &str) -> Result<Vec<ZipEntry>, BtError> {
     if !folder.is_dir() {
         return Err(BtError::not_found(format!("目录不存在 {}", folder.display())));
@@ -84,13 +84,19 @@ pub fn collect_folder_entries(folder: &Path, prefix: &str) -> Result<Vec<ZipEntr
     files.sort_by(|left, right| left.1.cmp(&right.1));
     let mut entries = Vec::with_capacity(files.len());
     for (source, relative) in files {
-        let relative = relative.to_string_lossy().replace('\\', "/");
+        let Some(relative) = folder_entry_name(&relative) else {
+            continue;
+        };
         let name = if prefix.is_empty() {
             relative
         } else {
             format!("{prefix}/{relative}")
         };
         entries.push(ZipEntry { source, name });
+    }
+    let names = dedupe_entry_names(entries.iter().map(|entry| entry.name.clone()))?;
+    for (entry, name) in entries.iter_mut().zip(names) {
+        entry.name = name;
     }
     Ok(entries)
 }
@@ -292,21 +298,29 @@ fn collect_entry_items(entries: &[ZipEntry]) -> Result<Vec<ZipItem>, BtError> {
 }
 
 fn unique_entry_names(entries: &[ZipEntry]) -> Result<Vec<String>, BtError> {
-    let mut used = std::collections::HashSet::with_capacity(entries.len());
-    let mut names = Vec::with_capacity(entries.len());
     for entry in entries {
         validate_entry_name(&entry.name)?;
-        if used.insert(entry.name.clone()) {
-            names.push(entry.name.clone());
+    }
+    dedupe_entry_names(entries.iter().map(|entry| entry.name.clone()))
+}
+
+/// 同一目录内按大小写不敏感去重，重名追加 ` (n)` 后缀。
+fn dedupe_entry_names(names: impl IntoIterator<Item = String>) -> Result<Vec<String>, BtError> {
+    let names: Vec<String> = names.into_iter().collect();
+    let mut used = std::collections::HashSet::with_capacity(names.len());
+    let mut unique = Vec::with_capacity(names.len());
+    for name in names {
+        if used.insert(name.to_lowercase()) {
+            unique.push(name);
             continue;
         }
-        let (stem, extension) = split_entry_name(&entry.name);
+        let (stem, extension) = split_entry_name(&name);
         let mut index = 1u32;
         loop {
             let candidate = format!("{stem} ({index}){extension}");
             validate_entry_name(&candidate)?;
-            if used.insert(candidate.clone()) {
-                names.push(candidate);
+            if used.insert(candidate.to_lowercase()) {
+                unique.push(candidate);
                 break;
             }
             index = index
@@ -314,12 +328,16 @@ fn unique_entry_names(entries: &[ZipEntry]) -> Result<Vec<String>, BtError> {
                 .ok_or_else(|| BtError::invalid("zip 条目重名后缀溢出"))?;
         }
     }
-    Ok(names)
+    Ok(unique)
 }
 
 fn split_entry_name(name: &str) -> (&str, &str) {
-    match name.rfind('.') {
-        Some(index) if index > 0 => (&name[..index], &name[index..]),
+    let (directory_len, file_name) = match name.rfind('/') {
+        Some(index) => (index + 1, &name[index + 1..]),
+        None => (0, name),
+    };
+    match file_name.rfind('.') {
+        Some(index) if index > 0 => name.split_at(directory_len + index),
         _ => (name, ""),
     }
 }
@@ -354,6 +372,37 @@ fn normalize_entry_prefix(prefix: &str) -> Result<&str, BtError> {
     }
     validate_entry_name(trimmed)?;
     Ok(trimmed)
+}
+
+/// 把文件夹内的相对路径逐段清洗成 zip 条目名；任一段不安全则跳过该条目。
+fn folder_entry_name(relative: &Path) -> Option<String> {
+    let mut segments = Vec::new();
+    for component in relative.components() {
+        let std::path::Component::Normal(segment) = component else {
+            return None;
+        };
+        segments.push(sanitize_entry_segment(&segment.to_string_lossy())?);
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    Some(segments.join("/"))
+}
+
+/// Windows 文件名禁用字符与控制字符替换为 `_`；空段和 `.`/`..` 视为不安全。
+fn sanitize_entry_segment(segment: &str) -> Option<String> {
+    let mut cleaned = String::with_capacity(segment.len());
+    for ch in segment.chars() {
+        match ch {
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\' => cleaned.push('_'),
+            _ if ch.is_control() => cleaned.push('_'),
+            _ => cleaned.push(ch),
+        }
+    }
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return None;
+    }
+    Some(cleaned)
 }
 
 fn archive_file_name(raw: &str) -> String {
@@ -405,16 +454,21 @@ fn collect_zip_items(sources: &[PathBuf], mode: &ZipMode) -> Result<Vec<ZipItem>
             }
         }
         ZipMode::Folder => {
+            let mut collected = Vec::new();
             for source in sources {
                 let mut files = Vec::new();
                 collect_files(source, source, &mut files)?;
                 files.sort();
                 for (path, relative) in files {
-                    items.push(ZipItem {
-                        source: path,
-                        name: relative.to_string_lossy().replace('\\', "/"),
-                    });
+                    let Some(name) = folder_entry_name(&relative) else {
+                        continue;
+                    };
+                    collected.push((path, name));
                 }
+            }
+            let names = dedupe_entry_names(collected.iter().map(|(_, name)| name.clone()))?;
+            for ((source, _), name) in collected.into_iter().zip(names) {
+                items.push(ZipItem { source, name });
             }
         }
     }
@@ -734,6 +788,24 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn whole_folder_zip_sanitizes_and_dedupes_entry_names() {
+        let dir = TempDir::new("zip-sanitize");
+        let folder = dir.0.join("my_folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("Photo.jpg"), b"upper").unwrap();
+        std::fs::write(folder.join("a:b.txt"), b"colon").unwrap();
+        std::fs::write(folder.join("photo.jpg"), b"lower").unwrap();
+        let target = dir.0.join("out.zip");
+        package_folder(&folder, &target).unwrap();
+        let names: Vec<String> = read_zip_entries(&std::fs::read(&target).unwrap())
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, vec!["Photo.jpg", "a_b.txt", "photo (1).jpg"]);
+    }
+
     #[test]
     fn single_file_zip_uses_basename() {
         let dir = TempDir::new("filezip");
@@ -980,6 +1052,46 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_entry_names_are_case_insensitive_within_a_directory() {
+        let dir = TempDir::new("entries-case-dedup");
+        let first = dir.0.join("first.bin");
+        let second = dir.0.join("second.bin");
+        std::fs::write(&first, b"one").unwrap();
+        std::fs::write(&second, b"two").unwrap();
+        let target = dir.0.join("case.zip");
+        package_entries(
+            &[
+                ZipEntry {
+                    source: first.clone(),
+                    name: "Photo.jpg".to_string(),
+                },
+                ZipEntry {
+                    source: second.clone(),
+                    name: "photo.jpg".to_string(),
+                },
+                ZipEntry {
+                    source: first,
+                    name: "other/photo.jpg".to_string(),
+                },
+                ZipEntry {
+                    source: second,
+                    name: "other/PHOTO.jpg".to_string(),
+                },
+            ],
+            &target,
+        )
+        .unwrap();
+        let names: Vec<String> = read_zip_entries(&std::fs::read(&target).unwrap())
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["Photo.jpg", "photo (1).jpg", "other/photo.jpg", "other/PHOTO (1).jpg"]
+        );
+    }
+
+    #[test]
     fn folder_entries_use_prefix_and_relative_paths() {
         let dir = TempDir::new("entries-folder");
         let folder = dir.0.join("素材");
@@ -1002,6 +1114,82 @@ mod tests {
         let empty = dir.0.join("empty");
         std::fs::create_dir_all(&empty).unwrap();
         assert!(collect_folder_entries(&empty, "empty").unwrap().is_empty());
+    }
+
+    #[test]
+    fn entry_segments_sanitize_windows_illegal_and_control_characters() {
+        assert_eq!(sanitize_entry_segment("a:b?.txt").as_deref(), Some("a_b_.txt"));
+        assert_eq!(sanitize_entry_segment("a<b>c|d*e\"f").as_deref(), Some("a_b_c_d_e_f"));
+        assert_eq!(
+            sanitize_entry_segment("ctrl\u{7}\u{1f}name").as_deref(),
+            Some("ctrl__name")
+        );
+        assert_eq!(sanitize_entry_segment(r"a\b").as_deref(), Some("a_b"));
+        assert_eq!(sanitize_entry_segment("正常名称.txt").as_deref(), Some("正常名称.txt"));
+    }
+
+    #[test]
+    fn folder_entry_names_reject_empty_and_dot_segments() {
+        assert_eq!(sanitize_entry_segment(""), None);
+        assert_eq!(sanitize_entry_segment("."), None);
+        assert_eq!(sanitize_entry_segment(".."), None);
+        assert_eq!(folder_entry_name(Path::new("")), None);
+        assert_eq!(folder_entry_name(Path::new(".")), None);
+        assert_eq!(folder_entry_name(Path::new("./escape.txt")), None);
+        assert_eq!(folder_entry_name(Path::new("../escape.txt")), None);
+        assert_eq!(folder_entry_name(Path::new("a/b.txt")).as_deref(), Some("a/b.txt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_zip_sanitizes_windows_illegal_and_control_characters() {
+        let dir = TempDir::new("entries-sanitize");
+        let folder = dir.0.join("folder");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::write(folder.join("a:b.txt"), b"colon").unwrap();
+        std::fs::write(folder.join("a?b.txt"), b"question").unwrap();
+        std::fs::write(folder.join("ctrl\u{7}name.txt"), b"control").unwrap();
+        std::fs::write(folder.join("sub/x*y.txt"), b"star").unwrap();
+
+        let entries = collect_folder_entries(&folder, "素材").unwrap();
+        let names: Vec<String> = entries.iter().map(|entry| entry.name.clone()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "素材/a_b.txt",
+                "素材/a_b (1).txt",
+                "素材/ctrl_name.txt",
+                "素材/sub/x_y.txt"
+            ]
+        );
+        let target = dir.0.join("sanitized.zip");
+        package_entries(&entries, &target).unwrap();
+        let written: Vec<String> = read_zip_entries(&std::fs::read(&target).unwrap())
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(written, names);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_entries_suffix_case_insensitive_collisions() {
+        let dir = TempDir::new("entries-case");
+        let folder = dir.0.join("folder");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::write(folder.join("Photo.jpg"), b"upper").unwrap();
+        std::fs::write(folder.join("photo.jpg"), b"lower").unwrap();
+        std::fs::write(folder.join("sub/Photo.jpg"), b"sub-upper").unwrap();
+        std::fs::write(folder.join("sub/photo.jpg"), b"sub-lower").unwrap();
+        let names: Vec<String> = collect_folder_entries(&folder, "")
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["Photo.jpg", "photo (1).jpg", "sub/Photo.jpg", "sub/photo (1).jpg"]
+        );
     }
 
     #[cfg(unix)]

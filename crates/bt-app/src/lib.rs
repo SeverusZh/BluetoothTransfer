@@ -306,6 +306,7 @@ pub fn pack_zip_send_items_in(
     if items.is_empty() {
         return Err(BtError::invalid("没有可打包的发送条目"));
     }
+    reject_pending_send_sources(paths, items)?;
     paths.create_dirs()?;
     let packages = PendingPackageStore::new(paths.pending_dir.clone());
     let mut texts = TextTemps::new(packages.clone());
@@ -313,6 +314,42 @@ pub fn pack_zip_send_items_in(
     let packed = packages.create_zip_from_entries(&entries, archive_name)?;
     drop(texts);
     Ok(packed)
+}
+
+/// 拒绝把 pending 目录本身或其内路径作为发送源，避免自产载荷被打进新 zip。
+fn reject_pending_send_sources(paths: &AppPaths, items: &[SendItem]) -> Result<(), BtError> {
+    let Some(path) = items.iter().find_map(|item| match &item.source {
+        SendSource::File(path) | SendSource::Folder(path) => within_pending_dir(paths, path).then_some(path.as_path()),
+        SendSource::Files(files) => files
+            .iter()
+            .find(|path| within_pending_dir(paths, path))
+            .map(PathBuf::as_path),
+        SendSource::Text(_) => None,
+    }) else {
+        return Ok(());
+    };
+    Err(BtError::invalid(format!(
+        "pending 目录是本应用产物目录，不能作为发送源：{}；请把源文件移出该目录后再发送",
+        path.display()
+    )))
+}
+
+/// 词法判断路径是否落在 pending 目录内或正好等于该目录；不要求路径存在。
+fn within_pending_dir(paths: &AppPaths, path: &Path) -> bool {
+    let (Ok(root), Ok(candidate)) = (absolute_lexical(&paths.pending_dir), absolute_lexical(path)) else {
+        return false;
+    };
+    candidate.starts_with(root)
+}
+
+fn absolute_lexical(path: &Path) -> std::io::Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(bt_core::paths::normalize_lexically(path))
+    } else {
+        Ok(bt_core::paths::normalize_lexically(
+            &std::env::current_dir()?.join(path),
+        ))
+    }
 }
 
 fn send_items_to_entries(
@@ -620,6 +657,59 @@ mod tests {
         assert!(!is_pending_source(&paths, &paths.data_dir.join("user.bin")));
         let escape = paths.pending_dir.join("..").join("user.bin");
         assert!(!is_pending_source(&paths, &escape));
+    }
+
+    #[test]
+    fn batch_zip_rejects_pending_sources_for_every_item_shape() {
+        let paths = temp_paths("pack-pending-guard");
+        paths.create_dirs().unwrap();
+        let pending_file = paths.pending_dir.join("bt_asst_pending_source.bin");
+        std::fs::write(&pending_file, b"payload").unwrap();
+        let normal = paths.data_dir.join("normal.txt");
+        std::fs::write(&normal, b"normal").unwrap();
+
+        let rejected = [
+            send_item(SendSource::File(pending_file.clone()), "source.bin"),
+            send_item(SendSource::Files(vec![normal, pending_file.clone()]), "多个文件"),
+            send_item(SendSource::Folder(paths.pending_dir.clone()), "pending"),
+        ];
+        for item in rejected {
+            let error = pack_zip_send_items_in(&paths, &[item], "拒绝").unwrap_err();
+            assert_eq!(error.kind(), bt_core::BtErrorKind::InvalidArgument);
+            assert!(
+                error.message().contains("pending 目录是本应用产物目录，不能作为发送源"),
+                "错误需说明 pending 产物目录不可作为源：{}",
+                error.message()
+            );
+        }
+        assert_eq!(
+            pending_payloads(&paths),
+            vec![pending_file],
+            "拒绝时不得产出新的 pending 载荷"
+        );
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn batch_zip_accepts_sources_outside_pending_directory() {
+        let paths = temp_paths("pack-pending-allow");
+        paths.create_dirs().unwrap();
+        let input = paths.data_dir.join("inputs");
+        let lookalike = input.join("pending-backup");
+        std::fs::create_dir_all(&lookalike).unwrap();
+        std::fs::write(lookalike.join("a.txt"), b"a").unwrap();
+        std::fs::write(input.join("plain.txt"), b"plain").unwrap();
+
+        let items = vec![
+            send_item(SendSource::File(input.join("plain.txt")), "plain.txt"),
+            send_item(SendSource::Folder(lookalike), "备份"),
+        ];
+        let packed = pack_zip_send_items_in(&paths, &items, "正常").unwrap();
+        assert_eq!(
+            zip_entry_names(&std::fs::read(&packed.path).unwrap()),
+            vec!["plain.txt", "备份/a.txt"]
+        );
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
     }
 
     #[test]
