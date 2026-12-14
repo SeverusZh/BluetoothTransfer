@@ -4,7 +4,7 @@ use eframe::egui::{self, RichText};
 
 use super::{empty_state, record_control, section_title, status_chip, StatusKind};
 use crate::format;
-use crate::state::UiState;
+use crate::state::{ReceiveOutcome, UiState};
 use crate::theme;
 
 pub fn show(state: &mut UiState, ui: &mut egui::Ui) {
@@ -122,6 +122,11 @@ pub fn show(state: &mut UiState, ui: &mut egui::Ui) {
         return;
     }
     for entry in &state.receive.completed {
+        let kind = match entry.outcome {
+            ReceiveOutcome::Completed => StatusKind::Success,
+            ReceiveOutcome::Failed => StatusKind::Danger,
+            ReceiveOutcome::Rejected | ReceiveOutcome::Canceled => StatusKind::Neutral,
+        };
         egui::Frame::new()
             .fill(theme::SURFACE)
             .stroke(egui::Stroke::new(1.0, theme::BORDER))
@@ -129,15 +134,7 @@ pub fn show(state: &mut UiState, ui: &mut egui::Ui) {
             .inner_margin(egui::Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    status_chip(
-                        ui,
-                        if entry.ok { "完成" } else { "失败" },
-                        if entry.ok {
-                            StatusKind::Success
-                        } else {
-                            StatusKind::Danger
-                        },
-                    );
+                    status_chip(ui, entry.outcome.label(), kind);
                     ui.label(RichText::new(&entry.name).strong());
                     if entry.size > 0 {
                         ui.label(
@@ -160,7 +157,12 @@ pub fn show(state: &mut UiState, ui: &mut egui::Ui) {
                     );
                 }
                 if let Some(error) = &entry.error {
-                    ui.label(RichText::new(error).color(theme::DANGER).size(12.0));
+                    let color = if entry.outcome.is_failure() {
+                        theme::DANGER
+                    } else {
+                        theme::TEXT_SECONDARY
+                    };
+                    ui.label(RichText::new(error).color(color).size(12.0));
                 }
             });
     }

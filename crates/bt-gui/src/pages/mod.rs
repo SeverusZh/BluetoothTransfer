@@ -10,9 +10,9 @@ pub mod settings;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
 
-use crate::state::UiState;
+use crate::state::{StatusTone, UiState};
 use crate::theme;
 
 /// 一帧页面渲染后的滚动度量，供无头测试断言滚动容器生效。
@@ -52,6 +52,33 @@ pub fn section_title(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).strong().size(15.0));
 }
 
+/// 主按钮：品牌蓝底白字，悬停与按下加深；禁用时改为浅灰底与次要文字色。
+pub fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
+    ui.scope(|ui| {
+        let visuals = &mut ui.style_mut().visuals;
+        let fill = if enabled { theme::BRAND } else { theme::BORDER };
+        let text_color = if enabled { Color32::WHITE } else { theme::TEXT_SECONDARY };
+        paint_primary(&mut visuals.widgets.inactive, fill, text_color);
+        if enabled {
+            paint_primary(&mut visuals.widgets.hovered, theme::BRAND_DARK, Color32::WHITE);
+            paint_primary(&mut visuals.widgets.active, theme::BRAND_DARK, Color32::WHITE);
+        } else {
+            visuals.disabled_alpha = 1.0;
+            paint_primary(&mut visuals.widgets.hovered, fill, text_color);
+            paint_primary(&mut visuals.widgets.active, fill, text_color);
+        }
+        ui.add_enabled(enabled, egui::Button::new(text).corner_radius(CornerRadius::same(6)))
+    })
+    .inner
+}
+
+fn paint_primary(widget: &mut egui::style::WidgetVisuals, fill: Color32, text: Color32) {
+    widget.weak_bg_fill = fill;
+    widget.bg_fill = fill;
+    widget.bg_stroke = Stroke::NONE;
+    widget.fg_stroke = Stroke::new(1.0, text);
+}
+
 pub fn chip(ui: &mut egui::Ui, text: &str, color: Color32) {
     egui::Frame::new()
         .fill(color)
@@ -87,6 +114,27 @@ pub enum StatusKind {
     Neutral,
 }
 
+/// 状态栏指示灯：8px 圆点加文字标签，中性态用白色填充加深色描边保证在浅色面板上可见。
+pub fn status_dot(ui: &mut egui::Ui, tone: StatusTone, label: &str, tooltip: &str) -> egui::Response {
+    let (rect, dot) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+    let center = rect.center();
+    let painter = ui.painter();
+    match tone {
+        StatusTone::Success => {
+            painter.circle_filled(center, 4.0, theme::SUCCESS);
+        }
+        StatusTone::Danger => {
+            painter.circle_filled(center, 4.0, theme::DANGER);
+        }
+        StatusTone::Neutral => {
+            painter.circle_filled(center, 4.0, Color32::WHITE);
+            painter.circle_stroke(center, 4.0, egui::Stroke::new(1.5, theme::TEXT_SECONDARY));
+        }
+    }
+    let text = ui.label(RichText::new(label).size(11.0).color(theme::TEXT_SECONDARY));
+    dot.union(text).on_hover_text(tooltip)
+}
+
 pub fn empty_state(ui: &mut egui::Ui, title: &str, hint: &str) {
     ui.add_space(24.0);
     ui.vertical_centered(|ui| {
@@ -104,6 +152,7 @@ static PROBE_ENABLED: AtomicBool = AtomicBool::new(false);
 pub struct ControlState {
     pub text: String,
     pub enabled: bool,
+    pub primary: bool,
 }
 
 /// 开启控件探针；正常运行时保持关闭，不产生额外记录。
@@ -112,6 +161,15 @@ pub fn enable_probe() {
 }
 
 pub fn record_control(ctx: &egui::Context, key: &str, text: &str, enabled: bool) {
+    record_control_state(ctx, key, text, enabled, false);
+}
+
+/// 记录主按钮状态，供无头测试校验主次层级。
+pub fn record_primary_control(ctx: &egui::Context, key: &str, text: &str, enabled: bool) {
+    record_control_state(ctx, key, text, enabled, true);
+}
+
+fn record_control_state(ctx: &egui::Context, key: &str, text: &str, enabled: bool, primary: bool) {
     if !PROBE_ENABLED.load(Ordering::Relaxed) {
         return;
     }
@@ -121,6 +179,7 @@ pub fn record_control(ctx: &egui::Context, key: &str, text: &str, enabled: bool)
             ControlState {
                 text: text.to_string(),
                 enabled,
+                primary,
             },
         );
     });
@@ -147,7 +206,7 @@ mod tests {
     use bt_core::{Channel, DeviceId, Direction, Record, RecordKind, RecordStatus, SendSource};
 
     use super::*;
-    use crate::state::{Page, ReceivedEntry, UiState};
+    use crate::state::{Page, ReceiveOutcome, ReceivedEntry, UiState};
 
     const VIEWPORT: [f32; 2] = [520.0, 220.0];
 
@@ -245,7 +304,11 @@ mod tests {
                 name: format!("接收-{index}.bin"),
                 path: Some(PathBuf::from(format!("/tmp/接收-{index}.bin"))),
                 size: 2048,
-                ok: index % 3 != 0,
+                outcome: if index % 3 != 0 {
+                    ReceiveOutcome::Completed
+                } else {
+                    ReceiveOutcome::Failed
+                },
                 error: None,
                 at: "2026-11-27T10:00:00Z".to_string(),
             })
@@ -278,6 +341,38 @@ mod tests {
         render(state, page, ctx, frame_input(time, Vec::new()));
         time += 0.016;
         time
+    }
+
+    fn primary_button_fills(ctx: &egui::Context, enabled: bool) -> Vec<Color32> {
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            primary_button(ui, "发送待发送项", enabled);
+        });
+        let fills = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => Some(rect.fill),
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        fills
+    }
+
+    fn status_dot_circles(ctx: &egui::Context, tone: StatusTone) -> Vec<(Color32, Stroke)> {
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            status_dot(ui, tone, "状态", "说明");
+        });
+        let circles = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Circle(circle) => Some((circle.fill, circle.stroke)),
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        circles
     }
 
     #[test]
@@ -394,6 +489,141 @@ mod tests {
             !control_state(&ctx, "logs-clear").expect("日志页应渲染清屏按钮").enabled,
             "内存日志为空时清屏按钮应禁用"
         );
+        let _ = time;
+    }
+
+    #[test]
+    fn send_pending_button_is_primary_and_gated_by_availability() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx);
+        enable_probe();
+        let mut state = seeded_state();
+        let mut time = 0.0;
+
+        state.send.selected_device = None;
+        time = settle(&ctx, &mut state, Page::Send, time);
+        let no_device = control_state(&ctx, "send-pending").expect("发送页应渲染发送按钮");
+        assert_eq!(no_device.text, "发送待发送项");
+        assert!(!no_device.enabled, "未选设备时发送按钮应禁用");
+        assert!(no_device.primary, "发送按钮应为主按钮");
+
+        let device = state.devices.first().map(|device| device.id);
+        state.send.selected_device = device;
+        state.send.items.clear();
+        time = settle(&ctx, &mut state, Page::Send, time);
+        assert!(
+            !control_state(&ctx, "send-pending")
+                .expect("发送页应渲染发送按钮")
+                .enabled,
+            "待发送列表为空时发送按钮应禁用"
+        );
+
+        state
+            .send
+            .items
+            .push(SendItem::from_source(SendSource::Text("自检".to_string())));
+        time = settle(&ctx, &mut state, Page::Send, time);
+        let ready = control_state(&ctx, "send-pending").expect("发送页应渲染发送按钮");
+        assert!(ready.enabled, "有设备且有内容时发送按钮应可用");
+        assert!(ready.primary, "发送按钮应为主按钮");
+        let batch = control_state(&ctx, "send-batch-zip").expect("发送页应渲染批量打包按钮");
+        assert!(!batch.primary, "批量打包按钮应保持次要样式");
+        assert!(batch.enabled, "有内容时批量打包按钮应可用");
+
+        state.send.busy = true;
+        time = settle(&ctx, &mut state, Page::Send, time);
+        assert!(
+            !control_state(&ctx, "send-pending")
+                .expect("发送页应渲染发送按钮")
+                .enabled,
+            "打包期间发送按钮应禁用"
+        );
+        assert!(
+            !control_state(&ctx, "send-batch-zip")
+                .expect("发送页应渲染批量打包按钮")
+                .enabled,
+            "打包期间批量打包按钮应禁用"
+        );
+        let _ = time;
+    }
+
+    #[test]
+    fn primary_button_paints_brand_fill_and_gray_disabled_fill() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx);
+        let enabled = primary_button_fills(&ctx, true);
+        assert!(enabled.contains(&theme::BRAND), "启用态应填充品牌蓝：{enabled:?}");
+        let disabled = primary_button_fills(&ctx, false);
+        assert!(disabled.contains(&theme::BORDER), "禁用态应填充浅灰：{disabled:?}");
+        assert!(!disabled.contains(&theme::BRAND), "禁用态不得使用品牌蓝");
+    }
+
+    #[test]
+    fn neutral_status_dot_is_outlined_and_visible_on_light_panel() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx);
+        let circles = status_dot_circles(&ctx, StatusTone::Neutral);
+        let white_fill = circles
+            .iter()
+            .any(|(fill, stroke)| *fill == Color32::WHITE && stroke.width == 0.0);
+        let outline = circles
+            .iter()
+            .any(|(_, stroke)| stroke.width >= 1.5 && stroke.color == theme::TEXT_SECONDARY);
+        assert!(
+            white_fill && outline,
+            "中性灯应为白色填充加 1.5px 深色描边：{circles:?}"
+        );
+        assert!(
+            !circles.iter().any(|(fill, _)| *fill == theme::BACKGROUND),
+            "中性灯不得与浅色面板同色：{circles:?}"
+        );
+        for (tone, expected) in [
+            (StatusTone::Success, theme::SUCCESS),
+            (StatusTone::Danger, theme::DANGER),
+        ] {
+            let circles = status_dot_circles(&ctx, tone);
+            assert!(
+                circles.iter().any(|(fill, _)| *fill == expected),
+                "{tone:?} 灯应保持主题色：{circles:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn packaging_busy_disables_list_editing_controls() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx);
+        enable_probe();
+        let mut state = seeded_state();
+        let mut time = 0.0;
+        time = settle(&ctx, &mut state, Page::Send, time);
+        for key in [
+            "send-clear",
+            "send-remove",
+            "send-choose-files",
+            "send-choose-folder",
+            "send-clipboard-content",
+        ] {
+            assert!(
+                control_state(&ctx, key).is_some_and(|control| control.enabled),
+                "空闲时 {key} 应可用"
+            );
+        }
+
+        state.send.busy = true;
+        time = settle(&ctx, &mut state, Page::Send, time);
+        for key in [
+            "send-clear",
+            "send-remove",
+            "send-choose-files",
+            "send-choose-folder",
+            "send-clipboard-content",
+        ] {
+            assert!(
+                control_state(&ctx, key).is_some_and(|control| !control.enabled),
+                "打包期间 {key} 应禁用"
+            );
+        }
         let _ = time;
     }
 

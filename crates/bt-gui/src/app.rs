@@ -293,40 +293,7 @@ pub fn show_chrome(state: &mut UiState, ui: &mut egui::Ui) {
             });
         });
     });
-    if let Some(notice) = state.notice.clone() {
-        egui::Panel::top("app-notice").show(ui, |ui| {
-            let (fill, text_color) = match notice.kind {
-                NoticeKind::Info => (egui::Color32::from_rgb(233, 242, 252), theme::TEXT),
-                NoticeKind::Warn => (egui::Color32::from_rgb(255, 244, 206), theme::WARNING),
-                NoticeKind::Error => (egui::Color32::from_rgb(253, 231, 233), theme::DANGER),
-            };
-            egui::Frame::new()
-                .fill(fill)
-                .inner_margin(egui::Margin::symmetric(12, 6))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&notice.text).color(text_color).size(12.0));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("关闭").clicked() {
-                                state.dismiss_notice();
-                            }
-                        });
-                    });
-                });
-        });
-    }
-    egui::Panel::bottom("app-status").show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&state.status).size(12.0).color(theme::TEXT_SECONDARY));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                        .size(11.0)
-                        .color(theme::TEXT_SECONDARY),
-                );
-            });
-        });
-    });
+    show_status_bar(state, ui);
     egui::Panel::left("app-nav")
         .default_size(128.0)
         .resizable(false)
@@ -347,6 +314,67 @@ pub fn show_chrome(state: &mut UiState, ui: &mut egui::Ui) {
         });
     egui::CentralPanel::default().show(ui, |ui| {
         pages::show(state.page, state, ui);
+    });
+}
+
+/// 底部状态栏：左侧 10 个指示灯，中间最近消息与关闭按钮，右侧版本号；窄窗口按行换行。
+fn show_status_bar(state: &mut UiState, ui: &mut egui::Ui) {
+    let snapshot = state.status_snapshot();
+    egui::Panel::bottom("app-status").show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            for (key, indicator) in snapshot.entries() {
+                pages::status_dot(ui, indicator.tone, indicator.label, &indicator.tooltip);
+                pages::record_control(ui.ctx(), key, indicator.label, true);
+            }
+            ui.separator();
+            let (message, color) = match &state.notice {
+                Some(notice) => (
+                    notice.text.clone(),
+                    match notice.kind {
+                        NoticeKind::Info => theme::TEXT_SECONDARY,
+                        NoticeKind::Warn => theme::WARNING,
+                        NoticeKind::Error => theme::DANGER,
+                    },
+                ),
+                None => (state.status.clone(), theme::TEXT_SECONDARY),
+            };
+            let has_notice = state.notice.is_some();
+            pages::record_control(ui.ctx(), "status-message", &message, true);
+            let remaining = (ui.max_rect().right() - ui.next_widget_position().x).max(80.0);
+            let reserved = if has_notice { 80.0 } else { 56.0 };
+            let message_width = (remaining - reserved).max(80.0);
+            ui.add_sized(
+                [message_width, 16.0],
+                egui::Label::new(RichText::new(&message).size(11.0).color(color)).truncate(),
+            )
+            .on_hover_text(&message);
+            if has_notice {
+                let dismiss = ui
+                    .scope(|ui| {
+                        ui.spacing_mut().button_padding = egui::vec2(2.0, 2.0);
+                        ui.add_sized(
+                            [16.0, 16.0],
+                            egui::Button::new(RichText::new("×").size(12.0)).frame(false),
+                        )
+                    })
+                    .inner;
+                pages::record_control(ui.ctx(), "notice-dismiss", "×", true);
+                if dismiss
+                    .on_hover_text("关闭最近消息；错误消息会保留到被新消息取代或手动关闭")
+                    .clicked()
+                {
+                    state.dismiss_notice();
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                        .size(11.0)
+                        .color(theme::TEXT_SECONDARY),
+                );
+            });
+        });
     });
 }
 
@@ -411,4 +439,106 @@ fn show_and_focus(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use bt_api::{Backend, MockBackend};
+
+    use super::*;
+    use crate::state::{Notice, NoticeKind, UiState, NOTICE_WARN_TTL};
+
+    fn headless_state() -> UiState {
+        let backend = Arc::new(MockBackend::default());
+        let config = backend.config();
+        UiState::new(backend, None, None, config, bt_platform::SendRequest::default())
+    }
+
+    fn status_text(state: &mut UiState) -> String {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        pages::enable_probe();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            show_chrome(state, ui);
+        });
+        output.drop_without_applying_deltas();
+        pages::control_state(&ctx, "status-message")
+            .expect("状态栏应渲染正文")
+            .text
+    }
+
+    #[test]
+    fn dismissing_notice_restores_latest_info_status() {
+        let mut state = headless_state();
+        state.info("已加入 3 项待发送内容");
+        state.warn("路径无效，已忽略");
+        assert_eq!(state.status, "已加入 3 项待发送内容", "警告不得覆写常驻状态");
+        assert_eq!(status_text(&mut state), "路径无效，已忽略");
+
+        state.dismiss_notice();
+        assert_eq!(status_text(&mut state), "已加入 3 项待发送内容");
+
+        let mut fresh = headless_state();
+        fresh.warn("路径无效，已忽略");
+        fresh.dismiss_notice();
+        assert_eq!(status_text(&mut fresh), "就绪");
+    }
+
+    #[test]
+    fn expired_notice_without_followup_restores_ready_status() {
+        let mut state = headless_state();
+        state.warn("待发送打包失败");
+        let at = state.notice.as_ref().expect("警告消息存在").at;
+        state.expire_notice(at + NOTICE_WARN_TTL);
+
+        assert!(state.notice.is_none());
+        assert_eq!(status_text(&mut state), "就绪");
+    }
+
+    #[test]
+    fn expired_notice_reveals_later_info_status() {
+        let mut state = headless_state();
+        state.warn("待发送打包失败");
+        state.info("任务已暂停");
+        assert_eq!(status_text(&mut state), "待发送打包失败", "信息消息不覆盖未过期警告");
+
+        let at = state.notice.as_ref().expect("警告消息存在").at;
+        state.expire_notice(at + NOTICE_WARN_TTL);
+        assert_eq!(status_text(&mut state), "任务已暂停");
+    }
+
+    #[test]
+    fn status_bar_renders_ten_indicators_with_dismiss_and_without_top_notice() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        pages::enable_probe();
+        let mut state = headless_state();
+        state.notice = Some(Notice::new(NoticeKind::Warn, "测试警告"));
+        let base = std::cell::Cell::new(egui::Id::NULL);
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            base.set(ui.scope_id());
+            show_chrome(&mut state, ui);
+        });
+        output.drop_without_applying_deltas();
+        let base = base.get();
+        assert!(
+            egui::PanelState::load(&ctx, base.with("app-status")).is_some(),
+            "底部状态栏应渲染"
+        );
+        assert!(
+            egui::PanelState::load(&ctx, base.with("app-notice")).is_none(),
+            "顶部提示条不应再渲染"
+        );
+        let snapshot = state.status_snapshot();
+        assert_eq!(snapshot.entries().len(), 10);
+        for (key, indicator) in snapshot.entries() {
+            let control = pages::control_state(&ctx, key).unwrap_or_else(|| panic!("{key} 未渲染"));
+            assert_eq!(control.text, indicator.label, "{key}");
+        }
+        let dismiss = pages::control_state(&ctx, "notice-dismiss").expect("有消息时应渲染关闭按钮");
+        assert_eq!(dismiss.text, "×");
+        assert!(dismiss.enabled);
+    }
 }

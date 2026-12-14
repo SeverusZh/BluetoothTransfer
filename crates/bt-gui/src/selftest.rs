@@ -5,12 +5,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bt_api::{Backend, Event, JobState, LogLevel, MockBackend, SelftestReport};
+use bt_api::{Backend, Event, JobState, LogLevel, MockBackend, SelftestReport, SendItem};
 use bt_core::{DeviceId, Direction, Record, RecordKind, RecordStatus, SendSource};
 use eframe::egui;
 
 use crate::app::render_headless;
-use crate::state::{Page, UiState};
+use crate::state::{Page, StatusTone, UiState};
 use crate::theme;
 
 pub fn run(report_file: Option<&Path>) -> Result<u8, bt_core::BtError> {
@@ -113,6 +113,18 @@ pub fn self_check() -> SelftestReport {
         render_headless(&mut state, &ctx);
         render_headless(&mut state, &ctx);
     }
+    let status_bar = status_bar_check(&mut state, &ctx);
+    report.push("status_bar", status_bar.0, status_bar.1);
+    let batch_zip = batch_zip_check(&mut state, &ctx);
+    report.push("batch_zip", batch_zip.0, batch_zip.1);
+    let send_guard = send_busy_guard_check(&mut state, &ctx);
+    report.push("send_guard", send_guard.0, send_guard.1);
+    let status_dot = neutral_dot_check(&ctx);
+    report.push("status_dot", status_dot.0, status_dot.1);
+    let notice_lifecycle = notice_lifecycle_check(&mut state);
+    report.push("notice_lifecycle", notice_lifecycle.0, notice_lifecycle.1);
+    let receive_lamp = receive_lamp_check(&mut state, &backend);
+    report.push("receive_lamp", receive_lamp.0, receive_lamp.1);
     state.page = Page::Queue;
     render_headless(&mut state, &ctx);
     let behavior_group = crate::pages::control_state(&ctx, "settings-behavior").is_some();
@@ -408,6 +420,151 @@ fn gui_zip_action(state: &mut UiState, dir: &Path) -> (bool, String) {
     let packed = state.jobs.iter().any(|job| job.item.display_name == "gui-zip.txt.zip");
     let cleaned = state.zip_payloads.is_empty();
     (packed && cleaned, format!("zip 任务 {packed}，临时产物清理 {cleaned}"))
+}
+
+fn status_bar_check(state: &mut UiState, ctx: &egui::Context) -> (bool, String) {
+    render_headless(state, ctx);
+    let snapshot = state.status_snapshot();
+    let mut matched = 0;
+    for (key, indicator) in snapshot.entries() {
+        if crate::pages::control_state(ctx, key).is_some_and(|control| control.text == indicator.label) {
+            matched += 1;
+        }
+    }
+    (matched == 10, format!("状态栏指示灯 {matched}/10"))
+}
+
+fn batch_zip_check(state: &mut UiState, ctx: &egui::Context) -> (bool, String) {
+    state.send.items.clear();
+    state.send.warnings.clear();
+    state.send.busy = false;
+    state.page = Page::Send;
+    render_headless(state, ctx);
+    let empty_disabled = crate::pages::control_state(ctx, "send-batch-zip")
+        .is_some_and(|control| control.text == "打包为 zip 发送" && !control.enabled);
+    state
+        .send
+        .items
+        .push(SendItem::from_source(SendSource::Text("自检".to_string())));
+    render_headless(state, ctx);
+    let ready_enabled = crate::pages::control_state(ctx, "send-batch-zip").is_some_and(|control| control.enabled);
+    state.send.items.clear();
+    (
+        empty_disabled && ready_enabled,
+        format!("空列表禁用 {empty_disabled}，有内容可用 {ready_enabled}"),
+    )
+}
+
+fn send_busy_guard_check(state: &mut UiState, ctx: &egui::Context) -> (bool, String) {
+    state.send.items.clear();
+    state
+        .send
+        .items
+        .push(SendItem::from_source(SendSource::Text("自检".to_string())));
+    state.page = Page::Send;
+    let keys = [
+        "send-clear",
+        "send-remove",
+        "send-choose-files",
+        "send-choose-folder",
+        "send-clipboard-content",
+    ];
+    state.send.busy = true;
+    render_headless(state, ctx);
+    let disabled = keys
+        .iter()
+        .all(|key| crate::pages::control_state(ctx, key).is_some_and(|control| !control.enabled));
+    state.send.busy = false;
+    render_headless(state, ctx);
+    let enabled = keys
+        .iter()
+        .all(|key| crate::pages::control_state(ctx, key).is_some_and(|control| control.enabled));
+    state.send.items.clear();
+    (
+        disabled && enabled,
+        format!("打包期间禁用列表编辑 {disabled}，空闲恢复 {enabled}"),
+    )
+}
+
+fn neutral_dot_check(ctx: &egui::Context) -> (bool, String) {
+    let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::pages::status_dot(ui, StatusTone::Neutral, "中性", "自检");
+    });
+    let circles: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Circle(circle) => Some((circle.fill, circle.stroke)),
+            _ => None,
+        })
+        .collect();
+    let white_fill = circles
+        .iter()
+        .any(|(fill, stroke)| *fill == egui::Color32::WHITE && stroke.width == 0.0);
+    let outline = circles
+        .iter()
+        .any(|(_, stroke)| stroke.width >= 1.5 && stroke.color == theme::TEXT_SECONDARY);
+    let visible = white_fill && outline;
+    output.drop_without_applying_deltas();
+    (
+        visible,
+        if visible {
+            "中性灯白色填充加深色描边".to_string()
+        } else {
+            "中性灯仍与面板同色或描边不足".to_string()
+        },
+    )
+}
+
+fn notice_lifecycle_check(state: &mut UiState) -> (bool, String) {
+    state.info("自检常驻");
+    state.notice = Some(crate::state::Notice::new(crate::state::NoticeKind::Warn, "自检警告"));
+    state.expire_notice(Instant::now() + Duration::from_secs(12));
+    let warn_expired = state.notice.is_none() && state.status == "自检常驻";
+    state.notice = Some(crate::state::Notice::new(crate::state::NoticeKind::Error, "自检错误"));
+    state.expire_notice(Instant::now() + Duration::from_secs(3600));
+    let error_kept = state.notice.is_some();
+    state.notice = Some(crate::state::Notice::new(crate::state::NoticeKind::Info, "自检信息"));
+    state.expire_notice(Instant::now() + Duration::from_secs(6));
+    let info_expired = state.notice.is_none();
+    state.notice = Some(crate::state::Notice::new(crate::state::NoticeKind::Warn, "自检关闭"));
+    state.dismiss_notice();
+    let dismissed = state.notice.is_none();
+    (
+        warn_expired && error_kept && info_expired && dismissed,
+        format!("警告过期 {warn_expired}，信息过期 {info_expired}，错误保留 {error_kept}，手动关闭 {dismissed}"),
+    )
+}
+
+fn receive_lamp_check(state: &mut UiState, backend: &Arc<MockBackend>) -> (bool, String) {
+    state.receive.listening = true;
+    state.receive.last_error = None;
+    backend.emit(Event::ReceiveDone {
+        ok: false,
+        path: None,
+        error: Some("已拒绝接收".to_string()),
+    });
+    state.poll();
+    let rejected = state.status_snapshot().receive.tone != StatusTone::Danger && state.receive.last_error.is_none();
+    backend.emit(Event::ReceiveDone {
+        ok: false,
+        path: None,
+        error: Some("自检对端中断".to_string()),
+    });
+    state.poll();
+    let failed = state.status_snapshot().receive;
+    let red = failed.tone == StatusTone::Danger && failed.tooltip.contains("自检对端中断");
+    backend.emit(Event::ReceiveDone {
+        ok: true,
+        path: Some(PathBuf::from("/tmp/自检接收.bin")),
+        error: None,
+    });
+    state.poll();
+    let recovered = state.status_snapshot().receive.tone == StatusTone::Success;
+    (
+        rejected && red && recovered,
+        format!("拒绝不报红 {rejected}，失败红灯 {red}，成功后恢复 {recovered}"),
+    )
 }
 
 fn zip_round_trip(dir: &std::path::Path, paths: &bt_app::AppPaths) -> (bool, String) {
