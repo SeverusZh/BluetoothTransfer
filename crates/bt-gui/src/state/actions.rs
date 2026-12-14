@@ -267,6 +267,10 @@ impl UiState {
     }
 
     pub fn remove_send_item(&mut self, index: usize) {
+        if self.send.busy {
+            self.warn("正在打包待发送内容，完成后再修改待发送列表");
+            return;
+        }
         let temp_path = self.send.items.get(index).and_then(|item| match &item.source {
             SendSource::File(path) if is_own_temp_file(path) => Some(path.clone()),
             _ => None,
@@ -280,6 +284,10 @@ impl UiState {
     }
 
     pub fn clear_send_items(&mut self) {
+        if self.send.busy {
+            self.warn("正在打包待发送内容，完成后再修改待发送列表");
+            return;
+        }
         let temp_paths: Vec<PathBuf> = self
             .send
             .items
@@ -296,6 +304,34 @@ impl UiState {
         self.send.warnings.clear();
     }
 
+    fn same_pending_item(sent: &SendItem, current: &SendItem) -> bool {
+        sent.source == current.source
+            && sent.display_name == current.display_name
+            && sent.total_bytes == current.total_bytes
+    }
+
+    /// 只移除本次打包快照中的条目；打包期间拖放或外部投递加入的新条目保留。
+    fn discard_sent_snapshot(&mut self, snapshot: &[SendItem]) {
+        let mut pending = snapshot.to_vec();
+        let mut temp_paths = Vec::new();
+        self.send.items.retain(|item| {
+            let Some(index) = pending.iter().position(|sent| Self::same_pending_item(sent, item)) else {
+                return true;
+            };
+            pending.remove(index);
+            if let SendSource::File(path) = &item.source {
+                if is_own_temp_file(path) {
+                    temp_paths.push(path.clone());
+                }
+            }
+            false
+        });
+        for path in temp_paths {
+            self.discard_temp_file(&path);
+        }
+        self.send.warnings.clear();
+    }
+
     fn discard_temp_file(&mut self, path: &Path) {
         if is_own_temp_file(path) {
             let _ = std::fs::remove_file(path);
@@ -304,6 +340,10 @@ impl UiState {
     }
 
     pub fn choose_send_files(&mut self) {
+        if self.send.busy {
+            self.warn("正在打包待发送内容，完成后再修改待发送列表");
+            return;
+        }
         self.spawn_task(|| {
             let picked = bt_platform::pick_files("选择要发送的文件");
             Box::new(move |state: &mut UiState| {
@@ -328,6 +368,10 @@ impl UiState {
     }
 
     pub fn choose_send_folder(&mut self) {
+        if self.send.busy {
+            self.warn("正在打包待发送内容，完成后再修改待发送列表");
+            return;
+        }
         self.spawn_task(|| {
             let picked = bt_platform::pick_folder("选择要发送的文件夹", None);
             Box::new(move |state: &mut UiState| {
@@ -357,6 +401,10 @@ impl UiState {
     }
 
     pub fn read_clipboard_content(&mut self) {
+        if self.send.busy {
+            self.warn("正在打包待发送内容，完成后再修改待发送列表");
+            return;
+        }
         self.spawn_task(|| {
             let clipboard = bt_platform::platform_clipboard();
             let result = collect_clipboard_payload(clipboard.as_ref());
@@ -562,6 +610,7 @@ impl UiState {
         };
         let channel = self.send.channel.channel();
         let count = items.len();
+        let snapshot = items.clone();
         let backend = self.backend.clone();
         self.send.busy = true;
         self.spawn_task(move || {
@@ -598,7 +647,7 @@ impl UiState {
                                 state.settle_zip_payload(*id);
                             }
                         }
-                        state.clear_send_items();
+                        state.discard_sent_snapshot(&snapshot);
                         state.succeed(format!("已打包 {count} 项为 zip 并加入队列"));
                     }
                     Err(error) => state.fail(error),
@@ -643,6 +692,9 @@ impl UiState {
     pub fn retry_job(&mut self, job: JobId) {
         match self.backend.retry_job(job) {
             Ok(()) => self.info("任务已重新加入队列"),
+            Err(error) if error.kind() == BtErrorKind::NotFound => {
+                self.warn("源文件已清理，无法重试；请重新选择文件并打包")
+            }
             Err(error) => self.fail(error),
         }
     }
@@ -1779,5 +1831,94 @@ mod tests {
         let pending = std::fs::read_dir(&paths.pending_dir).unwrap().count();
         assert_eq!(pending, 0, "失败路径不得残留 pending 产物");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_zip_keeps_items_added_while_packaging() {
+        let root = temp_root("batch-keep");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = bt_app::AppPaths::under(&root);
+        paths.create_dirs().unwrap();
+        let first = root.join("first.txt");
+        let later = root.join("later.txt");
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&later, b"later").unwrap();
+        let backend: bt_api::SharedBackend = Arc::new(bt_app::mock_backend(&paths).unwrap());
+        let config = backend.config();
+        let mut state = UiState::new(
+            backend.clone(),
+            Some(root.clone()),
+            Some(paths.clone()),
+            config,
+            bt_platform::SendRequest::default(),
+        );
+        state.add_files(vec![first]);
+        state.send.selected_device = Some(DeviceId::parse("AA:BB:CC:00:00:01").unwrap());
+
+        state.send_pending_as_zip();
+        assert!(state.send.busy, "打包应进入后台");
+        state.add_files(vec![later.clone()]);
+        assert_eq!(state.send.items.len(), 2, "打包期间应允许拖放或外部投递加入");
+
+        wait_until(
+            || {
+                state.poll();
+                !state.send.busy
+            },
+            "批量打包未结束",
+        );
+        state.poll();
+        assert_eq!(state.send.items.len(), 1, "打包完成后只移除快照中的旧项");
+        assert_eq!(
+            state.send.items[0].source,
+            SendSource::File(later),
+            "打包期间新加入的项应保留"
+        );
+        assert_eq!(backend.jobs().len(), 1, "打包应入队一个任务");
+        let notice = state.notice.as_ref().expect("应有成功提示");
+        assert_eq!(notice.kind, crate::state::NoticeKind::Info);
+        assert!(notice.text.contains("已打包 1 项"), "{}", notice.text);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn packaging_busy_blocks_list_editing_actions() {
+        let (mut state, _) = headless_state();
+        state.send.items = vec![
+            SendItem::from_source(SendSource::Text("一".to_string())),
+            SendItem::from_source(SendSource::Text("二".to_string())),
+        ];
+        state.send.busy = true;
+        let before = state.send.items.len();
+
+        state.clear_send_items();
+        state.remove_send_item(0);
+
+        assert_eq!(state.send.items.len(), before, "打包期间不得修改待发送列表");
+        let notice = state.notice.as_ref().expect("应提示打包期间不能修改列表");
+        assert!(notice.text.contains("正在打包"), "{}", notice.text);
+
+        state.send.busy = false;
+        state.remove_send_item(0);
+        assert_eq!(state.send.items.len(), before - 1, "打包结束后应恢复逐项移除");
+    }
+
+    #[test]
+    fn retry_missing_job_reports_cleaned_source() {
+        let (mut state, _) = headless_state();
+        state.retry_job(bt_api::JobId(404));
+        let notice = state.notice.as_ref().expect("重试失败应有提示");
+        assert_eq!(notice.kind, crate::state::NoticeKind::Warn);
+        assert!(
+            notice.text.contains("源文件已清理，无法重试；请重新选择文件并打包"),
+            "{}",
+            notice.text
+        );
+        assert!(
+            !notice.text.contains("任务不存在"),
+            "不应只显示原始错误：{}",
+            notice.text
+        );
     }
 }

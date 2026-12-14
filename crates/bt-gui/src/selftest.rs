@@ -117,6 +117,8 @@ pub fn self_check() -> SelftestReport {
     report.push("status_bar", status_bar.0, status_bar.1);
     let batch_zip = batch_zip_check(&mut state, &ctx);
     report.push("batch_zip", batch_zip.0, batch_zip.1);
+    let send_guard = send_busy_guard_check(&mut state, &ctx);
+    report.push("send_guard", send_guard.0, send_guard.1);
     state.page = Page::Queue;
     render_headless(&mut state, &ctx);
     let behavior_group = crate::pages::control_state(&ctx, "settings-behavior").is_some();
@@ -444,6 +446,37 @@ fn batch_zip_check(state: &mut UiState, ctx: &egui::Context) -> (bool, String) {
     (
         empty_disabled && ready_enabled,
         format!("空列表禁用 {empty_disabled}，有内容可用 {ready_enabled}"),
+    )
+}
+
+fn send_busy_guard_check(state: &mut UiState, ctx: &egui::Context) -> (bool, String) {
+    state.send.items.clear();
+    state
+        .send
+        .items
+        .push(SendItem::from_source(SendSource::Text("自检".to_string())));
+    state.page = Page::Send;
+    let keys = [
+        "send-clear",
+        "send-remove",
+        "send-choose-files",
+        "send-choose-folder",
+        "send-clipboard-content",
+    ];
+    state.send.busy = true;
+    render_headless(state, ctx);
+    let disabled = keys
+        .iter()
+        .all(|key| crate::pages::control_state(ctx, key).is_some_and(|control| !control.enabled));
+    state.send.busy = false;
+    render_headless(state, ctx);
+    let enabled = keys
+        .iter()
+        .all(|key| crate::pages::control_state(ctx, key).is_some_and(|control| control.enabled));
+    state.send.items.clear();
+    (
+        disabled && enabled,
+        format!("打包期间禁用列表编辑 {disabled}，空闲恢复 {enabled}"),
     )
 }
 

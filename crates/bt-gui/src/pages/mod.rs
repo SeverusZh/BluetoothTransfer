@@ -419,6 +419,44 @@ mod tests {
     }
 
     #[test]
+    fn packaging_busy_disables_list_editing_controls() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx);
+        enable_probe();
+        let mut state = seeded_state();
+        let mut time = 0.0;
+        time = settle(&ctx, &mut state, Page::Send, time);
+        for key in [
+            "send-clear",
+            "send-remove",
+            "send-choose-files",
+            "send-choose-folder",
+            "send-clipboard-content",
+        ] {
+            assert!(
+                control_state(&ctx, key).is_some_and(|control| control.enabled),
+                "空闲时 {key} 应可用"
+            );
+        }
+
+        state.send.busy = true;
+        time = settle(&ctx, &mut state, Page::Send, time);
+        for key in [
+            "send-clear",
+            "send-remove",
+            "send-choose-files",
+            "send-choose-folder",
+            "send-clipboard-content",
+        ] {
+            assert!(
+                control_state(&ctx, key).is_some_and(|control| !control.enabled),
+                "打包期间 {key} 应禁用"
+            );
+        }
+        let _ = time;
+    }
+
+    #[test]
     fn queue_clear_modal_escape_cancels_without_clearing() {
         let ctx = egui::Context::default();
         crate::theme::apply_theme(&ctx);

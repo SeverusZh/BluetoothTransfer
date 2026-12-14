@@ -10,6 +10,7 @@ use crate::state::{ChannelChoice, UiState};
 use crate::theme;
 
 pub fn show(state: &mut UiState, ui: &mut egui::Ui) {
+    let busy = state.send.busy;
     section_title(ui, "目标与通道");
     ui.horizontal(|ui| {
         ui.label("设备");
@@ -76,17 +77,31 @@ pub fn show(state: &mut UiState, ui: &mut egui::Ui) {
 
     section_title(ui, "文件与文件夹");
     ui.horizontal_wrapped(|ui| {
-        if ui.button("选择文件").clicked() {
+        let choose_files = ui
+            .add_enabled(!busy, egui::Button::new("选择文件"))
+            .on_disabled_hover_text("打包期间不能修改待发送列表；新加入的拖放或外部投递会保留");
+        record_control(ui.ctx(), "send-choose-files", "选择文件", choose_files.enabled());
+        if choose_files.clicked() {
             state.choose_send_files();
         }
-        if ui.button("选择文件夹").clicked() {
+        let choose_folder = ui
+            .add_enabled(!busy, egui::Button::new("选择文件夹"))
+            .on_disabled_hover_text("打包期间不能修改待发送列表；新加入的拖放或外部投递会保留");
+        record_control(ui.ctx(), "send-choose-folder", "选择文件夹", choose_folder.enabled());
+        if choose_folder.clicked() {
             state.choose_send_folder();
         }
-        if ui
-            .button("发送剪贴板内容")
+        let clipboard = ui
+            .add_enabled(!busy, egui::Button::new("发送剪贴板内容"))
             .on_hover_text("剪贴板中的文件、图片或文本加入待发送；单文件可编辑发送名称")
-            .clicked()
-        {
+            .on_disabled_hover_text("打包期间不能修改待发送列表；打包结束后再加入剪贴板内容");
+        record_control(
+            ui.ctx(),
+            "send-clipboard-content",
+            "发送剪贴板内容",
+            clipboard.enabled(),
+        );
+        if clipboard.clicked() {
             state.read_clipboard_content();
         }
         ui.checkbox(&mut state.send.zip_single, "单文件 zip")
@@ -104,7 +119,11 @@ pub fn show(state: &mut UiState, ui: &mut egui::Ui) {
                     .size(12.0),
             );
         }
-        if ui.button("清空").clicked() {
+        let clear = ui
+            .add_enabled(!busy, egui::Button::new("清空"))
+            .on_disabled_hover_text("打包期间不能修改待发送列表；打包结束后可清空");
+        record_control(ui.ctx(), "send-clear", "清空", clear.enabled());
+        if clear.clicked() {
             state.clear_send_items();
         }
         let send = ui.add_enabled(!state.send.items.is_empty(), egui::Button::new("发送待发送项"));
@@ -129,6 +148,7 @@ pub fn show(state: &mut UiState, ui: &mut egui::Ui) {
     if state.send.items.is_empty() {
         empty_state(ui, "待发送列表为空", "拖入文件或文件夹，或用上方按钮选择内容");
     } else {
+        record_control(ui.ctx(), "send-remove", "移除", !busy);
         let mut remove = None;
         for (index, item) in state.send.items.iter_mut().enumerate() {
             egui::Frame::new()
@@ -140,12 +160,17 @@ pub fn show(state: &mut UiState, ui: &mut egui::Ui) {
                     ui.horizontal(|ui| {
                         ui.label(kind_label(item));
                         if matches!(&item.source, SendSource::File(_)) {
-                            let response = ui.add(
+                            let response = ui.add_enabled(
+                                !busy,
                                 egui::TextEdit::singleline(&mut item.display_name)
                                     .desired_width(220.0)
                                     .hint_text("发送文件名"),
                             );
-                            response.on_hover_text("仅修改发送名称，不会重命名本地文件");
+                            if busy {
+                                response.on_disabled_hover_text("打包期间不能修改发送名称；打包结束后再编辑");
+                            } else {
+                                response.on_hover_text("仅修改发送名称，不会重命名本地文件");
+                            }
                         } else {
                             ui.label(RichText::new(&item.display_name).strong());
                         }
@@ -157,7 +182,10 @@ pub fn show(state: &mut UiState, ui: &mut egui::Ui) {
                             );
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("移除").clicked() {
+                            let button = ui
+                                .add_enabled(!busy, egui::Button::new("移除"))
+                                .on_disabled_hover_text("打包期间不能修改待发送列表；新加入的拖放或外部投递会保留");
+                            if button.clicked() {
                                 remove = Some(index);
                             }
                         });
