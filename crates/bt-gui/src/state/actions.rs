@@ -51,6 +51,16 @@ fn retained_temp_paths(jobs: &[bt_api::JobSnapshot], temp_files: &[PathBuf]) -> 
         .collect()
 }
 
+/// 重试失败文案：NotFound 多为任务已被移除，仅载荷错误才提示重新打包。
+fn retry_not_found_message(error: &BtError) -> &'static str {
+    let message = error.message();
+    if message.contains("文件不存在") || message.contains("NotFound") {
+        "源文件已清理，请重新选择并打包"
+    } else {
+        "任务不存在，可能已被移除"
+    }
+}
+
 fn collect_clipboard_payload(clipboard: &dyn bt_platform::Clipboard) -> Result<Option<ClipboardPayload>, BtError> {
     let paths = match clipboard.get_paths() {
         Ok(paths) => paths,
@@ -701,11 +711,34 @@ impl UiState {
         }
     }
 
+    /// 重试前确认本应用生成的载荷仍然存在；引擎直到执行阶段才会发现文件缺失。
+    fn produced_payload_missing(&self, job: JobId) -> bool {
+        if self.zip_payloads.get(&job).is_some_and(|path| !path.is_file()) {
+            return true;
+        }
+        let Some(entry) = self.jobs.iter().find(|entry| entry.id == job) else {
+            return false;
+        };
+        if !entry.item.produced {
+            return false;
+        }
+        match &entry.item.source {
+            SendSource::File(path) => !path.is_file(),
+            SendSource::Files(paths) => paths.iter().any(|path| !path.is_file()),
+            SendSource::Folder(path) => !path.is_dir(),
+            SendSource::Text(_) => false,
+        }
+    }
+
     pub fn retry_job(&mut self, job: JobId) {
+        if self.produced_payload_missing(job) {
+            self.warn("源文件已清理，请重新选择并打包");
+            return;
+        }
         match self.backend.retry_job(job) {
             Ok(()) => self.info("任务已重新加入队列"),
             Err(error) if error.kind() == BtErrorKind::NotFound => {
-                self.warn("源文件已清理，无法重试；请重新选择文件并打包")
+                self.warn(retry_not_found_message(&error));
             }
             Err(error) => self.fail(error),
         }
@@ -1983,19 +2016,55 @@ mod tests {
     }
 
     #[test]
-    fn retry_missing_job_reports_cleaned_source() {
+    fn retry_missing_job_reports_removed_job() {
         let (mut state, _) = headless_state();
         state.retry_job(bt_api::JobId(404));
         let notice = state.notice.as_ref().expect("重试失败应有提示");
         assert_eq!(notice.kind, crate::state::NoticeKind::Warn);
+        assert!(notice.text.contains("任务不存在，可能已被移除"), "{}", notice.text);
         assert!(
-            notice.text.contains("源文件已清理，无法重试；请重新选择文件并打包"),
+            !notice.text.contains("源文件已清理"),
+            "任务不存在时不得误报源文件已清理：{}",
+            notice.text
+        );
+    }
+
+    #[test]
+    fn retry_not_found_messages_follow_error_semantics() {
+        assert_eq!(
+            retry_not_found_message(&BtError::not_found("任务不存在 404")),
+            "任务不存在，可能已被移除"
+        );
+        assert_eq!(
+            retry_not_found_message(&BtError::not_found("源文件不存在：/tmp/gone.zip")),
+            "源文件已清理，请重新选择并打包"
+        );
+        assert_eq!(
+            retry_not_found_message(&BtError::not_found("payload NotFound")),
+            "源文件已清理，请重新选择并打包"
+        );
+    }
+
+    #[test]
+    fn retry_cleaned_produced_payload_reports_reselect() {
+        let (mut state, _) = headless_state();
+        let missing = temp_root("retry-missing").join("gone.zip");
+        let mut job = job_snapshot(JobState::Failed, false, &missing);
+        job.item.produced = true;
+        state.jobs.push(job);
+
+        state.retry_job(bt_api::JobId(1));
+
+        let notice = state.notice.as_ref().expect("重试失败应有提示");
+        assert_eq!(notice.kind, crate::state::NoticeKind::Warn);
+        assert!(
+            notice.text.contains("源文件已清理，请重新选择并打包"),
             "{}",
             notice.text
         );
         assert!(
             !notice.text.contains("任务不存在"),
-            "不应只显示原始错误：{}",
+            "载荷缺失不得误报任务不存在：{}",
             notice.text
         );
     }
