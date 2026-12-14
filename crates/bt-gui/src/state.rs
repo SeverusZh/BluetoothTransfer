@@ -19,6 +19,8 @@ use crate::theme::FontReport;
 const RECORD_DISPLAY_LIMIT: u32 = 1000;
 const EXTERNAL_DEBOUNCE: Duration = Duration::from_millis(400);
 const RECEIVE_PROBE_INTERVAL: Duration = Duration::from_secs(8);
+pub const NOTICE_INFO_TTL: Duration = Duration::from_secs(6);
+pub const NOTICE_WARN_TTL: Duration = Duration::from_secs(12);
 
 /// 页面标识。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +83,26 @@ pub enum NoticeKind {
 pub struct Notice {
     pub kind: NoticeKind,
     pub text: String,
+    pub at: Instant,
+}
+
+impl Notice {
+    pub fn new(kind: NoticeKind, text: impl Into<String>) -> Self {
+        Self {
+            kind,
+            text: text.into(),
+            at: Instant::now(),
+        }
+    }
+}
+
+/// 按档位判定消息是否过期：错误消息不自动过期，只能被新消息取代或手动关闭。
+pub fn notice_expired(kind: NoticeKind, age: Duration) -> bool {
+    match kind {
+        NoticeKind::Info => age >= NOTICE_INFO_TTL,
+        NoticeKind::Warn => age >= NOTICE_WARN_TTL,
+        NoticeKind::Error => false,
+    }
 }
 
 /// 发送通道选择。
@@ -135,9 +157,9 @@ impl StatusIndicator {
     }
 }
 
-pub const STATUS_INDICATOR_COUNT: usize = 9;
+pub const STATUS_INDICATOR_COUNT: usize = 10;
 
-/// 底部状态栏快照：后端、助手、接收、扫描、队列、待发送、通知、托盘与日志。
+/// 底部状态栏快照：后端、助手、接收、扫描、队列、待发送、通知、托盘、日志与最近操作。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusSnapshot {
     pub backend: StatusIndicator,
@@ -149,6 +171,7 @@ pub struct StatusSnapshot {
     pub notify: StatusIndicator,
     pub tray: StatusIndicator,
     pub logs: StatusIndicator,
+    pub recent: StatusIndicator,
 }
 
 impl StatusSnapshot {
@@ -163,6 +186,7 @@ impl StatusSnapshot {
             ("status-notify", &self.notify),
             ("status-tray", &self.tray),
             ("status-logs", &self.logs),
+            ("status-recent", &self.recent),
         ]
     }
 }
@@ -213,6 +237,8 @@ pub struct ReceivePage {
     pub active_total: Option<u64>,
     pub pending_ask: Option<ReceiveAsk>,
     pub completed: Vec<ReceivedEntry>,
+    /// 最近一次接收失败的原因；成功启动或成功接收后清除。
+    pub last_error: Option<String>,
     pub standalone_running: bool,
     pub probe_running: bool,
     pub probe_due: Option<Instant>,
@@ -405,10 +431,7 @@ impl UiState {
     pub fn set_backend_error(&mut self, message: String) {
         self.backend_error = Some(message.clone());
         self.logs.error(message.clone());
-        self.notice = Some(Notice {
-            kind: NoticeKind::Error,
-            text: message,
-        });
+        self.notice = Some(Notice::new(NoticeKind::Error, message));
     }
 
     pub fn set_font_report(&mut self, report: FontReport) {
@@ -427,17 +450,14 @@ impl UiState {
             Some(note) => {
                 self.logs.warn(note.clone());
                 self.status = note.clone();
-                self.notice = Some(Notice {
-                    kind: NoticeKind::Warn,
-                    text: note,
-                });
+                self.notice = Some(Notice::new(NoticeKind::Warn, note));
             }
             None if active => self.logs.info("系统托盘已启动"),
             None => self.logs.warn("系统托盘不可用，关闭窗口将直接退出"),
         }
     }
 
-    /// 把当前界面状态汇总为底部状态栏的 9 个指示灯。
+    /// 把当前界面状态汇总为底部状态栏的 10 个指示灯。
     pub fn status_snapshot(&self) -> StatusSnapshot {
         let backend = match self.backend_error.as_deref().filter(|error| !error.is_empty()) {
             Some(error) => StatusIndicator::new(StatusTone::Danger, "后端异常", format!("后端降级：{error}")),
@@ -476,6 +496,12 @@ impl UiState {
                 "接收冲突",
                 "检测到独立的 btrecv 接收进程；请先关闭它，再在接收页启动监听",
             )
+        } else if let Some(error) = self.receive.last_error.as_deref().filter(|error| !error.is_empty()) {
+            StatusIndicator::new(
+                StatusTone::Danger,
+                "接收失败",
+                format!("最近一次接收失败：{error}；重新启动接收或成功接收一次后恢复"),
+            )
         } else if self.receive.listening {
             StatusIndicator::new(StatusTone::Success, "接收监听", "接收服务正在监听")
         } else {
@@ -491,6 +517,7 @@ impl UiState {
             .iter()
             .any(|job| job.state.is_running() || job.state == JobState::Queued);
         let failed = self.jobs.iter().filter(|job| job.state == JobState::Failed).count();
+        let paused = self.jobs.iter().filter(|job| job.state == JobState::Paused).count();
         let queue = if failed > 0 {
             StatusIndicator::new(
                 StatusTone::Danger,
@@ -499,6 +526,12 @@ impl UiState {
             )
         } else if running {
             StatusIndicator::new(StatusTone::Success, "队列运行中", "队列有运行中或排队中的任务")
+        } else if paused > 0 {
+            StatusIndicator::new(
+                StatusTone::Neutral,
+                "队列 已暂停",
+                format!("{paused} 个任务已暂停，不占用运行中名额；可在队列页继续或取消"),
+            )
         } else {
             StatusIndicator::new(StatusTone::Neutral, "队列空闲", "队列没有运行中或排队中的任务")
         };
@@ -547,6 +580,20 @@ impl UiState {
             Some(error) => StatusIndicator::new(StatusTone::Danger, "日志异常", format!("日志写入失败：{error}")),
             None => StatusIndicator::new(StatusTone::Success, "日志正常", "日志正在写入磁盘"),
         };
+        let recent = match self.notice.as_ref() {
+            Some(notice) => {
+                let tone = match notice.kind {
+                    NoticeKind::Info => StatusTone::Success,
+                    NoticeKind::Warn | NoticeKind::Error => StatusTone::Danger,
+                };
+                StatusIndicator::new(tone, "最近操作", notice.text.clone())
+            }
+            None => StatusIndicator::new(
+                StatusTone::Neutral,
+                "最近操作",
+                format!("最近没有操作消息；当前状态：{}", self.status),
+            ),
+        };
         StatusSnapshot {
             backend,
             assistant,
@@ -557,6 +604,7 @@ impl UiState {
             notify,
             tray,
             logs,
+            recent,
         }
     }
 
@@ -570,30 +618,21 @@ impl UiState {
         let message = message.into();
         self.status = message.clone();
         self.logs.warn(message.clone());
-        self.notice = Some(Notice {
-            kind: NoticeKind::Warn,
-            text: message,
-        });
+        self.notice = Some(Notice::new(NoticeKind::Warn, message));
     }
 
     pub fn fail(&mut self, error: BtError) {
         let text = format!("{}（{}）", error.message(), error.kind());
         self.status = text.clone();
         self.logs.error(text.clone());
-        self.notice = Some(Notice {
-            kind: NoticeKind::Error,
-            text,
-        });
+        self.notice = Some(Notice::new(NoticeKind::Error, text));
     }
 
     pub fn succeed(&mut self, message: impl Into<String>) {
         let message = message.into();
         self.status = message.clone();
         self.logs.info(message.clone());
-        self.notice = Some(Notice {
-            kind: NoticeKind::Info,
-            text: message,
-        });
+        self.notice = Some(Notice::new(NoticeKind::Info, message));
     }
 
     pub fn spawn_task<F>(&self, work: F)
@@ -626,6 +665,17 @@ impl UiState {
         if self.filter.dirty {
             self.filter.dirty = false;
             self.reload_records();
+        }
+        self.expire_notice(Instant::now());
+    }
+
+    /// 按档位过期最近消息；错误消息保留到被新消息取代或手动关闭。
+    pub(crate) fn expire_notice(&mut self, now: Instant) {
+        let Some(notice) = self.notice.as_ref() else {
+            return;
+        };
+        if notice_expired(notice.kind, now.saturating_duration_since(notice.at)) {
+            self.notice = None;
         }
     }
 
@@ -753,12 +803,12 @@ impl UiState {
                     at: now_rfc3339(),
                 });
                 if ok {
+                    self.receive.last_error = None;
                     self.succeed(format!("接收完成：{name}"));
                 } else {
-                    self.warn(format!(
-                        "接收失败：{name}（{}）",
-                        error.clone().unwrap_or_else(|| "未知原因".to_string())
-                    ));
+                    let reason = error.clone().unwrap_or_else(|| "未知原因".to_string());
+                    self.receive.last_error = Some(format!("{name}：{reason}"));
+                    self.warn(format!("接收失败：{name}（{reason}）"));
                 }
                 self.notify_receive(ok, &name, error.as_deref());
                 self.reload_records();
@@ -855,6 +905,10 @@ impl UiState {
             let running = bt_platform::process::standalone_receiver_running();
             Box::new(move |state: &mut UiState| {
                 state.receive.standalone_running = running;
+                if running {
+                    state.receive.last_error =
+                        Some("检测到独立的 btrecv 接收进程正在运行，界面接收无法启动".to_string());
+                }
                 state.receive.probe_running = false;
             })
         });
@@ -1054,6 +1108,8 @@ mod tests {
         assert_eq!(snapshot.notify.tone, StatusTone::Success);
         assert_eq!(snapshot.tray.tone, StatusTone::Danger);
         assert_eq!(snapshot.logs.tone, StatusTone::Success);
+        assert_eq!(snapshot.recent.tone, StatusTone::Neutral);
+        assert_eq!(snapshot.recent.label, "最近操作");
     }
 
     #[test]
@@ -1093,6 +1149,134 @@ mod tests {
         assert_eq!(state.status_snapshot().queue.label, "队列失败");
         state.jobs.clear();
         assert_eq!(state.status_snapshot().queue.tone, StatusTone::Neutral);
+        state.jobs.push(job(3, JobState::Paused));
+        let paused = state.status_snapshot().queue;
+        assert_eq!(paused.tone, StatusTone::Neutral);
+        assert_eq!(paused.label, "队列 已暂停");
+        assert!(paused.tooltip.contains("已暂停"), "{}", paused.tooltip);
+    }
+
+    #[test]
+    fn receive_lamp_turns_red_after_failure_and_recovers_on_success() {
+        let mut state = state();
+        state.receive.listening = true;
+        state.apply_event(Event::ReceiveDone {
+            ok: false,
+            path: None,
+            error: Some("对端中断".to_string()),
+        });
+        assert!(state.receive.last_error.is_some());
+        let snapshot = state.status_snapshot();
+        assert_eq!(snapshot.receive.tone, StatusTone::Danger);
+        assert_eq!(snapshot.receive.label, "接收失败");
+        assert!(
+            snapshot.receive.tooltip.contains("对端中断"),
+            "{}",
+            snapshot.receive.tooltip
+        );
+
+        state.apply_event(Event::ReceiveDone {
+            ok: true,
+            path: Some(PathBuf::from("/tmp/接收成功.bin")),
+            error: None,
+        });
+        assert!(state.receive.last_error.is_none());
+        let snapshot = state.status_snapshot();
+        assert_eq!(snapshot.receive.tone, StatusTone::Success);
+        assert_eq!(snapshot.receive.label, "接收监听");
+    }
+
+    #[test]
+    fn standalone_receiver_conflict_sets_receive_error() {
+        let mut state = state();
+        state.receive.standalone_running = true;
+        state.start_receive();
+        assert!(
+            state
+                .receive
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("btrecv"),
+            "{:?}",
+            state.receive.last_error
+        );
+        assert_eq!(state.status_snapshot().receive.tone, StatusTone::Danger);
+        assert_eq!(state.status_snapshot().receive.label, "接收冲突");
+    }
+
+    #[test]
+    fn recent_indicator_follows_notice_kind() {
+        let mut state = state();
+        assert_eq!(state.status_snapshot().recent.tone, StatusTone::Neutral);
+
+        state.notice = Some(Notice::new(NoticeKind::Info, "保存成功"));
+        let info = state.status_snapshot().recent;
+        assert_eq!(info.tone, StatusTone::Success);
+        assert!(info.tooltip.contains("保存成功"), "{}", info.tooltip);
+
+        state.notice = Some(Notice::new(NoticeKind::Warn, "路径无效"));
+        assert_eq!(state.status_snapshot().recent.tone, StatusTone::Danger);
+
+        state.notice = Some(Notice::new(NoticeKind::Error, "写入失败"));
+        assert_eq!(state.status_snapshot().recent.tone, StatusTone::Danger);
+
+        state.dismiss_notice();
+        assert_eq!(state.status_snapshot().recent.tone, StatusTone::Neutral);
+    }
+
+    #[test]
+    fn notice_expiry_follows_kind_and_boundaries() {
+        assert!(!notice_expired(
+            NoticeKind::Info,
+            NOTICE_INFO_TTL - Duration::from_millis(1)
+        ));
+        assert!(notice_expired(NoticeKind::Info, NOTICE_INFO_TTL));
+        assert!(!notice_expired(
+            NoticeKind::Warn,
+            NOTICE_WARN_TTL - Duration::from_millis(1)
+        ));
+        assert!(notice_expired(NoticeKind::Warn, NOTICE_WARN_TTL));
+        assert!(!notice_expired(NoticeKind::Error, Duration::from_secs(24 * 60 * 60)));
+    }
+
+    #[test]
+    fn expire_notice_clears_short_lived_messages_and_keeps_errors() {
+        let mut state = state();
+        state.notice = Some(Notice::new(NoticeKind::Info, "提示"));
+        let info_at = state.notice.as_ref().expect("信息消息存在").at;
+        state.expire_notice(info_at + NOTICE_INFO_TTL - Duration::from_millis(1));
+        assert!(state.notice.is_some());
+        state.expire_notice(info_at + NOTICE_INFO_TTL);
+        assert!(state.notice.is_none());
+
+        state.notice = Some(Notice::new(NoticeKind::Warn, "警告"));
+        let warn_at = state.notice.as_ref().expect("警告消息存在").at;
+        state.expire_notice(warn_at + NOTICE_WARN_TTL - Duration::from_millis(1));
+        assert!(state.notice.is_some());
+        state.expire_notice(warn_at + NOTICE_WARN_TTL);
+        assert!(state.notice.is_none());
+
+        state.notice = Some(Notice::new(NoticeKind::Error, "错误"));
+        let error_at = state.notice.as_ref().expect("错误消息存在").at;
+        state.expire_notice(error_at + Duration::from_secs(3600));
+        assert!(state.notice.is_some(), "错误消息不得自动过期");
+    }
+
+    #[test]
+    fn info_status_returns_after_masking_warning_expires() {
+        let mut state = state();
+        state.warn("旧警告");
+        state.info("新状态");
+        assert_eq!(state.status, "新状态");
+        assert_eq!(state.status_snapshot().recent.tone, StatusTone::Danger);
+
+        let warning_at = state.notice.as_ref().expect("警告消息存在").at;
+        state.expire_notice(warning_at + NOTICE_WARN_TTL);
+
+        assert!(state.notice.is_none());
+        assert_eq!(state.status, "新状态", "旧警告过期后应恢复显示 status");
+        assert_eq!(state.status_snapshot().recent.tone, StatusTone::Neutral);
     }
 
     #[test]

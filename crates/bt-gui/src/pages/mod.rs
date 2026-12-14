@@ -114,7 +114,7 @@ pub enum StatusKind {
     Neutral,
 }
 
-/// 状态栏指示灯：8px 圆点加文字标签，中性态用描边保证在浅色面板上可见。
+/// 状态栏指示灯：8px 圆点加文字标签，中性态用白色填充加深色描边保证在浅色面板上可见。
 pub fn status_dot(ui: &mut egui::Ui, tone: StatusTone, label: &str, tooltip: &str) -> egui::Response {
     let (rect, dot) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
     let center = rect.center();
@@ -127,8 +127,8 @@ pub fn status_dot(ui: &mut egui::Ui, tone: StatusTone, label: &str, tooltip: &st
             painter.circle_filled(center, 4.0, theme::DANGER);
         }
         StatusTone::Neutral => {
-            painter.circle_filled(center, 4.0, theme::BACKGROUND);
-            painter.circle_stroke(center, 4.0, egui::Stroke::new(1.0, theme::BORDER));
+            painter.circle_filled(center, 4.0, Color32::WHITE);
+            painter.circle_stroke(center, 4.0, egui::Stroke::new(1.5, theme::TEXT_SECONDARY));
         }
     }
     let text = ui.label(RichText::new(label).size(11.0).color(theme::TEXT_SECONDARY));
@@ -355,6 +355,22 @@ mod tests {
         fills
     }
 
+    fn status_dot_circles(ctx: &egui::Context, tone: StatusTone) -> Vec<(Color32, Stroke)> {
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            status_dot(ui, tone, "状态", "说明");
+        });
+        let circles = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Circle(circle) => Some((circle.fill, circle.stroke)),
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        circles
+    }
+
     #[test]
     fn every_page_exceeds_small_viewport() {
         let ctx = egui::Context::default();
@@ -536,6 +552,37 @@ mod tests {
         let disabled = primary_button_fills(&ctx, false);
         assert!(disabled.contains(&theme::BORDER), "禁用态应填充浅灰：{disabled:?}");
         assert!(!disabled.contains(&theme::BRAND), "禁用态不得使用品牌蓝");
+    }
+
+    #[test]
+    fn neutral_status_dot_is_outlined_and_visible_on_light_panel() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx);
+        let circles = status_dot_circles(&ctx, StatusTone::Neutral);
+        let white_fill = circles
+            .iter()
+            .any(|(fill, stroke)| *fill == Color32::WHITE && stroke.width == 0.0);
+        let outline = circles
+            .iter()
+            .any(|(_, stroke)| stroke.width >= 1.5 && stroke.color == theme::TEXT_SECONDARY);
+        assert!(
+            white_fill && outline,
+            "中性灯应为白色填充加 1.5px 深色描边：{circles:?}"
+        );
+        assert!(
+            !circles.iter().any(|(fill, _)| *fill == theme::BACKGROUND),
+            "中性灯不得与浅色面板同色：{circles:?}"
+        );
+        for (tone, expected) in [
+            (StatusTone::Success, theme::SUCCESS),
+            (StatusTone::Danger, theme::DANGER),
+        ] {
+            let circles = status_dot_circles(&ctx, tone);
+            assert!(
+                circles.iter().any(|(fill, _)| *fill == expected),
+                "{tone:?} 灯应保持主题色：{circles:?}"
+            );
+        }
     }
 
     #[test]

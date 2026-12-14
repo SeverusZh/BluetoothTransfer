@@ -317,8 +317,8 @@ pub fn show_chrome(state: &mut UiState, ui: &mut egui::Ui) {
     });
 }
 
-/// 底部状态栏：左侧 9 个指示灯，中间最近消息，右侧版本号；窄窗口按行换行。
-fn show_status_bar(state: &UiState, ui: &mut egui::Ui) {
+/// 底部状态栏：左侧 10 个指示灯，中间最近消息与关闭按钮，右侧版本号；窄窗口按行换行。
+fn show_status_bar(state: &mut UiState, ui: &mut egui::Ui) {
     let snapshot = state.status_snapshot();
     egui::Panel::bottom("app-status").show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -339,13 +339,33 @@ fn show_status_bar(state: &UiState, ui: &mut egui::Ui) {
                 ),
                 None => (state.status.clone(), theme::TEXT_SECONDARY),
             };
+            let has_notice = state.notice.is_some();
             let remaining = (ui.max_rect().right() - ui.next_widget_position().x).max(80.0);
-            let message_width = (remaining - 56.0).max(80.0);
+            let reserved = if has_notice { 80.0 } else { 56.0 };
+            let message_width = (remaining - reserved).max(80.0);
             ui.add_sized(
                 [message_width, 16.0],
                 egui::Label::new(RichText::new(&message).size(11.0).color(color)).truncate(),
             )
             .on_hover_text(&message);
+            if has_notice {
+                let dismiss = ui
+                    .scope(|ui| {
+                        ui.spacing_mut().button_padding = egui::vec2(2.0, 2.0);
+                        ui.add_sized(
+                            [16.0, 16.0],
+                            egui::Button::new(RichText::new("×").size(12.0)).frame(false),
+                        )
+                    })
+                    .inner;
+                pages::record_control(ui.ctx(), "notice-dismiss", "×", true);
+                if dismiss
+                    .on_hover_text("关闭最近消息；错误消息会保留到被新消息取代或手动关闭")
+                    .clicked()
+                {
+                    state.dismiss_notice();
+                }
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
@@ -436,15 +456,12 @@ mod tests {
     }
 
     #[test]
-    fn status_bar_renders_nine_indicators_without_top_notice() {
+    fn status_bar_renders_ten_indicators_with_dismiss_and_without_top_notice() {
         let ctx = egui::Context::default();
         theme::apply_theme(&ctx);
         pages::enable_probe();
         let mut state = headless_state();
-        state.notice = Some(Notice {
-            kind: NoticeKind::Warn,
-            text: "测试警告".to_string(),
-        });
+        state.notice = Some(Notice::new(NoticeKind::Warn, "测试警告"));
         let base = std::cell::Cell::new(egui::Id::NULL);
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
             base.set(ui.scope_id());
@@ -461,10 +478,13 @@ mod tests {
             "顶部提示条不应再渲染"
         );
         let snapshot = state.status_snapshot();
-        assert_eq!(snapshot.entries().len(), 9);
+        assert_eq!(snapshot.entries().len(), 10);
         for (key, indicator) in snapshot.entries() {
             let control = pages::control_state(&ctx, key).unwrap_or_else(|| panic!("{key} 未渲染"));
             assert_eq!(control.text, indicator.label, "{key}");
         }
+        let dismiss = pages::control_state(&ctx, "notice-dismiss").expect("有消息时应渲染关闭按钮");
+        assert_eq!(dismiss.text, "×");
+        assert!(dismiss.enabled);
     }
 }

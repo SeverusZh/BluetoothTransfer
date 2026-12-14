@@ -10,7 +10,7 @@ use bt_core::{DeviceId, Direction, Record, RecordKind, RecordStatus, SendSource}
 use eframe::egui;
 
 use crate::app::render_headless;
-use crate::state::{Page, UiState};
+use crate::state::{Page, StatusTone, UiState};
 use crate::theme;
 
 pub fn run(report_file: Option<&Path>) -> Result<u8, bt_core::BtError> {
@@ -119,6 +119,12 @@ pub fn self_check() -> SelftestReport {
     report.push("batch_zip", batch_zip.0, batch_zip.1);
     let send_guard = send_busy_guard_check(&mut state, &ctx);
     report.push("send_guard", send_guard.0, send_guard.1);
+    let status_dot = neutral_dot_check(&ctx);
+    report.push("status_dot", status_dot.0, status_dot.1);
+    let notice_lifecycle = notice_lifecycle_check(&mut state);
+    report.push("notice_lifecycle", notice_lifecycle.0, notice_lifecycle.1);
+    let receive_lamp = receive_lamp_check(&mut state, &backend);
+    report.push("receive_lamp", receive_lamp.0, receive_lamp.1);
     state.page = Page::Queue;
     render_headless(&mut state, &ctx);
     let behavior_group = crate::pages::control_state(&ctx, "settings-behavior").is_some();
@@ -425,7 +431,7 @@ fn status_bar_check(state: &mut UiState, ctx: &egui::Context) -> (bool, String) 
             matched += 1;
         }
     }
-    (matched == 9, format!("状态栏指示灯 {matched}/9"))
+    (matched == 10, format!("状态栏指示灯 {matched}/10"))
 }
 
 fn batch_zip_check(state: &mut UiState, ctx: &egui::Context) -> (bool, String) {
@@ -478,6 +484,73 @@ fn send_busy_guard_check(state: &mut UiState, ctx: &egui::Context) -> (bool, Str
         disabled && enabled,
         format!("打包期间禁用列表编辑 {disabled}，空闲恢复 {enabled}"),
     )
+}
+
+fn neutral_dot_check(ctx: &egui::Context) -> (bool, String) {
+    let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::pages::status_dot(ui, StatusTone::Neutral, "中性", "自检");
+    });
+    let circles: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Circle(circle) => Some((circle.fill, circle.stroke)),
+            _ => None,
+        })
+        .collect();
+    let white_fill = circles
+        .iter()
+        .any(|(fill, stroke)| *fill == egui::Color32::WHITE && stroke.width == 0.0);
+    let outline = circles
+        .iter()
+        .any(|(_, stroke)| stroke.width >= 1.5 && stroke.color == theme::TEXT_SECONDARY);
+    let visible = white_fill && outline;
+    output.drop_without_applying_deltas();
+    (
+        visible,
+        if visible {
+            "中性灯白色填充加深色描边".to_string()
+        } else {
+            "中性灯仍与面板同色或描边不足".to_string()
+        },
+    )
+}
+
+fn notice_lifecycle_check(state: &mut UiState) -> (bool, String) {
+    state.notice = Some(crate::state::Notice::new(crate::state::NoticeKind::Warn, "自检警告"));
+    state.expire_notice(Instant::now() + Duration::from_secs(12));
+    let warn_expired = state.notice.is_none();
+    state.notice = Some(crate::state::Notice::new(crate::state::NoticeKind::Error, "自检错误"));
+    state.expire_notice(Instant::now() + Duration::from_secs(3600));
+    let error_kept = state.notice.is_some();
+    state.notice = Some(crate::state::Notice::new(crate::state::NoticeKind::Info, "自检信息"));
+    state.expire_notice(Instant::now() + Duration::from_secs(6));
+    let info_expired = state.notice.is_none();
+    state.dismiss_notice();
+    (
+        warn_expired && error_kept && info_expired,
+        format!("警告过期 {warn_expired}，信息过期 {info_expired}，错误保留 {error_kept}"),
+    )
+}
+
+fn receive_lamp_check(state: &mut UiState, backend: &Arc<MockBackend>) -> (bool, String) {
+    state.receive.listening = true;
+    backend.emit(Event::ReceiveDone {
+        ok: false,
+        path: None,
+        error: Some("自检对端中断".to_string()),
+    });
+    state.poll();
+    let failed = state.status_snapshot().receive;
+    let red = failed.tone == StatusTone::Danger && failed.tooltip.contains("自检对端中断");
+    backend.emit(Event::ReceiveDone {
+        ok: true,
+        path: Some(PathBuf::from("/tmp/自检接收.bin")),
+        error: None,
+    });
+    state.poll();
+    let recovered = state.status_snapshot().receive.tone == StatusTone::Success;
+    (red && recovered, format!("失败红灯 {red}，成功后恢复 {recovered}"))
 }
 
 fn zip_round_trip(dir: &std::path::Path, paths: &bt_app::AppPaths) -> (bool, String) {

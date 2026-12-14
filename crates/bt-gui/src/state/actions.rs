@@ -763,6 +763,7 @@ impl UiState {
 
     pub fn start_receive(&mut self) {
         if self.receive.standalone_running {
+            self.receive.last_error = Some("检测到独立的 btrecv 接收进程正在运行，界面接收无法启动".to_string());
             self.fail(BtError::busy(
                 "检测到独立的 btrecv 接收进程正在运行，请先关闭它，再启动界面接收",
             ));
@@ -775,15 +776,21 @@ impl UiState {
         match self.backend.start_receive(options) {
             Ok(()) => {
                 self.receive.listening = true;
+                self.receive.last_error = None;
                 self.succeed(format!("接收服务已启动，保存到 {}", self.config.receive_dir.display()));
             }
             Err(error) if error.kind() == BtErrorKind::Busy => {
-                self.fail(BtError::busy(format!(
+                let message = format!(
                     "接收服务启动失败：{}；请确认没有其它接收进程占用蓝牙服务",
                     error.message()
-                )));
+                );
+                self.receive.last_error = Some(message.clone());
+                self.fail(BtError::busy(message));
             }
-            Err(error) => self.fail(error),
+            Err(error) => {
+                self.receive.last_error = Some(format!("接收服务启动失败：{}", error.message()));
+                self.fail(error);
+            }
         }
     }
 
@@ -1008,10 +1015,7 @@ impl UiState {
         self.log_follow = true;
         let text = "内存日志已清空；已落盘日志文件保留，可在日志目录中查看".to_string();
         self.status = text.clone();
-        self.notice = Some(Notice {
-            kind: NoticeKind::Info,
-            text,
-        });
+        self.notice = Some(Notice::new(NoticeKind::Info, text));
     }
 
     pub fn open_receive_dir(&mut self) {
@@ -1199,10 +1203,10 @@ impl UiState {
                         if report.warnings.is_empty() {
                             state.succeed(report.summary);
                         } else {
-                            state.notice = Some(Notice {
-                                kind: NoticeKind::Info,
-                                text: format!("{}；{}", report.summary, report.warnings.join("；")),
-                            });
+                            state.notice = Some(Notice::new(
+                                NoticeKind::Info,
+                                format!("{}；{}", report.summary, report.warnings.join("；")),
+                            ));
                             state.status = report.summary;
                         }
                     }
