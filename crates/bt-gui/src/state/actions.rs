@@ -310,8 +310,8 @@ impl UiState {
             && sent.total_bytes == current.total_bytes
     }
 
-    /// 只移除本次打包快照中的条目；打包期间拖放或外部投递加入的新条目保留。
-    fn discard_sent_snapshot(&mut self, snapshot: &[SendItem]) {
+    /// 只移除本次打包快照中的条目与同名警告；打包期间新加入的条目与警告保留。
+    fn discard_sent_snapshot(&mut self, snapshot: &[SendItem], warnings: &[String]) {
         let mut pending = snapshot.to_vec();
         let mut temp_paths = Vec::new();
         self.send.items.retain(|item| {
@@ -329,7 +329,16 @@ impl UiState {
         for path in temp_paths {
             self.discard_temp_file(&path);
         }
-        self.send.warnings.clear();
+        let mut remaining = warnings.to_vec();
+        self.send
+            .warnings
+            .retain(|warning| match remaining.iter().position(|entry| entry == warning) {
+                Some(index) => {
+                    remaining.remove(index);
+                    false
+                }
+                None => true,
+            });
     }
 
     fn discard_temp_file(&mut self, path: &Path) {
@@ -525,6 +534,8 @@ impl UiState {
                 };
                 let wire_name = Self::zip_wire_name(&items[0].display_name);
                 let source = source_path.clone();
+                let snapshot = items.clone();
+                let warnings = self.send.warnings.clone();
                 let backend = self.backend.clone();
                 self.send.busy = true;
                 self.spawn_task(move || {
@@ -562,7 +573,7 @@ impl UiState {
                                         state.settle_zip_payload(*id);
                                     }
                                 }
-                                state.send.items.clear();
+                                state.discard_sent_snapshot(&snapshot, &warnings);
                                 state.succeed("已打包为 zip 并加入队列");
                             }
                             Err(error) => state.fail(error),
@@ -611,6 +622,7 @@ impl UiState {
         let channel = self.send.channel.channel();
         let count = items.len();
         let snapshot = items.clone();
+        let warnings = self.send.warnings.clone();
         let backend = self.backend.clone();
         self.send.busy = true;
         self.spawn_task(move || {
@@ -647,7 +659,7 @@ impl UiState {
                                 state.settle_zip_payload(*id);
                             }
                         }
-                        state.discard_sent_snapshot(&snapshot);
+                        state.discard_sent_snapshot(&snapshot, &warnings);
                         state.succeed(format!("已打包 {count} 项为 zip 并加入队列"));
                     }
                     Err(error) => state.fail(error),
@@ -1858,10 +1870,12 @@ mod tests {
         );
         state.add_files(vec![first]);
         state.send.selected_device = Some(DeviceId::parse("AA:BB:CC:00:00:01").unwrap());
+        state.send.warnings.push("打包前的警告".to_string());
 
         state.send_pending_as_zip();
         assert!(state.send.busy, "打包应进入后台");
         state.add_files(vec![later.clone()]);
+        state.send.warnings.push("打包期间的警告".to_string());
         assert_eq!(state.send.items.len(), 2, "打包期间应允许拖放或外部投递加入");
 
         wait_until(
@@ -1878,10 +1892,71 @@ mod tests {
             SendSource::File(later),
             "打包期间新加入的项应保留"
         );
+        assert_eq!(
+            state.send.warnings,
+            vec!["打包期间的警告".to_string()],
+            "只清理打包前的警告，打包期间新产生的警告保留"
+        );
         assert_eq!(backend.jobs().len(), 1, "打包应入队一个任务");
         let notice = state.notice.as_ref().expect("应有成功提示");
         assert_eq!(notice.kind, crate::state::NoticeKind::Info);
         assert!(notice.text.contains("已打包 1 项"), "{}", notice.text);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn single_zip_keeps_items_added_while_packaging() {
+        let root = temp_root("single-keep");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = bt_app::AppPaths::under(&root);
+        paths.create_dirs().unwrap();
+        let first = root.join("first.txt");
+        let later = root.join("later.txt");
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&later, b"later").unwrap();
+        let backend: bt_api::SharedBackend = Arc::new(bt_app::mock_backend(&paths).unwrap());
+        let config = backend.config();
+        let mut state = UiState::new(
+            backend.clone(),
+            Some(root.clone()),
+            Some(paths.clone()),
+            config,
+            bt_platform::SendRequest::default(),
+        );
+        state.add_files(vec![first]);
+        state.send.selected_device = Some(DeviceId::parse("AA:BB:CC:00:00:01").unwrap());
+        state.send.zip_single = true;
+        state.send.warnings.push("打包前的警告".to_string());
+
+        state.send_pending();
+        assert!(state.send.busy, "单文件 zip 应进入后台");
+        state.add_files(vec![later.clone()]);
+        state.send.warnings.push("打包期间的警告".to_string());
+
+        wait_until(
+            || {
+                state.poll();
+                !state.send.busy
+            },
+            "单文件 zip 打包未结束",
+        );
+        state.poll();
+        assert_eq!(state.send.items.len(), 1, "单文件 zip 完成后只移除本次打包的项");
+        assert_eq!(
+            state.send.items[0].source,
+            SendSource::File(later),
+            "打包期间新加入的项应保留"
+        );
+        assert_eq!(
+            state.send.warnings,
+            vec!["打包期间的警告".to_string()],
+            "只清理打包前的警告"
+        );
+        assert_eq!(backend.jobs().len(), 1, "打包应入队一个任务");
+        let notice = state.notice.as_ref().expect("应有成功提示");
+        assert_eq!(notice.kind, crate::state::NoticeKind::Info);
+        assert!(notice.text.contains("已打包为 zip"), "{}", notice.text);
         let _ = std::fs::remove_dir_all(&root);
     }
 
