@@ -389,12 +389,13 @@ fn folder_entry_name(relative: &Path) -> Option<String> {
     Some(segments.join("/"))
 }
 
-/// Windows 文件名禁用字符与控制字符替换为 `_`；空段和 `.`/`..` 视为不安全。
+/// Windows 文件名禁用字符与控制字符替换为 `_`，段尾的点与空格替换为 `_`；
+/// 保留设备名追加 `_` 后缀。空段和 `.`/`..` 视为不安全。
 fn sanitize_entry_segment(segment: &str) -> Option<String> {
     let mut cleaned = String::with_capacity(segment.len());
     for ch in segment.chars() {
         match ch {
-            '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\' => cleaned.push('_'),
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => cleaned.push('_'),
             _ if ch.is_control() => cleaned.push('_'),
             _ => cleaned.push(ch),
         }
@@ -402,7 +403,29 @@ fn sanitize_entry_segment(segment: &str) -> Option<String> {
     if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
         return None;
     }
+    replace_trailing_dots_and_spaces(&mut cleaned);
+    neutralize_reserved_device_name(&mut cleaned);
     Some(cleaned)
+}
+
+/// Windows 会静默去掉段尾的点与空格，替换为等长的 `_` 以保持区分度。
+fn replace_trailing_dots_and_spaces(name: &mut String) {
+    let keep = name.trim_end_matches([' ', '.']).len();
+    if keep < name.len() {
+        let trailing = name.len() - keep;
+        name.truncate(keep);
+        name.push_str(&"_".repeat(trailing));
+    }
+}
+
+/// 在保留设备名后插入 `_`；`CON.txt` 这类带扩展名形式同样要让设备名失效。
+fn neutralize_reserved_device_name(name: &mut String) {
+    let stem = name.split('.').next().unwrap_or_default().trim_end_matches(' ');
+    // bt-core 的单文件名清洗对命中项追加 `_`，据此复用其名单而不重复维护。
+    if paths::sanitize_file_name(stem) == format!("{stem}_") {
+        let at = name.find('.').unwrap_or(name.len());
+        name.insert(at, '_');
+    }
 }
 
 fn archive_file_name(raw: &str) -> String {
@@ -1129,6 +1152,18 @@ mod tests {
     }
 
     #[test]
+    fn entry_segments_neutralize_windows_reserved_names_and_trailing_separators() {
+        assert_eq!(sanitize_entry_segment("CON").as_deref(), Some("CON_"));
+        assert_eq!(sanitize_entry_segment("con.txt").as_deref(), Some("con_.txt"));
+        assert_eq!(sanitize_entry_segment("COM1").as_deref(), Some("COM1_"));
+        assert_eq!(sanitize_entry_segment("LPT9.log").as_deref(), Some("LPT9_.log"));
+        assert_eq!(sanitize_entry_segment("trail.").as_deref(), Some("trail_"));
+        assert_eq!(sanitize_entry_segment("trail ").as_deref(), Some("trail_"));
+        assert_eq!(sanitize_entry_segment("a:b").as_deref(), Some("a_b"));
+        assert_eq!(sanitize_entry_segment("CON_").as_deref(), Some("CON_"));
+    }
+
+    #[test]
     fn folder_entry_names_reject_empty_and_dot_segments() {
         assert_eq!(sanitize_entry_segment(""), None);
         assert_eq!(sanitize_entry_segment("."), None);
@@ -1189,6 +1224,54 @@ mod tests {
         assert_eq!(
             names,
             vec!["Photo.jpg", "photo (1).jpg", "sub/Photo.jpg", "sub/photo (1).jpg"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_entries_dedupe_after_reserved_and_trailing_cleanup() {
+        let dir = TempDir::new("entries-reserved");
+        let folder = dir.0.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        for (name, content) in [
+            ("COM1", "com1"),
+            ("CON", "con"),
+            ("CON_", "con-underscore"),
+            ("a:b", "colon"),
+            ("con.txt", "con-text"),
+            ("trail ", "trail-space"),
+            ("trail.", "trail-dot"),
+        ] {
+            std::fs::write(folder.join(name), content.as_bytes()).unwrap();
+        }
+
+        let names: Vec<String> = collect_folder_entries(&folder, "素材")
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "素材/COM1_",
+                "素材/CON_",
+                "素材/CON_ (1)",
+                "素材/a_b",
+                "素材/con_.txt",
+                "素材/trail_",
+                "素材/trail_ (1)",
+            ]
+        );
+
+        let target = dir.0.join("reserved.zip");
+        package_folder(&folder, &target).unwrap();
+        let written: Vec<String> = read_zip_entries(&std::fs::read(&target).unwrap())
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            written,
+            vec!["COM1_", "CON_", "CON_ (1)", "a_b", "con_.txt", "trail_", "trail_ (1)",]
         );
     }
 

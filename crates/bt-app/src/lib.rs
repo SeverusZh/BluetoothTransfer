@@ -310,7 +310,7 @@ pub fn pack_zip_send_items_in(
     paths.create_dirs()?;
     let packages = PendingPackageStore::new(paths.pending_dir.clone());
     let mut texts = TextTemps::new(packages.clone());
-    let entries = send_items_to_entries(&packages, items, &mut texts)?;
+    let entries = send_items_to_entries(paths, &packages, items, &mut texts)?;
     let packed = packages.create_zip_from_entries(&entries, archive_name)?;
     drop(texts);
     Ok(packed)
@@ -352,45 +352,71 @@ fn absolute_lexical(path: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryOrigin {
+    External,
+    Temporary,
+}
+
 fn send_items_to_entries(
+    paths: &AppPaths,
     packages: &PendingPackageStore,
     items: &[SendItem],
     texts: &mut TextTemps,
 ) -> Result<Vec<ZipEntry>, BtError> {
-    let mut entries = Vec::new();
+    let mut entries: Vec<(ZipEntry, EntryOrigin)> = Vec::new();
     for item in items {
         match &item.source {
-            SendSource::File(path) => entries.push(ZipEntry {
-                source: path.clone(),
-                name: bt_core::paths::sanitize_file_name(&item.display_name),
-            }),
+            SendSource::File(path) => entries.push((
+                ZipEntry {
+                    source: path.clone(),
+                    name: bt_core::paths::sanitize_file_name(&item.display_name),
+                },
+                EntryOrigin::External,
+            )),
             SendSource::Files(files) => {
                 for path in files {
                     let name = path
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "file".to_string());
-                    entries.push(ZipEntry {
-                        source: path.clone(),
-                        name: bt_core::paths::sanitize_file_name(&name),
-                    });
+                    entries.push((
+                        ZipEntry {
+                            source: path.clone(),
+                            name: bt_core::paths::sanitize_file_name(&name),
+                        },
+                        EntryOrigin::External,
+                    ));
                 }
             }
             SendSource::Folder(folder) => {
                 let prefix = bt_core::paths::sanitize_file_name(&item.display_name);
-                entries.extend(collect_folder_entries(folder, &prefix)?);
+                entries.extend(
+                    collect_folder_entries(folder, &prefix)?
+                        .into_iter()
+                        .map(|entry| (entry, EntryOrigin::External)),
+                );
             }
             SendSource::Text(text) => {
                 let name = text_entry_name(&item.display_name);
                 let temp = packages.create_text_file(text, &name)?;
                 texts.track(temp.path.clone());
-                entries.push(ZipEntry {
-                    source: temp.path,
-                    name,
-                });
+                entries.push((
+                    ZipEntry {
+                        source: temp.path,
+                        name,
+                    },
+                    EntryOrigin::Temporary,
+                ));
             }
         }
     }
+    // 文本临时文件属于本次打包内容，其余 pending 来源在条目收集后统一过滤。
+    let entries: Vec<ZipEntry> = entries
+        .into_iter()
+        .filter(|(entry, origin)| *origin == EntryOrigin::Temporary || !within_pending_dir(paths, &entry.source))
+        .map(|(entry, _)| entry)
+        .collect();
     if entries.is_empty() {
         return Err(BtError::invalid("没有可打包的发送条目"));
     }
@@ -708,6 +734,33 @@ mod tests {
         assert_eq!(
             zip_entry_names(&std::fs::read(&packed.path).unwrap()),
             vec!["plain.txt", "备份/a.txt"]
+        );
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn batch_zip_folder_root_excludes_pending_subtree() {
+        let paths = temp_paths("pack-pending-subtree");
+        paths.create_dirs().unwrap();
+        let pending_payload = paths.pending_dir.join("bt_asst_pending_old.zip");
+        std::fs::write(&pending_payload, b"old-payload").unwrap();
+        let backup = paths.data_dir.join("pending-backup");
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("keep.txt"), b"keep").unwrap();
+        std::fs::write(paths.data_dir.join("plain.txt"), b"plain").unwrap();
+
+        let items = vec![
+            send_item(SendSource::Text("备注内容".to_string()), "备注"),
+            send_item(SendSource::Folder(paths.data_dir.clone()), "数据"),
+        ];
+        let packed = pack_zip_send_items_in(&paths, &items, "数据打包").unwrap();
+        assert_eq!(
+            zip_entry_names(&std::fs::read(&packed.path).unwrap()),
+            vec!["备注.txt", "数据/pending-backup/keep.txt", "数据/plain.txt"]
+        );
+        assert!(
+            pending_payload.is_file(),
+            "过滤只作用于 zip 条目，不得删除 pending 内容"
         );
         let _ = std::fs::remove_dir_all(&paths.data_dir);
     }
