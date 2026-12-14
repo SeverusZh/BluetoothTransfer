@@ -538,6 +538,14 @@ fn notice_lifecycle_check(state: &mut UiState) -> (bool, String) {
 
 fn receive_lamp_check(state: &mut UiState, backend: &Arc<MockBackend>) -> (bool, String) {
     state.receive.listening = true;
+    state.receive.last_error = None;
+    backend.emit(Event::ReceiveDone {
+        ok: false,
+        path: None,
+        error: Some("已拒绝接收".to_string()),
+    });
+    state.poll();
+    let rejected = state.status_snapshot().receive.tone != StatusTone::Danger && state.receive.last_error.is_none();
     backend.emit(Event::ReceiveDone {
         ok: false,
         path: None,
@@ -553,7 +561,10 @@ fn receive_lamp_check(state: &mut UiState, backend: &Arc<MockBackend>) -> (bool,
     });
     state.poll();
     let recovered = state.status_snapshot().receive.tone == StatusTone::Success;
-    (red && recovered, format!("失败红灯 {red}，成功后恢复 {recovered}"))
+    (
+        rejected && red && recovered,
+        format!("拒绝不报红 {rejected}，失败红灯 {red}，成功后恢复 {recovered}"),
+    )
 }
 
 fn zip_round_trip(dir: &std::path::Path, paths: &bt_app::AppPaths) -> (bool, String) {

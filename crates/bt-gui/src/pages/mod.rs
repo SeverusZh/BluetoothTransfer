@@ -206,7 +206,7 @@ mod tests {
     use bt_core::{Channel, DeviceId, Direction, Record, RecordKind, RecordStatus, SendSource};
 
     use super::*;
-    use crate::state::{Page, ReceivedEntry, UiState};
+    use crate::state::{Page, ReceiveOutcome, ReceivedEntry, UiState};
 
     const VIEWPORT: [f32; 2] = [520.0, 220.0];
 
@@ -304,7 +304,11 @@ mod tests {
                 name: format!("接收-{index}.bin"),
                 path: Some(PathBuf::from(format!("/tmp/接收-{index}.bin"))),
                 size: 2048,
-                ok: index % 3 != 0,
+                outcome: if index % 3 != 0 {
+                    ReceiveOutcome::Completed
+                } else {
+                    ReceiveOutcome::Failed
+                },
                 error: None,
                 at: "2026-11-27T10:00:00Z".to_string(),
             })

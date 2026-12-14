@@ -217,13 +217,51 @@ impl Default for SendPage {
     }
 }
 
+/// 接收结果分类；用户拒绝与主动取消不计为失败。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiveOutcome {
+    Completed,
+    Rejected,
+    Canceled,
+    Failed,
+}
+
+impl ReceiveOutcome {
+    fn classify(ok: bool, error: Option<&str>) -> Self {
+        if ok {
+            return Self::Completed;
+        }
+        let reason = error.unwrap_or_default();
+        if reason.contains("已拒绝") {
+            Self::Rejected
+        } else if reason.contains("取消") {
+            Self::Canceled
+        } else {
+            Self::Failed
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Completed => "完成",
+            Self::Rejected => "已拒绝",
+            Self::Canceled => "已取消",
+            Self::Failed => "失败",
+        }
+    }
+
+    pub const fn is_failure(self) -> bool {
+        matches!(self, Self::Failed)
+    }
+}
+
 /// 一条本会话接收记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceivedEntry {
     pub name: String,
     pub path: Option<PathBuf>,
     pub size: u64,
-    pub ok: bool,
+    pub outcome: ReceiveOutcome,
     pub error: Option<String>,
     pub at: String,
 }
@@ -778,6 +816,7 @@ impl UiState {
                 self.status = format!("收到接收请求：{name}");
             }
             Event::ReceiveDone { ok, path, error } => {
+                let outcome = ReceiveOutcome::classify(ok, error.as_deref());
                 let name = self
                     .receive
                     .active_name
@@ -794,19 +833,24 @@ impl UiState {
                     name: name.clone(),
                     path: path.clone(),
                     size,
-                    ok,
+                    outcome,
                     error: error.clone(),
                     at: now_rfc3339(),
                 });
-                if ok {
-                    self.receive.last_error = None;
-                    self.succeed(format!("接收完成：{name}"));
-                } else {
-                    let reason = error.clone().unwrap_or_else(|| "未知原因".to_string());
-                    self.receive.last_error = Some(format!("{name}：{reason}"));
-                    self.warn(format!("接收失败：{name}（{reason}）"));
+                match outcome {
+                    ReceiveOutcome::Completed => {
+                        self.receive.last_error = None;
+                        self.succeed(format!("接收完成：{name}"));
+                    }
+                    ReceiveOutcome::Rejected => self.info(format!("已拒绝接收：{name}")),
+                    ReceiveOutcome::Canceled => self.info(format!("接收已取消：{name}")),
+                    ReceiveOutcome::Failed => {
+                        let reason = error.clone().unwrap_or_else(|| "未知原因".to_string());
+                        self.receive.last_error = Some(format!("{name}：{reason}"));
+                        self.warn(format!("接收失败：{name}（{reason}）"));
+                    }
                 }
-                self.notify_receive(ok, &name, error.as_deref());
+                self.notify_receive(outcome, &name, error.as_deref());
                 self.reload_records();
             }
             Event::ConfigChanged { config } => {
@@ -835,14 +879,17 @@ impl UiState {
         bt_app::settle_owned_payload(paths, &path);
     }
 
-    fn notify_receive(&mut self, ok: bool, name: &str, error: Option<&str>) {
+    fn notify_receive(&mut self, outcome: ReceiveOutcome, name: &str, error: Option<&str>) {
         if !self.config.notify_enabled {
             return;
         }
-        let notification = if ok {
-            bt_platform::Notification::new("接收完成", name)
-        } else {
-            bt_platform::Notification::new("接收失败", format!("{name}：{}", error.unwrap_or("未知原因"))).urgent()
+        let notification = match outcome {
+            ReceiveOutcome::Completed => bt_platform::Notification::new("接收完成", name),
+            ReceiveOutcome::Rejected => bt_platform::Notification::new("接收已拒绝", name),
+            ReceiveOutcome::Canceled => bt_platform::Notification::new("接收已取消", name),
+            ReceiveOutcome::Failed => {
+                bt_platform::Notification::new("接收失败", format!("{name}：{}", error.unwrap_or("未知原因"))).urgent()
+            }
         };
         let notifier = bt_platform::platform_notifier();
         self.spawn_task(move || {
@@ -1237,6 +1284,38 @@ mod tests {
         state.fail(BtError::internal("写入失败"));
         assert_eq!(state.status, "已加入 3 项待发送内容");
         assert_eq!(state.notice.as_ref().map(|notice| notice.kind), Some(NoticeKind::Error));
+    }
+
+    #[test]
+    fn rejected_and_canceled_receives_stay_neutral() {
+        let mut state = state();
+        state.receive.listening = true;
+
+        state.apply_event(Event::ReceiveDone {
+            ok: false,
+            path: None,
+            error: Some("已拒绝接收".to_string()),
+        });
+        assert!(state.receive.last_error.is_none(), "主动拒绝不得置为失败");
+        assert!(state.notice.is_none(), "主动拒绝使用中性提示");
+        assert!(state.status.contains("已拒绝接收"), "{}", state.status);
+        assert_eq!(state.status_snapshot().receive.tone, StatusTone::Success);
+        assert_eq!(
+            state.receive.completed.last().map(|entry| entry.outcome),
+            Some(ReceiveOutcome::Rejected)
+        );
+
+        state.apply_event(Event::ReceiveDone {
+            ok: false,
+            path: None,
+            error: Some("传输已取消，半成品已保留以便续传".to_string()),
+        });
+        assert!(state.receive.last_error.is_none(), "主动取消不得置为失败");
+        assert!(state.status.contains("接收已取消"), "{}", state.status);
+        assert_eq!(
+            state.receive.completed.last().map(|entry| entry.outcome),
+            Some(ReceiveOutcome::Canceled)
+        );
     }
 
     #[test]

@@ -1527,7 +1527,7 @@ mod tests {
             name: "接收.bin".to_string(),
             path: Some(PathBuf::from("/tmp/接收.bin")),
             size: 1024,
-            ok: true,
+            outcome: crate::state::ReceiveOutcome::Completed,
             error: None,
             at: "2026-12-08T10:00:00Z".to_string(),
         });
