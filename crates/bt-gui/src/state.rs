@@ -109,6 +109,64 @@ impl ChannelChoice {
     }
 }
 
+/// 状态栏指示灯色调。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusTone {
+    Success,
+    Neutral,
+    Danger,
+}
+
+/// 单个指示灯的色调、文字标签与 hover 说明。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusIndicator {
+    pub tone: StatusTone,
+    pub label: &'static str,
+    pub tooltip: String,
+}
+
+impl StatusIndicator {
+    fn new(tone: StatusTone, label: &'static str, tooltip: impl Into<String>) -> Self {
+        Self {
+            tone,
+            label,
+            tooltip: tooltip.into(),
+        }
+    }
+}
+
+pub const STATUS_INDICATOR_COUNT: usize = 9;
+
+/// 底部状态栏快照：后端、助手、接收、扫描、队列、待发送、通知、托盘与日志。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusSnapshot {
+    pub backend: StatusIndicator,
+    pub assistant: StatusIndicator,
+    pub receive: StatusIndicator,
+    pub scan: StatusIndicator,
+    pub queue: StatusIndicator,
+    pub pending: StatusIndicator,
+    pub notify: StatusIndicator,
+    pub tray: StatusIndicator,
+    pub logs: StatusIndicator,
+}
+
+impl StatusSnapshot {
+    pub fn entries(&self) -> [(&'static str, &StatusIndicator); STATUS_INDICATOR_COUNT] {
+        [
+            ("status-backend", &self.backend),
+            ("status-assistant", &self.assistant),
+            ("status-receive", &self.receive),
+            ("status-scan", &self.scan),
+            ("status-queue", &self.queue),
+            ("status-pending", &self.pending),
+            ("status-notify", &self.notify),
+            ("status-tray", &self.tray),
+            ("status-logs", &self.logs),
+        ]
+    }
+}
+
 /// 发送页状态。
 #[derive(Debug)]
 pub struct SendPage {
@@ -376,6 +434,129 @@ impl UiState {
             }
             None if active => self.logs.info("系统托盘已启动"),
             None => self.logs.warn("系统托盘不可用，关闭窗口将直接退出"),
+        }
+    }
+
+    /// 把当前界面状态汇总为底部状态栏的 9 个指示灯。
+    pub fn status_snapshot(&self) -> StatusSnapshot {
+        let backend = match self.backend_error.as_deref().filter(|error| !error.is_empty()) {
+            Some(error) => StatusIndicator::new(StatusTone::Danger, "后端异常", format!("后端降级：{error}")),
+            None => StatusIndicator::new(StatusTone::Success, "后端正常", "后端运行正常"),
+        };
+        let assistant = match self.send.selected_device {
+            Some(id) => match self.devices.iter().find(|device| device.id == id) {
+                Some(device) => match device.assistant_state {
+                    bt_core::AssistantState::Available => StatusIndicator::new(
+                        StatusTone::Success,
+                        "助手可用",
+                        format!("{} 的助手通道可用", device.label()),
+                    ),
+                    bt_core::AssistantState::Unavailable => StatusIndicator::new(
+                        StatusTone::Danger,
+                        "助手不可用",
+                        format!("{} 未安装或未启用助手通道", device.label()),
+                    ),
+                    _ => StatusIndicator::new(
+                        StatusTone::Neutral,
+                        "助手待定",
+                        format!("{} 的助手通道状态未知或正在探测", device.label()),
+                    ),
+                },
+                None => StatusIndicator::new(StatusTone::Neutral, "助手待定", "目标设备已不在设备列表中，请重新选择"),
+            },
+            None => StatusIndicator::new(
+                StatusTone::Neutral,
+                "助手未选",
+                "未选择发送目标设备，选择后显示助手通道状态",
+            ),
+        };
+        let receive = if self.receive.standalone_running {
+            StatusIndicator::new(
+                StatusTone::Danger,
+                "接收冲突",
+                "检测到独立的 btrecv 接收进程；请先关闭它，再在接收页启动监听",
+            )
+        } else if self.receive.listening {
+            StatusIndicator::new(StatusTone::Success, "接收监听", "接收服务正在监听")
+        } else {
+            StatusIndicator::new(StatusTone::Neutral, "接收未启动", "接收服务未启动，可在接收页开启监听")
+        };
+        let scan = if self.scanning {
+            StatusIndicator::new(StatusTone::Success, "扫描中", "正在扫描附近的蓝牙设备")
+        } else {
+            StatusIndicator::new(StatusTone::Neutral, "扫描空闲", "当前没有进行设备扫描")
+        };
+        let running = self
+            .jobs
+            .iter()
+            .any(|job| job.state.is_running() || job.state == JobState::Queued);
+        let failed = self.jobs.iter().filter(|job| job.state == JobState::Failed).count();
+        let queue = if failed > 0 {
+            StatusIndicator::new(
+                StatusTone::Danger,
+                "队列失败",
+                format!("{failed} 个任务失败，可在队列页重试或移除"),
+            )
+        } else if running {
+            StatusIndicator::new(StatusTone::Success, "队列运行中", "队列有运行中或排队中的任务")
+        } else {
+            StatusIndicator::new(StatusTone::Neutral, "队列空闲", "队列没有运行中或排队中的任务")
+        };
+        let pending_count = self.send.items.len();
+        let pending = if !self.send.warnings.is_empty() {
+            StatusIndicator::new(
+                StatusTone::Danger,
+                "待发送警告",
+                format!("待发送列表有 {} 条警告，处理后再发送", self.send.warnings.len()),
+            )
+        } else if self.send.busy {
+            StatusIndicator::new(StatusTone::Success, "待发送打包中", "正在打包待发送内容")
+        } else if pending_count == 0 {
+            StatusIndicator::new(
+                StatusTone::Neutral,
+                "待发送为空",
+                "待发送列表为空，可拖入文件或选择内容",
+            )
+        } else {
+            StatusIndicator::new(
+                StatusTone::Neutral,
+                "待发送空闲",
+                format!("待发送列表有 {pending_count} 项，尚未发送"),
+            )
+        };
+        let notify = if self.config.notify_enabled {
+            StatusIndicator::new(StatusTone::Success, "通知开启", "传输完成与失败时发送系统通知")
+        } else {
+            StatusIndicator::new(StatusTone::Neutral, "通知关闭", "系统通知已关闭，可在设置页开启")
+        };
+        let tray = if self.tray_active {
+            StatusIndicator::new(
+                StatusTone::Success,
+                "托盘可用",
+                "系统托盘可用，关闭窗口可按设置最小化到托盘",
+            )
+        } else {
+            let reason = self
+                .tray_note
+                .clone()
+                .filter(|note| !note.is_empty())
+                .unwrap_or_else(|| "系统托盘不可用，关闭窗口将直接退出".to_string());
+            StatusIndicator::new(StatusTone::Danger, "托盘不可用", reason)
+        };
+        let logs = match self.logs.write_error.as_deref().filter(|error| !error.is_empty()) {
+            Some(error) => StatusIndicator::new(StatusTone::Danger, "日志异常", format!("日志写入失败：{error}")),
+            None => StatusIndicator::new(StatusTone::Success, "日志正常", "日志正在写入磁盘"),
+        };
+        StatusSnapshot {
+            backend,
+            assistant,
+            receive,
+            scan,
+            queue,
+            pending,
+            notify,
+            tray,
+            logs,
         }
     }
 
@@ -815,3 +996,134 @@ impl UiState {
 }
 
 mod actions;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use bt_api::{Backend, Device, JobId, JobSnapshot, MockBackend, SendItem};
+
+    use super::*;
+
+    fn state() -> UiState {
+        let backend = Arc::new(MockBackend::default());
+        let config = backend.config();
+        UiState::new(backend, None, None, config, bt_platform::SendRequest::default())
+    }
+
+    fn device(id: &str, assistant: bt_core::AssistantState) -> Device {
+        let mut device = Device::new(DeviceId::parse(id).unwrap(), "测试设备");
+        device.assistant_state = assistant;
+        device
+    }
+
+    fn job(id: u64, state: JobState) -> JobSnapshot {
+        JobSnapshot {
+            id: JobId(id),
+            device_id: DeviceId::parse("AA:BB:CC:00:00:09").unwrap(),
+            device_name: "测试设备".to_string(),
+            item: SendItem::from_source(SendSource::Text("内容".to_string())),
+            channel: Channel::Opp,
+            state,
+            bytes_sent: 0,
+            total_bytes: 0,
+            bps: 0,
+            eta_seconds: None,
+            attempts: 1,
+            error: None,
+            resumable: false,
+            created_at: "2026-12-14T00:00:00Z".to_string(),
+            updated_at: "2026-12-14T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn status_snapshot_reports_idle_defaults() {
+        let snapshot = state().status_snapshot();
+        assert_eq!(snapshot.entries().len(), STATUS_INDICATOR_COUNT);
+        assert_eq!(snapshot.backend.tone, StatusTone::Success);
+        assert_eq!(snapshot.assistant.tone, StatusTone::Neutral);
+        assert_eq!(snapshot.assistant.label, "助手未选");
+        assert_eq!(snapshot.receive.tone, StatusTone::Neutral);
+        assert_eq!(snapshot.receive.label, "接收未启动");
+        assert_eq!(snapshot.scan.tone, StatusTone::Neutral);
+        assert_eq!(snapshot.scan.label, "扫描空闲");
+        assert_eq!(snapshot.queue.tone, StatusTone::Neutral);
+        assert_eq!(snapshot.pending.tone, StatusTone::Neutral);
+        assert_eq!(snapshot.pending.label, "待发送为空");
+        assert_eq!(snapshot.notify.tone, StatusTone::Success);
+        assert_eq!(snapshot.tray.tone, StatusTone::Danger);
+        assert_eq!(snapshot.logs.tone, StatusTone::Success);
+    }
+
+    #[test]
+    fn status_snapshot_tracks_assistant_states() {
+        let mut state = state();
+        state
+            .devices
+            .push(device("AA:BB:CC:00:00:01", bt_core::AssistantState::Available));
+        state.send.selected_device = Some(DeviceId::parse("AA:BB:CC:00:00:01").unwrap());
+        assert_eq!(state.status_snapshot().assistant.tone, StatusTone::Success);
+        assert_eq!(state.status_snapshot().assistant.label, "助手可用");
+
+        state.devices[0].assistant_state = bt_core::AssistantState::Probing;
+        assert_eq!(state.status_snapshot().assistant.tone, StatusTone::Neutral);
+        state.devices[0].assistant_state = bt_core::AssistantState::Unknown;
+        assert_eq!(state.status_snapshot().assistant.tone, StatusTone::Neutral);
+        state.devices[0].assistant_state = bt_core::AssistantState::Unavailable;
+        assert_eq!(state.status_snapshot().assistant.tone, StatusTone::Danger);
+        assert_eq!(state.status_snapshot().assistant.label, "助手不可用");
+    }
+
+    #[test]
+    fn status_snapshot_tracks_receive_and_queue() {
+        let mut state = state();
+        state.receive.listening = true;
+        assert_eq!(state.status_snapshot().receive.tone, StatusTone::Success);
+        assert_eq!(state.status_snapshot().receive.label, "接收监听");
+        state.receive.standalone_running = true;
+        assert_eq!(state.status_snapshot().receive.tone, StatusTone::Danger);
+        assert_eq!(state.status_snapshot().receive.label, "接收冲突");
+
+        state.jobs.push(job(1, JobState::Sending));
+        assert_eq!(state.status_snapshot().queue.tone, StatusTone::Success);
+        assert_eq!(state.status_snapshot().queue.label, "队列运行中");
+        state.jobs[0].state = JobState::Failed;
+        assert_eq!(state.status_snapshot().queue.tone, StatusTone::Danger);
+        assert_eq!(state.status_snapshot().queue.label, "队列失败");
+        state.jobs.clear();
+        assert_eq!(state.status_snapshot().queue.tone, StatusTone::Neutral);
+    }
+
+    #[test]
+    fn status_snapshot_tracks_pending_notify_tray_backend_and_logs() {
+        let mut state = state();
+        state.send.warnings.push("路径不存在，已忽略".to_string());
+        assert_eq!(state.status_snapshot().pending.tone, StatusTone::Danger);
+        state.send.warnings.clear();
+        state.send.busy = true;
+        assert_eq!(state.status_snapshot().pending.tone, StatusTone::Success);
+        assert_eq!(state.status_snapshot().pending.label, "待发送打包中");
+        state.send.busy = false;
+        state
+            .send
+            .items
+            .push(SendItem::from_source(SendSource::Text("内容".to_string())));
+        assert_eq!(state.status_snapshot().pending.label, "待发送空闲");
+
+        state.config.notify_enabled = false;
+        assert_eq!(state.status_snapshot().notify.tone, StatusTone::Neutral);
+        state.set_tray(false, Some("托盘宿主不可用".to_string()));
+        assert_eq!(state.status_snapshot().tray.tone, StatusTone::Danger);
+        assert!(state.status_snapshot().tray.tooltip.contains("托盘宿主不可用"));
+        state.set_tray(true, None);
+        assert_eq!(state.status_snapshot().tray.tone, StatusTone::Success);
+
+        state.backend_error = Some("后端初始化失败".to_string());
+        assert_eq!(state.status_snapshot().backend.tone, StatusTone::Danger);
+        assert!(state.status_snapshot().backend.tooltip.contains("后端初始化失败"));
+        state.logs.write_error = Some("磁盘只读".to_string());
+        assert_eq!(state.status_snapshot().logs.tone, StatusTone::Danger);
+        assert!(state.status_snapshot().logs.tooltip.contains("磁盘只读"));
+    }
+}

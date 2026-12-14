@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui::{self, Color32, RichText};
 
-use crate::state::UiState;
+use crate::state::{StatusTone, UiState};
 use crate::theme;
 
 /// 一帧页面渲染后的滚动度量，供无头测试断言滚动容器生效。
@@ -85,6 +85,27 @@ pub enum StatusKind {
     Warning,
     Danger,
     Neutral,
+}
+
+/// 状态栏指示灯：8px 圆点加文字标签，中性态用描边保证在浅色面板上可见。
+pub fn status_dot(ui: &mut egui::Ui, tone: StatusTone, label: &str, tooltip: &str) -> egui::Response {
+    let (rect, dot) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+    let center = rect.center();
+    let painter = ui.painter();
+    match tone {
+        StatusTone::Success => {
+            painter.circle_filled(center, 4.0, theme::SUCCESS);
+        }
+        StatusTone::Danger => {
+            painter.circle_filled(center, 4.0, theme::DANGER);
+        }
+        StatusTone::Neutral => {
+            painter.circle_filled(center, 4.0, theme::BACKGROUND);
+            painter.circle_stroke(center, 4.0, egui::Stroke::new(1.0, theme::BORDER));
+        }
+    }
+    let text = ui.label(RichText::new(label).size(11.0).color(theme::TEXT_SECONDARY));
+    dot.union(text).on_hover_text(tooltip)
 }
 
 pub fn empty_state(ui: &mut egui::Ui, title: &str, hint: &str) {

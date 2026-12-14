@@ -293,40 +293,7 @@ pub fn show_chrome(state: &mut UiState, ui: &mut egui::Ui) {
             });
         });
     });
-    if let Some(notice) = state.notice.clone() {
-        egui::Panel::top("app-notice").show(ui, |ui| {
-            let (fill, text_color) = match notice.kind {
-                NoticeKind::Info => (egui::Color32::from_rgb(233, 242, 252), theme::TEXT),
-                NoticeKind::Warn => (egui::Color32::from_rgb(255, 244, 206), theme::WARNING),
-                NoticeKind::Error => (egui::Color32::from_rgb(253, 231, 233), theme::DANGER),
-            };
-            egui::Frame::new()
-                .fill(fill)
-                .inner_margin(egui::Margin::symmetric(12, 6))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&notice.text).color(text_color).size(12.0));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("关闭").clicked() {
-                                state.dismiss_notice();
-                            }
-                        });
-                    });
-                });
-        });
-    }
-    egui::Panel::bottom("app-status").show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&state.status).size(12.0).color(theme::TEXT_SECONDARY));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                        .size(11.0)
-                        .color(theme::TEXT_SECONDARY),
-                );
-            });
-        });
-    });
+    show_status_bar(state, ui);
     egui::Panel::left("app-nav")
         .default_size(128.0)
         .resizable(false)
@@ -347,6 +314,46 @@ pub fn show_chrome(state: &mut UiState, ui: &mut egui::Ui) {
         });
     egui::CentralPanel::default().show(ui, |ui| {
         pages::show(state.page, state, ui);
+    });
+}
+
+/// 底部状态栏：左侧 9 个指示灯，中间最近消息，右侧版本号；窄窗口按行换行。
+fn show_status_bar(state: &UiState, ui: &mut egui::Ui) {
+    let snapshot = state.status_snapshot();
+    egui::Panel::bottom("app-status").show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            for (key, indicator) in snapshot.entries() {
+                pages::status_dot(ui, indicator.tone, indicator.label, &indicator.tooltip);
+                pages::record_control(ui.ctx(), key, indicator.label, true);
+            }
+            ui.separator();
+            let (message, color) = match &state.notice {
+                Some(notice) => (
+                    notice.text.clone(),
+                    match notice.kind {
+                        NoticeKind::Info => theme::TEXT_SECONDARY,
+                        NoticeKind::Warn => theme::WARNING,
+                        NoticeKind::Error => theme::DANGER,
+                    },
+                ),
+                None => (state.status.clone(), theme::TEXT_SECONDARY),
+            };
+            let remaining = (ui.max_rect().right() - ui.next_widget_position().x).max(80.0);
+            let message_width = (remaining - 56.0).max(80.0);
+            ui.add_sized(
+                [message_width, 16.0],
+                egui::Label::new(RichText::new(&message).size(11.0).color(color)).truncate(),
+            )
+            .on_hover_text(&message);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                        .size(11.0)
+                        .color(theme::TEXT_SECONDARY),
+                );
+            });
+        });
     });
 }
 
@@ -411,4 +418,53 @@ fn show_and_focus(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use bt_api::{Backend, MockBackend};
+
+    use super::*;
+    use crate::state::{Notice, UiState};
+
+    fn headless_state() -> UiState {
+        let backend = Arc::new(MockBackend::default());
+        let config = backend.config();
+        UiState::new(backend, None, None, config, bt_platform::SendRequest::default())
+    }
+
+    #[test]
+    fn status_bar_renders_nine_indicators_without_top_notice() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        pages::enable_probe();
+        let mut state = headless_state();
+        state.notice = Some(Notice {
+            kind: NoticeKind::Warn,
+            text: "测试警告".to_string(),
+        });
+        let base = std::cell::Cell::new(egui::Id::NULL);
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            base.set(ui.scope_id());
+            show_chrome(&mut state, ui);
+        });
+        output.drop_without_applying_deltas();
+        let base = base.get();
+        assert!(
+            egui::PanelState::load(&ctx, base.with("app-status")).is_some(),
+            "底部状态栏应渲染"
+        );
+        assert!(
+            egui::PanelState::load(&ctx, base.with("app-notice")).is_none(),
+            "顶部提示条不应再渲染"
+        );
+        let snapshot = state.status_snapshot();
+        assert_eq!(snapshot.entries().len(), 9);
+        for (key, indicator) in snapshot.entries() {
+            let control = pages::control_state(&ctx, key).unwrap_or_else(|| panic!("{key} 未渲染"));
+            assert_eq!(control.text, indicator.label, "{key}");
+        }
+    }
 }

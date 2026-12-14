@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bt_api::{Backend, Event, JobState, LogLevel, MockBackend, SelftestReport};
+use bt_api::{Backend, Event, JobState, LogLevel, MockBackend, SelftestReport, SendItem};
 use bt_core::{DeviceId, Direction, Record, RecordKind, RecordStatus, SendSource};
 use eframe::egui;
 
@@ -113,6 +113,10 @@ pub fn self_check() -> SelftestReport {
         render_headless(&mut state, &ctx);
         render_headless(&mut state, &ctx);
     }
+    let status_bar = status_bar_check(&mut state, &ctx);
+    report.push("status_bar", status_bar.0, status_bar.1);
+    let batch_zip = batch_zip_check(&mut state, &ctx);
+    report.push("batch_zip", batch_zip.0, batch_zip.1);
     state.page = Page::Queue;
     render_headless(&mut state, &ctx);
     let behavior_group = crate::pages::control_state(&ctx, "settings-behavior").is_some();
@@ -408,6 +412,39 @@ fn gui_zip_action(state: &mut UiState, dir: &Path) -> (bool, String) {
     let packed = state.jobs.iter().any(|job| job.item.display_name == "gui-zip.txt.zip");
     let cleaned = state.zip_payloads.is_empty();
     (packed && cleaned, format!("zip 任务 {packed}，临时产物清理 {cleaned}"))
+}
+
+fn status_bar_check(state: &mut UiState, ctx: &egui::Context) -> (bool, String) {
+    render_headless(state, ctx);
+    let snapshot = state.status_snapshot();
+    let mut matched = 0;
+    for (key, indicator) in snapshot.entries() {
+        if crate::pages::control_state(ctx, key).is_some_and(|control| control.text == indicator.label) {
+            matched += 1;
+        }
+    }
+    (matched == 9, format!("状态栏指示灯 {matched}/9"))
+}
+
+fn batch_zip_check(state: &mut UiState, ctx: &egui::Context) -> (bool, String) {
+    state.send.items.clear();
+    state.send.warnings.clear();
+    state.send.busy = false;
+    state.page = Page::Send;
+    render_headless(state, ctx);
+    let empty_disabled = crate::pages::control_state(ctx, "send-batch-zip")
+        .is_some_and(|control| control.text == "打包为 zip 发送" && !control.enabled);
+    state
+        .send
+        .items
+        .push(SendItem::from_source(SendSource::Text("自检".to_string())));
+    render_headless(state, ctx);
+    let ready_enabled = crate::pages::control_state(ctx, "send-batch-zip").is_some_and(|control| control.enabled);
+    state.send.items.clear();
+    (
+        empty_disabled && ready_enabled,
+        format!("空列表禁用 {empty_disabled}，有内容可用 {ready_enabled}"),
+    )
 }
 
 fn zip_round_trip(dir: &std::path::Path, paths: &bt_app::AppPaths) -> (bool, String) {

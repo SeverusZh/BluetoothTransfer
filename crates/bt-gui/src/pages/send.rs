@@ -4,7 +4,7 @@ use bt_api::SendItem;
 use bt_core::SendSource;
 use eframe::egui::{self, RichText};
 
-use super::{empty_state, section_title};
+use super::{empty_state, record_control, section_title};
 use crate::format;
 use crate::state::{ChannelChoice, UiState};
 use crate::theme;
@@ -110,6 +110,15 @@ pub fn show(state: &mut UiState, ui: &mut egui::Ui) {
         let send = ui.add_enabled(!state.send.items.is_empty(), egui::Button::new("发送待发送项"));
         if send.clicked() {
             state.send_pending();
+        }
+        let batch_enabled = !state.send.items.is_empty() && !state.send.busy;
+        let batch = ui.add_enabled(batch_enabled, egui::Button::new("打包为 zip 发送"));
+        record_control(ui.ctx(), "send-batch-zip", "打包为 zip 发送", batch_enabled);
+        if batch
+            .on_hover_text("把当前列表全部内容打成一个 zip；与单文件 zip 选项并存时优先生效")
+            .clicked()
+        {
+            state.send_pending_as_zip();
         }
         if state.send.busy {
             ui.spinner();
