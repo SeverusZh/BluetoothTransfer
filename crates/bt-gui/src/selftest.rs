@@ -517,19 +517,22 @@ fn neutral_dot_check(ctx: &egui::Context) -> (bool, String) {
 }
 
 fn notice_lifecycle_check(state: &mut UiState) -> (bool, String) {
+    state.info("自检常驻");
     state.notice = Some(crate::state::Notice::new(crate::state::NoticeKind::Warn, "自检警告"));
     state.expire_notice(Instant::now() + Duration::from_secs(12));
-    let warn_expired = state.notice.is_none();
+    let warn_expired = state.notice.is_none() && state.status == "自检常驻";
     state.notice = Some(crate::state::Notice::new(crate::state::NoticeKind::Error, "自检错误"));
     state.expire_notice(Instant::now() + Duration::from_secs(3600));
     let error_kept = state.notice.is_some();
     state.notice = Some(crate::state::Notice::new(crate::state::NoticeKind::Info, "自检信息"));
     state.expire_notice(Instant::now() + Duration::from_secs(6));
     let info_expired = state.notice.is_none();
+    state.notice = Some(crate::state::Notice::new(crate::state::NoticeKind::Warn, "自检关闭"));
     state.dismiss_notice();
+    let dismissed = state.notice.is_none();
     (
-        warn_expired && error_kept && info_expired,
-        format!("警告过期 {warn_expired}，信息过期 {info_expired}，错误保留 {error_kept}"),
+        warn_expired && error_kept && info_expired && dismissed,
+        format!("警告过期 {warn_expired}，信息过期 {info_expired}，错误保留 {error_kept}，手动关闭 {dismissed}"),
     )
 }
 

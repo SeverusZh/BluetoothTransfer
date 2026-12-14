@@ -449,7 +449,6 @@ impl UiState {
         match note {
             Some(note) => {
                 self.logs.warn(note.clone());
-                self.status = note.clone();
                 self.notice = Some(Notice::new(NoticeKind::Warn, note));
             }
             None if active => self.logs.info("系统托盘已启动"),
@@ -616,21 +615,18 @@ impl UiState {
 
     pub fn warn(&mut self, message: impl Into<String>) {
         let message = message.into();
-        self.status = message.clone();
         self.logs.warn(message.clone());
         self.notice = Some(Notice::new(NoticeKind::Warn, message));
     }
 
     pub fn fail(&mut self, error: BtError) {
         let text = format!("{}（{}）", error.message(), error.kind());
-        self.status = text.clone();
         self.logs.error(text.clone());
         self.notice = Some(Notice::new(NoticeKind::Error, text));
     }
 
     pub fn succeed(&mut self, message: impl Into<String>) {
         let message = message.into();
-        self.status = message.clone();
         self.logs.info(message.clone());
         self.notice = Some(Notice::new(NoticeKind::Info, message));
     }
@@ -1223,6 +1219,24 @@ mod tests {
 
         state.dismiss_notice();
         assert_eq!(state.status_snapshot().recent.tone, StatusTone::Neutral);
+    }
+
+    #[test]
+    fn transient_messages_do_not_replace_persistent_status() {
+        let mut state = state();
+        state.info("已加入 3 项待发送内容");
+
+        state.warn("路径无效，已忽略");
+        assert_eq!(state.status, "已加入 3 项待发送内容");
+        assert_eq!(state.notice.as_ref().map(|notice| notice.kind), Some(NoticeKind::Warn));
+
+        state.succeed("文件已加入队列");
+        assert_eq!(state.status, "已加入 3 项待发送内容");
+        assert_eq!(state.notice.as_ref().map(|notice| notice.kind), Some(NoticeKind::Info));
+
+        state.fail(BtError::internal("写入失败"));
+        assert_eq!(state.status, "已加入 3 项待发送内容");
+        assert_eq!(state.notice.as_ref().map(|notice| notice.kind), Some(NoticeKind::Error));
     }
 
     #[test]

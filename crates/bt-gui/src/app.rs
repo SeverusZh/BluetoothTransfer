@@ -340,6 +340,7 @@ fn show_status_bar(state: &mut UiState, ui: &mut egui::Ui) {
                 None => (state.status.clone(), theme::TEXT_SECONDARY),
             };
             let has_notice = state.notice.is_some();
+            pages::record_control(ui.ctx(), "status-message", &message, true);
             let remaining = (ui.max_rect().right() - ui.next_widget_position().x).max(80.0);
             let reserved = if has_notice { 80.0 } else { 56.0 };
             let message_width = (remaining - reserved).max(80.0);
@@ -447,12 +448,65 @@ mod tests {
     use bt_api::{Backend, MockBackend};
 
     use super::*;
-    use crate::state::{Notice, UiState};
+    use crate::state::{Notice, NoticeKind, UiState, NOTICE_WARN_TTL};
 
     fn headless_state() -> UiState {
         let backend = Arc::new(MockBackend::default());
         let config = backend.config();
         UiState::new(backend, None, None, config, bt_platform::SendRequest::default())
+    }
+
+    fn status_text(state: &mut UiState) -> String {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        pages::enable_probe();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            show_chrome(state, ui);
+        });
+        output.drop_without_applying_deltas();
+        pages::control_state(&ctx, "status-message")
+            .expect("状态栏应渲染正文")
+            .text
+    }
+
+    #[test]
+    fn dismissing_notice_restores_latest_info_status() {
+        let mut state = headless_state();
+        state.info("已加入 3 项待发送内容");
+        state.warn("路径无效，已忽略");
+        assert_eq!(state.status, "已加入 3 项待发送内容", "警告不得覆写常驻状态");
+        assert_eq!(status_text(&mut state), "路径无效，已忽略");
+
+        state.dismiss_notice();
+        assert_eq!(status_text(&mut state), "已加入 3 项待发送内容");
+
+        let mut fresh = headless_state();
+        fresh.warn("路径无效，已忽略");
+        fresh.dismiss_notice();
+        assert_eq!(status_text(&mut fresh), "就绪");
+    }
+
+    #[test]
+    fn expired_notice_without_followup_restores_ready_status() {
+        let mut state = headless_state();
+        state.warn("待发送打包失败");
+        let at = state.notice.as_ref().expect("警告消息存在").at;
+        state.expire_notice(at + NOTICE_WARN_TTL);
+
+        assert!(state.notice.is_none());
+        assert_eq!(status_text(&mut state), "就绪");
+    }
+
+    #[test]
+    fn expired_notice_reveals_later_info_status() {
+        let mut state = headless_state();
+        state.warn("待发送打包失败");
+        state.info("任务已暂停");
+        assert_eq!(status_text(&mut state), "待发送打包失败", "信息消息不覆盖未过期警告");
+
+        let at = state.notice.as_ref().expect("警告消息存在").at;
+        state.expire_notice(at + NOTICE_WARN_TTL);
+        assert_eq!(status_text(&mut state), "任务已暂停");
     }
 
     #[test]

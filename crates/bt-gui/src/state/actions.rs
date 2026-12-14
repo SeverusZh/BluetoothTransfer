@@ -1014,7 +1014,6 @@ impl UiState {
         self.logs.flush();
         self.log_follow = true;
         let text = "内存日志已清空；已落盘日志文件保留，可在日志目录中查看".to_string();
-        self.status = text.clone();
         self.notice = Some(Notice::new(NoticeKind::Info, text));
     }
 
