@@ -4,7 +4,7 @@ use bt_api::SendItem;
 use bt_core::SendSource;
 use eframe::egui::{self, RichText};
 
-use super::{empty_state, record_control, section_title};
+use super::{empty_state, primary_button, record_control, record_primary_control, section_title};
 use crate::format;
 use crate::state::{ChannelChoice, UiState};
 use crate::theme;
@@ -126,7 +126,9 @@ pub fn show(state: &mut UiState, ui: &mut egui::Ui) {
         if clear.clicked() {
             state.clear_send_items();
         }
-        let send = ui.add_enabled(!state.send.items.is_empty(), egui::Button::new("发送待发送项"));
+        let send_enabled = !state.send.items.is_empty() && state.send.selected_device.is_some() && !state.send.busy;
+        let send = primary_button(ui, "发送待发送项", send_enabled);
+        record_primary_control(ui.ctx(), "send-pending", "发送待发送项", send.enabled());
         if send.clicked() {
             state.send_pending();
         }

@@ -10,7 +10,7 @@ pub mod settings;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
 
 use crate::state::{StatusTone, UiState};
 use crate::theme;
@@ -50,6 +50,33 @@ pub fn show(page: crate::state::Page, state: &mut UiState, ui: &mut egui::Ui) ->
 pub fn section_title(ui: &mut egui::Ui, text: &str) {
     ui.add_space(2.0);
     ui.label(RichText::new(text).strong().size(15.0));
+}
+
+/// 主按钮：品牌蓝底白字，悬停与按下加深；禁用时改为浅灰底与次要文字色。
+pub fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
+    ui.scope(|ui| {
+        let visuals = &mut ui.style_mut().visuals;
+        let fill = if enabled { theme::BRAND } else { theme::BORDER };
+        let text_color = if enabled { Color32::WHITE } else { theme::TEXT_SECONDARY };
+        paint_primary(&mut visuals.widgets.inactive, fill, text_color);
+        if enabled {
+            paint_primary(&mut visuals.widgets.hovered, theme::BRAND_DARK, Color32::WHITE);
+            paint_primary(&mut visuals.widgets.active, theme::BRAND_DARK, Color32::WHITE);
+        } else {
+            visuals.disabled_alpha = 1.0;
+            paint_primary(&mut visuals.widgets.hovered, fill, text_color);
+            paint_primary(&mut visuals.widgets.active, fill, text_color);
+        }
+        ui.add_enabled(enabled, egui::Button::new(text).corner_radius(CornerRadius::same(6)))
+    })
+    .inner
+}
+
+fn paint_primary(widget: &mut egui::style::WidgetVisuals, fill: Color32, text: Color32) {
+    widget.weak_bg_fill = fill;
+    widget.bg_fill = fill;
+    widget.bg_stroke = Stroke::NONE;
+    widget.fg_stroke = Stroke::new(1.0, text);
 }
 
 pub fn chip(ui: &mut egui::Ui, text: &str, color: Color32) {
@@ -125,6 +152,7 @@ static PROBE_ENABLED: AtomicBool = AtomicBool::new(false);
 pub struct ControlState {
     pub text: String,
     pub enabled: bool,
+    pub primary: bool,
 }
 
 /// 开启控件探针；正常运行时保持关闭，不产生额外记录。
@@ -133,6 +161,15 @@ pub fn enable_probe() {
 }
 
 pub fn record_control(ctx: &egui::Context, key: &str, text: &str, enabled: bool) {
+    record_control_state(ctx, key, text, enabled, false);
+}
+
+/// 记录主按钮状态，供无头测试校验主次层级。
+pub fn record_primary_control(ctx: &egui::Context, key: &str, text: &str, enabled: bool) {
+    record_control_state(ctx, key, text, enabled, true);
+}
+
+fn record_control_state(ctx: &egui::Context, key: &str, text: &str, enabled: bool, primary: bool) {
     if !PROBE_ENABLED.load(Ordering::Relaxed) {
         return;
     }
@@ -142,6 +179,7 @@ pub fn record_control(ctx: &egui::Context, key: &str, text: &str, enabled: bool)
             ControlState {
                 text: text.to_string(),
                 enabled,
+                primary,
             },
         );
     });
@@ -301,6 +339,22 @@ mod tests {
         time
     }
 
+    fn primary_button_fills(ctx: &egui::Context, enabled: bool) -> Vec<Color32> {
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            primary_button(ui, "发送待发送项", enabled);
+        });
+        let fills = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => Some(rect.fill),
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        fills
+    }
+
     #[test]
     fn every_page_exceeds_small_viewport() {
         let ctx = egui::Context::default();
@@ -416,6 +470,72 @@ mod tests {
             "内存日志为空时清屏按钮应禁用"
         );
         let _ = time;
+    }
+
+    #[test]
+    fn send_pending_button_is_primary_and_gated_by_availability() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx);
+        enable_probe();
+        let mut state = seeded_state();
+        let mut time = 0.0;
+
+        state.send.selected_device = None;
+        time = settle(&ctx, &mut state, Page::Send, time);
+        let no_device = control_state(&ctx, "send-pending").expect("发送页应渲染发送按钮");
+        assert_eq!(no_device.text, "发送待发送项");
+        assert!(!no_device.enabled, "未选设备时发送按钮应禁用");
+        assert!(no_device.primary, "发送按钮应为主按钮");
+
+        let device = state.devices.first().map(|device| device.id);
+        state.send.selected_device = device;
+        state.send.items.clear();
+        time = settle(&ctx, &mut state, Page::Send, time);
+        assert!(
+            !control_state(&ctx, "send-pending")
+                .expect("发送页应渲染发送按钮")
+                .enabled,
+            "待发送列表为空时发送按钮应禁用"
+        );
+
+        state
+            .send
+            .items
+            .push(SendItem::from_source(SendSource::Text("自检".to_string())));
+        time = settle(&ctx, &mut state, Page::Send, time);
+        let ready = control_state(&ctx, "send-pending").expect("发送页应渲染发送按钮");
+        assert!(ready.enabled, "有设备且有内容时发送按钮应可用");
+        assert!(ready.primary, "发送按钮应为主按钮");
+        let batch = control_state(&ctx, "send-batch-zip").expect("发送页应渲染批量打包按钮");
+        assert!(!batch.primary, "批量打包按钮应保持次要样式");
+        assert!(batch.enabled, "有内容时批量打包按钮应可用");
+
+        state.send.busy = true;
+        time = settle(&ctx, &mut state, Page::Send, time);
+        assert!(
+            !control_state(&ctx, "send-pending")
+                .expect("发送页应渲染发送按钮")
+                .enabled,
+            "打包期间发送按钮应禁用"
+        );
+        assert!(
+            !control_state(&ctx, "send-batch-zip")
+                .expect("发送页应渲染批量打包按钮")
+                .enabled,
+            "打包期间批量打包按钮应禁用"
+        );
+        let _ = time;
+    }
+
+    #[test]
+    fn primary_button_paints_brand_fill_and_gray_disabled_fill() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx);
+        let enabled = primary_button_fills(&ctx, true);
+        assert!(enabled.contains(&theme::BRAND), "启用态应填充品牌蓝：{enabled:?}");
+        let disabled = primary_button_fills(&ctx, false);
+        assert!(disabled.contains(&theme::BORDER), "禁用态应填充浅灰：{disabled:?}");
+        assert!(!disabled.contains(&theme::BRAND), "禁用态不得使用品牌蓝");
     }
 
     #[test]
