@@ -27,6 +27,13 @@ pub struct PackedSource {
     pub owned: bool,
 }
 
+/// zip 条目：源文件与包内相对名。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZipEntry {
+    pub source: PathBuf,
+    pub name: String,
+}
+
 /// 生成打包计划，不触碰文件内容。
 pub fn plan_folder_package(folder: &Path) -> Result<PackagePlan, BtError> {
     if !folder.is_dir() {
@@ -58,6 +65,34 @@ pub fn package_file(source: &Path, target: &Path) -> Result<PathBuf, BtError> {
     }
     write_zip(target, &[source.to_path_buf()], ZipMode::File)?;
     Ok(target.to_path_buf())
+}
+
+/// 按显式条目名打包 zip；条目名允许 `/` 目录层级，拒绝绝对路径、反斜杠与 `..` 穿越，并做全局去重。
+pub fn package_entries(entries: &[ZipEntry], target: &Path) -> Result<(), BtError> {
+    let items = collect_entry_items(entries)?;
+    write_zip_items_checked(target, &items)
+}
+
+/// 递归收集文件夹内文件；跳过符号链接，条目名为相对路径加前缀。
+pub fn collect_folder_entries(folder: &Path, prefix: &str) -> Result<Vec<ZipEntry>, BtError> {
+    if !folder.is_dir() {
+        return Err(BtError::not_found(format!("目录不存在 {}", folder.display())));
+    }
+    let prefix = normalize_entry_prefix(prefix)?;
+    let mut files = Vec::new();
+    collect_files(folder, folder, &mut files)?;
+    files.sort_by(|left, right| left.1.cmp(&right.1));
+    let mut entries = Vec::with_capacity(files.len());
+    for (source, relative) in files {
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        let name = if prefix.is_empty() {
+            relative
+        } else {
+            format!("{prefix}/{relative}")
+        };
+        entries.push(ZipEntry { source, name });
+    }
+    Ok(entries)
 }
 
 /// 待续传打包产物目录管理：zip 与文本临时文件在传输完成前保留，保证 SHA-256 可复现。
@@ -118,6 +153,17 @@ impl PendingPackageStore {
         })
     }
 
+    /// 把显式条目合并为 pending 内的 zip 产物。
+    pub fn create_zip_from_entries(&self, entries: &[ZipEntry], archive_name: &str) -> Result<PackedSource, BtError> {
+        let path = self.new_path(PACKAGE_EXTENSION)?;
+        package_entries(entries, &path)?;
+        Ok(PackedSource {
+            path,
+            display_name: archive_file_name(archive_name),
+            owned: true,
+        })
+    }
+
     pub fn create_text_file(&self, text: &str, file_name: &str) -> Result<PackedSource, BtError> {
         let cleaned = paths::sanitize_file_name(file_name);
         let extension = Path::new(&cleaned)
@@ -126,7 +172,10 @@ impl PendingPackageStore {
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "txt".to_string());
         let path = self.new_path(&extension)?;
-        std::fs::write(&path, text.as_bytes())?;
+        if let Err(error) = std::fs::write(&path, text.as_bytes()) {
+            let _ = std::fs::remove_file(&path);
+            return Err(error.into());
+        }
         Ok(PackedSource {
             path,
             display_name: cleaned,
@@ -225,6 +274,109 @@ fn random_bytes() -> [u8; 16] {
     out
 }
 
+const MAX_PACKAGE_NAME_BYTES: usize = 110;
+
+fn collect_entry_items(entries: &[ZipEntry]) -> Result<Vec<ZipItem>, BtError> {
+    if entries.is_empty() {
+        return Err(BtError::invalid("没有可打包的条目"));
+    }
+    let names = unique_entry_names(entries)?;
+    Ok(entries
+        .iter()
+        .zip(names)
+        .map(|(entry, name)| ZipItem {
+            source: entry.source.clone(),
+            name,
+        })
+        .collect())
+}
+
+fn unique_entry_names(entries: &[ZipEntry]) -> Result<Vec<String>, BtError> {
+    let mut used = std::collections::HashSet::with_capacity(entries.len());
+    let mut names = Vec::with_capacity(entries.len());
+    for entry in entries {
+        validate_entry_name(&entry.name)?;
+        if used.insert(entry.name.clone()) {
+            names.push(entry.name.clone());
+            continue;
+        }
+        let (stem, extension) = split_entry_name(&entry.name);
+        let mut index = 1u32;
+        loop {
+            let candidate = format!("{stem} ({index}){extension}");
+            validate_entry_name(&candidate)?;
+            if used.insert(candidate.clone()) {
+                names.push(candidate);
+                break;
+            }
+            index = index
+                .checked_add(1)
+                .ok_or_else(|| BtError::invalid("zip 条目重名后缀溢出"))?;
+        }
+    }
+    Ok(names)
+}
+
+fn split_entry_name(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(index) if index > 0 => (&name[..index], &name[index..]),
+        _ => (name, ""),
+    }
+}
+
+fn validate_entry_name(name: &str) -> Result<(), BtError> {
+    if name.is_empty() {
+        return Err(BtError::invalid("zip 条目名为空"));
+    }
+    if name.len() > u16::MAX as usize {
+        return Err(BtError::invalid("zip 条目名过长"));
+    }
+    if name.contains('\\') || name.starts_with('/') || has_drive_prefix(name) {
+        return Err(BtError::invalid(format!("zip 条目名不是安全的相对路径：{name}")));
+    }
+    for component in name.split('/') {
+        if component.is_empty() || component == "." || component == ".." {
+            return Err(BtError::invalid(format!("zip 条目名包含路径穿越：{name}")));
+        }
+    }
+    Ok(())
+}
+
+fn has_drive_prefix(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn normalize_entry_prefix(prefix: &str) -> Result<&str, BtError> {
+    let trimmed = prefix.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok("");
+    }
+    validate_entry_name(trimmed)?;
+    Ok(trimmed)
+}
+
+fn archive_file_name(raw: &str) -> String {
+    let cleaned = paths::sanitize_file_name(raw);
+    let suffix = format!(".{PACKAGE_EXTENSION}");
+    let mut name = if cleaned.to_ascii_lowercase().ends_with(&suffix) {
+        cleaned
+    } else {
+        format!("{cleaned}{suffix}")
+    };
+    if name.len() > MAX_PACKAGE_NAME_BYTES {
+        let mut keep = MAX_PACKAGE_NAME_BYTES - suffix.len();
+        while keep > 0 && !name.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        name = format!("{}{}", &name[..keep], suffix);
+    }
+    if name == suffix {
+        return format!("archive{suffix}");
+    }
+    name
+}
+
 enum ZipMode {
     File,
     Folder,
@@ -315,13 +467,17 @@ pub fn check_folder_zip32(folder: &Path) -> Result<(), BtError> {
 
 fn write_zip(target: &Path, sources: &[PathBuf], mode: ZipMode) -> Result<(), BtError> {
     let items = collect_zip_items(sources, &mode)?;
-    check_zip32_limits(&items)?;
+    write_zip_items_checked(target, &items)
+}
+
+fn write_zip_items_checked(target: &Path, items: &[ZipItem]) -> Result<(), BtError> {
+    check_zip32_limits(items)?;
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
-    let result = write_zip_items(target, &items);
+    let result = write_zip_items(target, items);
     if result.is_err() {
         let _ = std::fs::remove_file(target);
     }
@@ -755,6 +911,297 @@ mod tests {
         let target = dir.0.join("out.zip");
         assert!(write_zip(&target, std::slice::from_ref(&source), ZipMode::File).is_err());
         assert!(!target.exists(), "打包失败后不得残留半成品");
+    }
+
+    #[test]
+    fn package_entries_merges_files_and_preserves_requested_names() {
+        let dir = TempDir::new("entries-merge");
+        let first = dir.0.join("first.bin");
+        let second = dir.0.join("second.bin");
+        std::fs::write(&first, b"one").unwrap();
+        std::fs::write(&second, b"two").unwrap();
+        let target = dir.0.join("bundle.zip");
+        package_entries(
+            &[
+                ZipEntry {
+                    source: first,
+                    name: "docs/one.txt".to_string(),
+                },
+                ZipEntry {
+                    source: second,
+                    name: "two.txt".to_string(),
+                },
+            ],
+            &target,
+        )
+        .unwrap();
+        let bytes = std::fs::read(&target).unwrap();
+        assert_eq!(&bytes[..4], &0x0403_4b50u32.to_le_bytes());
+        let entries = read_zip_entries(&bytes);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, "docs/one.txt");
+        assert_eq!(entries[0].1, b"one".to_vec());
+        assert_eq!(entries[1].0, "two.txt");
+        assert_eq!(entries[1].1, b"two".to_vec());
+    }
+
+    #[test]
+    fn duplicate_entry_names_get_incrementing_suffixes() {
+        let dir = TempDir::new("entries-dedup");
+        let source = dir.0.join("source.bin");
+        std::fs::write(&source, b"x").unwrap();
+        let requested = ["a.txt", "a.txt", "a.txt", "a (1).txt", "notes", "notes", ".env", ".env"];
+        let entries: Vec<ZipEntry> = requested
+            .iter()
+            .map(|name| ZipEntry {
+                source: source.clone(),
+                name: (*name).to_string(),
+            })
+            .collect();
+        let target = dir.0.join("dedup.zip");
+        package_entries(&entries, &target).unwrap();
+        let names: Vec<String> = read_zip_entries(&std::fs::read(&target).unwrap())
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "a.txt",
+                "a (1).txt",
+                "a (2).txt",
+                "a (1) (1).txt",
+                "notes",
+                "notes (1)",
+                ".env",
+                ".env (1)",
+            ]
+        );
+    }
+
+    #[test]
+    fn folder_entries_use_prefix_and_relative_paths() {
+        let dir = TempDir::new("entries-folder");
+        let folder = dir.0.join("素材");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::write(folder.join("a.txt"), b"a").unwrap();
+        std::fs::write(folder.join("sub/b.txt"), b"b").unwrap();
+        let names = |entries: Vec<ZipEntry>| entries.into_iter().map(|entry| entry.name).collect::<Vec<String>>();
+        assert_eq!(
+            names(collect_folder_entries(&folder, "文档").unwrap()),
+            vec!["文档/a.txt", "文档/sub/b.txt"]
+        );
+        assert_eq!(
+            names(collect_folder_entries(&folder, "").unwrap()),
+            vec!["a.txt", "sub/b.txt"]
+        );
+        assert_eq!(
+            names(collect_folder_entries(&folder, "文档/").unwrap()),
+            vec!["文档/a.txt", "文档/sub/b.txt"]
+        );
+        let empty = dir.0.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(collect_folder_entries(&empty, "empty").unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_entries_skip_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new("entries-symlink");
+        let folder = dir.0.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("real.txt"), b"real").unwrap();
+        let outside = dir.0.join("outside.txt");
+        std::fs::write(&outside, b"outside").unwrap();
+        symlink(&outside, folder.join("outside-link")).unwrap();
+        symlink(folder.join("real.txt"), folder.join("alias.txt")).unwrap();
+        let entries = collect_folder_entries(&folder, "root").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "root/real.txt");
+    }
+
+    #[test]
+    fn package_entries_combines_loose_files_and_folder_entries() {
+        let dir = TempDir::new("entries-mixed");
+        let loose = dir.0.join("loose.txt");
+        std::fs::write(&loose, b"loose").unwrap();
+        let folder = dir.0.join("assets");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::write(folder.join("a.txt"), b"a").unwrap();
+        std::fs::write(folder.join("sub/b.txt"), b"b").unwrap();
+        let mut entries = vec![ZipEntry {
+            source: loose,
+            name: "root.txt".to_string(),
+        }];
+        entries.extend(collect_folder_entries(&folder, "assets").unwrap());
+        let target = dir.0.join("mixed.zip");
+        package_entries(&entries, &target).unwrap();
+        let entries = read_zip_entries(&std::fs::read(&target).unwrap());
+        let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, vec!["root.txt", "assets/a.txt", "assets/sub/b.txt"]);
+    }
+
+    #[test]
+    fn package_entries_rejects_cumulative_zip32_overflow_without_artifact() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let dir = TempDir::new("entries-zip32");
+        let first = dir.0.join("first.bin");
+        let second = dir.0.join("second.bin");
+        sparse_file(&first, 3 * GIB);
+        sparse_file(&second, GIB);
+        let target = dir.0.join("overflow.zip");
+        let error = package_entries(
+            &[
+                ZipEntry {
+                    source: first,
+                    name: "first.bin".to_string(),
+                },
+                ZipEntry {
+                    source: second,
+                    name: "second.bin".to_string(),
+                },
+            ],
+            &target,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), bt_core::BtErrorKind::Unsupported);
+        assert!(error.message().contains("累计"));
+        assert!(!target.exists(), "超限不得产出 zip 产物");
+    }
+
+    #[test]
+    fn package_entries_removes_partial_target_when_an_entry_cannot_be_read() {
+        let dir = TempDir::new("entries-cleanup");
+        let source = dir.0.join("not-a-file");
+        std::fs::create_dir_all(&source).unwrap();
+        let target = dir.0.join("out.zip");
+        let error = package_entries(
+            &[ZipEntry {
+                source,
+                name: "not-a-file".to_string(),
+            }],
+            &target,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                error.kind(),
+                bt_core::BtErrorKind::Io | bt_core::BtErrorKind::Permission
+            ),
+            "目录作为条目应在写入阶段失败：{error}"
+        );
+        assert!(!target.exists(), "打包失败后不得残留半成品");
+    }
+
+    #[test]
+    fn package_entries_rejects_empty_entry_list() {
+        let dir = TempDir::new("entries-empty");
+        let target = dir.0.join("empty.zip");
+        let error = package_entries(&[], &target).unwrap_err();
+        assert_eq!(error.kind(), bt_core::BtErrorKind::InvalidArgument);
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn package_entries_rejects_unsafe_entry_names() {
+        let dir = TempDir::new("entries-traversal");
+        let source = dir.0.join("source.bin");
+        std::fs::write(&source, b"x").unwrap();
+        let invalid = [
+            "",
+            "../evil.txt",
+            "/absolute.txt",
+            "a/../b.txt",
+            "a/./b.txt",
+            "a//b.txt",
+            r"a\b.txt",
+            "C:/evil.txt",
+            ".",
+            "..",
+        ];
+        for (index, name) in invalid.iter().enumerate() {
+            let target = dir.0.join(format!("bad-{index}.zip"));
+            let error = package_entries(
+                &[ZipEntry {
+                    source: source.clone(),
+                    name: (*name).to_string(),
+                }],
+                &target,
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                bt_core::BtErrorKind::InvalidArgument,
+                "应拒绝条目名 {name:?}"
+            );
+            assert!(!target.exists());
+        }
+    }
+
+    #[test]
+    fn entry_name_length_follows_u16_limit() {
+        let dir = TempDir::new("entries-name-length");
+        let source = dir.0.join("source.bin");
+        std::fs::write(&source, b"x").unwrap();
+        let max_name = "n".repeat(u16::MAX as usize);
+        let target = dir.0.join("max.zip");
+        package_entries(
+            &[ZipEntry {
+                source: source.clone(),
+                name: max_name,
+            }],
+            &target,
+        )
+        .unwrap();
+        let entries = read_zip_entries(&std::fs::read(&target).unwrap());
+        assert_eq!(entries[0].0.len(), u16::MAX as usize);
+
+        let too_long = "n".repeat(u16::MAX as usize + 1);
+        let target = dir.0.join("too-long.zip");
+        let error = package_entries(&[ZipEntry { source, name: too_long }], &target).unwrap_err();
+        assert_eq!(error.kind(), bt_core::BtErrorKind::InvalidArgument);
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn pending_store_creates_zip_from_entries_with_bounded_archive_name() {
+        let dir = TempDir::new("entries-store");
+        let source = dir.0.join("source.bin");
+        std::fs::write(&source, b"payload").unwrap();
+        let store = PendingPackageStore::new(dir.0.join("pending"));
+        let entries = [
+            ZipEntry {
+                source: source.clone(),
+                name: "a.txt".to_string(),
+            },
+            ZipEntry {
+                source,
+                name: "a.txt".to_string(),
+            },
+        ];
+        let packed = store.create_zip_from_entries(&entries, "../批量 结果").unwrap();
+        assert_eq!(packed.display_name, "批量 结果.zip");
+        assert!(packed.owned);
+        assert!(packed.path.starts_with(store.directory()));
+        assert!(store.is_owned(&packed.path));
+        let names: Vec<String> = read_zip_entries(&std::fs::read(&packed.path).unwrap())
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, vec!["a.txt", "a (1).txt"]);
+
+        let long = "报告".repeat(60);
+        let packed = store.create_zip_from_entries(&entries, &long).unwrap();
+        assert!(packed.display_name.len() <= 110, "journal 名称上限 110 字节");
+        assert!(packed.display_name.ends_with(".zip"));
+        assert!(store.is_owned(&packed.path));
+    }
+
+    #[test]
+    fn collect_folder_entries_reports_missing_folder() {
+        let error = collect_folder_entries(Path::new("/nonexistent/bt-entries-folder"), "").unwrap_err();
+        assert_eq!(error.kind(), bt_core::BtErrorKind::NotFound);
     }
 
     fn read_zip_entries(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
