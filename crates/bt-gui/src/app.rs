@@ -445,7 +445,7 @@ fn show_and_focus(ctx: &egui::Context) {
 mod tests {
     use std::sync::Arc;
 
-    use bt_api::{Backend, MockBackend};
+    use bt_api::{Backend, JobId, JobSnapshot, JobState, MockBackend, SendItem};
 
     use super::*;
     use crate::state::{Notice, NoticeKind, UiState, NOTICE_WARN_TTL};
@@ -467,6 +467,59 @@ mod tests {
         pages::control_state(&ctx, "status-message")
             .expect("状态栏应渲染正文")
             .text
+    }
+
+    fn collect_text_shapes(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Text(text) => out.push((text.galley.text().to_owned(), text.visual_bounding_rect())),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text_shapes(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn status_label_rects(state: &mut UiState, viewport: [f32; 2]) -> Vec<(&'static str, egui::Rect)> {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(viewport[0], viewport[1]));
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| show_chrome(state, ui),
+        );
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_text_shapes(&clipped.shape, &mut texts);
+        }
+        output.drop_without_applying_deltas();
+        let fixed_labels = [
+            "后端",
+            "助手",
+            "接收",
+            "扫描",
+            "队列",
+            "待发送",
+            "通知",
+            "托盘",
+            "日志",
+            "最近操作",
+        ];
+        fixed_labels
+            .into_iter()
+            .map(|label| {
+                let matches: Vec<_> = texts
+                    .iter()
+                    .filter(|(text, rect)| text.as_str() == label && rect.min.y > viewport[1] - 60.0)
+                    .collect();
+                assert_eq!(matches.len(), 1, "底栏应只有一个“{label}”标签：{matches:?}");
+                (label, matches[0].1)
+            })
+            .collect()
     }
 
     #[test]
@@ -540,5 +593,62 @@ mod tests {
         let dismiss = pages::control_state(&ctx, "notice-dismiss").expect("有消息时应渲染关闭按钮");
         assert_eq!(dismiss.text, "×");
         assert!(dismiss.enabled);
+    }
+
+    #[test]
+    fn status_bar_indicator_geometry_stays_fixed_when_states_change() {
+        for viewport in [[900.0, 600.0], [1200.0, 720.0]] {
+            let mut idle = headless_state();
+            let idle_rects = status_label_rects(&mut idle, viewport);
+
+            let mut changed = headless_state();
+            changed.backend_error = Some("后端初始化失败".to_string());
+            let device_id = bt_core::DeviceId::parse("AA:BB:CC:DD:EE:01").unwrap();
+            let mut device = bt_api::Device::new(device_id, "测试设备");
+            device.assistant_state = bt_core::AssistantState::Unavailable;
+            changed.devices.push(device);
+            changed.send.selected_device = Some(device_id);
+            changed.receive.listening = true;
+            changed.receive.last_error = Some("对端中断".to_string());
+            changed.scanning = true;
+            changed.jobs.push(JobSnapshot {
+                id: JobId(1),
+                device_id,
+                device_name: "测试设备".to_string(),
+                item: SendItem::from_source(bt_core::SendSource::Text("内容".to_string())),
+                channel: bt_core::Channel::Opp,
+                state: JobState::Paused,
+                bytes_sent: 0,
+                total_bytes: 0,
+                bps: 0,
+                eta_seconds: None,
+                attempts: 1,
+                error: None,
+                resumable: false,
+                created_at: "2026-12-15T00:00:00Z".to_string(),
+                updated_at: "2026-12-15T00:00:00Z".to_string(),
+            });
+            changed.send.busy = true;
+            changed.config.notify_enabled = false;
+            changed.set_tray(false, Some("托盘宿主不可用".to_string()));
+            changed.logs.write_error = Some("磁盘只读".to_string());
+            changed.warn("一条较长的状态提示，用于验证消息变化不会挤压底部指示灯");
+            let changed_rects = status_label_rects(&mut changed, viewport);
+
+            assert_eq!(
+                changed
+                    .status_snapshot()
+                    .entries()
+                    .iter()
+                    .map(|(_, indicator)| indicator.label)
+                    .collect::<Vec<_>>(),
+                idle_rects.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
+                "状态切换后指示项名称必须保持不变"
+            );
+            assert_eq!(
+                changed_rects, idle_rects,
+                "视口 {viewport:?} 下状态切换不得改变底栏指示灯的尺寸或位置"
+            );
+        }
     }
 }

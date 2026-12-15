@@ -429,22 +429,23 @@ fn neutralize_reserved_device_name(name: &mut String) {
 }
 
 fn archive_file_name(raw: &str) -> String {
-    let cleaned = paths::sanitize_file_name(raw);
     let suffix = format!(".{PACKAGE_EXTENSION}");
-    let mut name = if cleaned.to_ascii_lowercase().ends_with(&suffix) {
-        cleaned
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    let stem = if base.to_ascii_lowercase().ends_with(&suffix) {
+        &base[..base.len() - suffix.len()]
     } else {
-        format!("{cleaned}{suffix}")
+        base
     };
+    let stem = stem.trim().trim_end_matches([' ', '.']);
+    let mut cleaned = sanitize_entry_segment(stem).unwrap_or_else(|| "archive".to_string());
+    let mut name = format!("{cleaned}{suffix}");
     if name.len() > MAX_PACKAGE_NAME_BYTES {
         let mut keep = MAX_PACKAGE_NAME_BYTES - suffix.len();
         while keep > 0 && !name.is_char_boundary(keep) {
             keep -= 1;
         }
-        name = format!("{}{}", &name[..keep], suffix);
-    }
-    if name == suffix {
-        return format!("archive{suffix}");
+        cleaned.truncate(keep);
+        name = format!("{cleaned}{suffix}");
     }
     name
 }
@@ -1467,6 +1468,44 @@ mod tests {
         assert!(packed.display_name.len() <= 110, "journal 名称上限 110 字节");
         assert!(packed.display_name.ends_with(".zip"));
         assert!(store.is_owned(&packed.path));
+    }
+
+    #[test]
+    fn archive_file_name_neutralizes_reserved_and_illegal_names_idempotently() {
+        for (raw, expected) in [
+            ("CON", "CON_.zip"),
+            ("CON.zip", "CON_.zip"),
+            ("con.ZIP", "con_.zip"),
+            ("COM1.report", "COM1_.report.zip"),
+            ("NUL.txt", "NUL_.txt.zip"),
+            ("LPT1.交付", "LPT1_.交付.zip"),
+            ("FOO.ZIP", "FOO.zip"),
+            ("a<b>:c?.zip", "a_b__c_.zip"),
+            ("../批量 结果", "批量 结果.zip"),
+            ("foo.zip.zip", "foo.zip.zip"),
+            ("a/b", "b.zip"),
+            ("", "archive.zip"),
+            (".zip", "archive.zip"),
+        ] {
+            let actual = archive_file_name(raw);
+            assert_eq!(actual, expected, "raw={raw}");
+            assert_eq!(
+                paths::sanitize_file_name(&actual),
+                actual,
+                "raw={raw} 经真实后端二次清洗后应保持不变"
+            );
+            assert!(actual.to_ascii_lowercase().ends_with(".zip"), "raw={raw} -> {actual}");
+        }
+    }
+
+    #[test]
+    fn archive_file_name_bounds_bytes_and_keeps_zip_suffix() {
+        let long = "报告".repeat(80);
+        let name = archive_file_name(&long);
+        assert!(name.len() <= MAX_PACKAGE_NAME_BYTES, "{}", name.len());
+        assert!(name.ends_with(".zip"), "{name}");
+        assert_eq!(paths::sanitize_file_name(&name), name);
+        assert_ne!(name, ".zip");
     }
 
     #[test]

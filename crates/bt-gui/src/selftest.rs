@@ -425,13 +425,33 @@ fn gui_zip_action(state: &mut UiState, dir: &Path) -> (bool, String) {
 fn status_bar_check(state: &mut UiState, ctx: &egui::Context) -> (bool, String) {
     render_headless(state, ctx);
     let snapshot = state.status_snapshot();
+    let expected = [
+        "后端",
+        "助手",
+        "接收",
+        "扫描",
+        "队列",
+        "待发送",
+        "通知",
+        "托盘",
+        "日志",
+        "最近操作",
+    ];
     let mut matched = 0;
     for (key, indicator) in snapshot.entries() {
         if crate::pages::control_state(ctx, key).is_some_and(|control| control.text == indicator.label) {
             matched += 1;
         }
     }
-    (matched == 10, format!("状态栏指示灯 {matched}/10"))
+    let fixed_labels = snapshot
+        .entries()
+        .iter()
+        .zip(expected)
+        .all(|((_, indicator), expected)| indicator.label == expected);
+    (
+        matched == 10 && fixed_labels,
+        format!("状态栏指示灯 {matched}/10，固定名称 {fixed_labels}"),
+    )
 }
 
 fn batch_zip_check(state: &mut UiState, ctx: &egui::Context) -> (bool, String) {
@@ -442,16 +462,19 @@ fn batch_zip_check(state: &mut UiState, ctx: &egui::Context) -> (bool, String) {
     render_headless(state, ctx);
     let empty_disabled = crate::pages::control_state(ctx, "send-batch-zip")
         .is_some_and(|control| control.text == "打包为 zip 发送" && !control.enabled);
+    let empty_name_ready = crate::pages::control_state(ctx, "send-batch-zip-name")
+        .is_some_and(|control| control.text.is_empty() && control.enabled);
     state
         .send
         .items
         .push(SendItem::from_source(SendSource::Text("自检".to_string())));
     render_headless(state, ctx);
     let ready_enabled = crate::pages::control_state(ctx, "send-batch-zip").is_some_and(|control| control.enabled);
+    let ready_name = crate::pages::control_state(ctx, "send-batch-zip-name").is_some_and(|control| control.enabled);
     state.send.items.clear();
     (
-        empty_disabled && ready_enabled,
-        format!("空列表禁用 {empty_disabled}，有内容可用 {ready_enabled}"),
+        empty_disabled && ready_enabled && empty_name_ready && ready_name,
+        format!("空列表禁用 {empty_disabled}，有内容可用 {ready_enabled}，名称输入可用 {ready_name}"),
     )
 }
 
@@ -468,6 +491,7 @@ fn send_busy_guard_check(state: &mut UiState, ctx: &egui::Context) -> (bool, Str
         "send-choose-files",
         "send-choose-folder",
         "send-clipboard-content",
+        "send-batch-zip-name",
     ];
     state.send.busy = true;
     render_headless(state, ctx);
