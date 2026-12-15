@@ -5,6 +5,7 @@
 
 pub mod backend;
 pub mod bus;
+pub mod clipboard;
 pub mod dto;
 pub mod event;
 pub mod mock;

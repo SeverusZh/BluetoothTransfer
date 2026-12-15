@@ -2,8 +2,10 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bt_api::clipboard::Clipboard as ShareClipboard;
 use bt_api::{
     Device, Event, JobId, JobSnapshot, JobState, LogLevel, MigrateOptions, MigrateReport, PinPromptKind, PinRequest,
     ReceiveAsk, RecordQuery, ScanOptions, SelftestReport, SendItem, SharedBackend, Stats,
@@ -15,6 +17,13 @@ use crossbeam_channel::{Receiver, Sender};
 
 use crate::log_sink::LogStore;
 use crate::theme::FontReport;
+
+mod share;
+use share::ShareStarter;
+pub use share::{
+    share_kind_label, ShareAlert, ShareLog, ShareLogEntry, ShareLogLevel, SharePage, ShareProgress, ShareStatus,
+    SHARE_LOG_LIMIT,
+};
 
 const RECORD_DISPLAY_LIMIT: u32 = 1000;
 const EXTERNAL_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -29,17 +38,19 @@ pub enum Page {
     Send,
     Queue,
     Receive,
+    Clipboard,
     Records,
     Logs,
     Settings,
 }
 
 impl Page {
-    pub const ALL: [Page; 7] = [
+    pub const ALL: [Page; 8] = [
         Page::Devices,
         Page::Send,
         Page::Queue,
         Page::Receive,
+        Page::Clipboard,
         Page::Records,
         Page::Logs,
         Page::Settings,
@@ -52,6 +63,7 @@ impl Page {
             Page::Send => "send",
             Page::Queue => "queue",
             Page::Receive => "receive",
+            Page::Clipboard => "clipboard",
             Page::Records => "records",
             Page::Logs => "logs",
             Page::Settings => "settings",
@@ -64,6 +76,7 @@ impl Page {
             Page::Send => "发送",
             Page::Queue => "队列",
             Page::Receive => "接收",
+            Page::Clipboard => "共享剪贴板",
             Page::Records => "记录",
             Page::Logs => "日志",
             Page::Settings => "设置",
@@ -350,6 +363,7 @@ pub struct UiState {
     pub alias_edit: Option<(DeviceId, String)>,
     pub send: SendPage,
     pub receive: ReceivePage,
+    pub share: SharePage,
     pub filter: RecordsFilterState,
     pub settings: SettingsPage,
     pub log_min_level: LogLevel,
@@ -370,6 +384,8 @@ pub struct UiState {
     pub focus_requested: bool,
     pub inbox_draining: bool,
     pub allow_exit: bool,
+    clipboard: Arc<dyn ShareClipboard>,
+    share_starter: ShareStarter,
 }
 
 impl UiState {
@@ -379,6 +395,90 @@ impl UiState {
         app_paths: Option<bt_app::AppPaths>,
         default_config: Config,
         own_request: bt_platform::SendRequest,
+    ) -> Self {
+        Self::new_with_share_block(backend, data_dir, app_paths, default_config, own_request, None)
+    }
+
+    /// 运行期构造：模拟后端或回退后端使用空剪贴板并阻止共享服务。
+    pub(crate) fn new_with_share_block(
+        backend: SharedBackend,
+        data_dir: Option<PathBuf>,
+        app_paths: Option<bt_app::AppPaths>,
+        default_config: Config,
+        own_request: bt_platform::SendRequest,
+        share_block_reason: Option<String>,
+    ) -> Self {
+        let block_reason =
+            share_block_reason.or_else(|| bt_app::mock_requested().then(|| share::MOCK_BLOCKED_MESSAGE.to_string()));
+        if let Some(reason) = block_reason {
+            return Self::build(
+                backend,
+                data_dir,
+                app_paths,
+                default_config,
+                own_request,
+                crate::clipboard::inert_clipboard(),
+                share::blocked_share_starter(reason),
+            );
+        }
+        // 提前在界面线程初始化剪贴板对象，Linux 上选区所有权依赖常驻对象。
+        let _ = bt_platform::clipboard::warmup();
+        Self::new_with_clipboard(
+            backend,
+            data_dir,
+            app_paths,
+            default_config,
+            own_request,
+            crate::clipboard::system_clipboard(),
+        )
+    }
+
+    pub fn new_with_clipboard(
+        backend: SharedBackend,
+        data_dir: Option<PathBuf>,
+        app_paths: Option<bt_app::AppPaths>,
+        default_config: Config,
+        own_request: bt_platform::SendRequest,
+        clipboard: Arc<dyn ShareClipboard>,
+    ) -> Self {
+        Self::build(
+            backend,
+            data_dir,
+            app_paths,
+            default_config,
+            own_request,
+            clipboard,
+            Self::default_share_starter(),
+        )
+    }
+
+    /// 无硬件依赖构造：自检使用空剪贴板与拒绝启动的共享会话。
+    pub(crate) fn new_sandboxed(
+        backend: SharedBackend,
+        data_dir: Option<PathBuf>,
+        app_paths: Option<bt_app::AppPaths>,
+        default_config: Config,
+        own_request: bt_platform::SendRequest,
+    ) -> Self {
+        Self::build(
+            backend,
+            data_dir,
+            app_paths,
+            default_config,
+            own_request,
+            crate::clipboard::inert_clipboard(),
+            share::sandbox_share_starter(),
+        )
+    }
+
+    fn build(
+        backend: SharedBackend,
+        data_dir: Option<PathBuf>,
+        app_paths: Option<bt_app::AppPaths>,
+        default_config: Config,
+        own_request: bt_platform::SendRequest,
+        clipboard: Arc<dyn ShareClipboard>,
+        share_starter: ShareStarter,
     ) -> Self {
         let events = backend.subscribe();
         let config = backend.config();
@@ -417,6 +517,7 @@ impl UiState {
                 listening: session.listening,
                 ..ReceivePage::default()
             },
+            share: SharePage::load(app_paths.as_ref()),
             filter: RecordsFilterState::default(),
             settings: SettingsPage {
                 draft: config.clone(),
@@ -450,17 +551,18 @@ impl UiState {
             focus_requested: false,
             inbox_draining: false,
             allow_exit: false,
+            clipboard,
+            share_starter,
         };
         for job in &state.jobs {
             state.last_job_states.insert(job.id, job.state);
         }
-        // 提前在界面线程初始化剪贴板对象，Linux 上选区所有权依赖常驻对象。
-        let _ = bt_platform::clipboard::warmup();
         state.reload_records();
         state.logs.info("界面已启动");
         if !own_request.is_empty() {
             state.pending_external.push(own_request);
         }
+        state.start_saved_share();
         state
     }
 
@@ -675,6 +777,7 @@ impl UiState {
         while let Ok(task) = tasks.try_recv() {
             task(self);
         }
+        self.poll_share();
         self.poll_external_debounce();
         self.poll_receive_probe();
         if self.filter.dirty {

@@ -25,9 +25,9 @@ const BTPROTO_RFCOMM: i32 = 3;
 const BTPROTO_L2CAP: i32 = 0;
 const SOL_BLUETOOTH: i32 = 274;
 const BT_SECURITY: i32 = 4;
-const BT_SECURITY_LOW: u8 = 0;
-const BT_SECURITY_MEDIUM: u8 = 1;
-const BT_SECURITY_HIGH: u8 = 2;
+const BT_SECURITY_LOW: u8 = 1;
+const BT_SECURITY_MEDIUM: u8 = 2;
+const BT_SECURITY_HIGH: u8 = 3;
 
 #[repr(C)]
 struct BtSecurity {
@@ -36,10 +36,31 @@ struct BtSecurity {
 }
 const RFCOMM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const SDP_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_SDP_RESPONSE: usize = 5 + u16::MAX as usize;
 const AGENT_PATH: &str = "/org/bluetoothtransfer/agent";
 
 type ManagedObjects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
 const PROFILE_PATH: &str = "/org/bluetoothtransfer/profile";
+const CLIPBOARD_PROFILE_PATH: &str = "/org/bluetoothtransfer/clipboard/profile";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransportRole {
+    Standard,
+    Clipboard,
+}
+
+impl TransportRole {
+    fn profile_path(self) -> &'static str {
+        match self {
+            Self::Standard => PROFILE_PATH,
+            Self::Clipboard => CLIPBOARD_PROFILE_PATH,
+        }
+    }
+
+    fn is_clipboard(self) -> bool {
+        matches!(self, Self::Clipboard)
+    }
+}
 
 #[repr(C)]
 struct SockaddrRc {
@@ -202,6 +223,8 @@ impl Agent {
 
 struct ProfileIface {
     handler: Arc<Mutex<Option<AcceptHandler>>>,
+    role: TransportRole,
+    adapter: String,
 }
 
 #[zbus::interface(name = "org.bluez.Profile1")]
@@ -212,13 +235,42 @@ impl ProfileIface {
         fd: zbus::zvariant::OwnedFd,
         _properties: HashMap<String, OwnedValue>,
     ) {
-        let peer = Some(device_id_from_path(device.as_str()));
         let fd: OwnedFd = fd.into();
-        let stream = Box::new(FdStream::from_fd(fd, peer));
         let handler = self.handler.lock().ok().and_then(|handler| handler.clone());
-        if let Some(handler) = handler {
-            std::thread::spawn(move || handler(stream));
+        if !self.role.is_clipboard() {
+            let stream = Box::new(FdStream::from_fd(fd, Some(device_id_from_path(device.as_str()))));
+            if let Some(handler) = handler {
+                std::thread::spawn(move || handler(stream));
+            }
+            return;
         }
+        if !path_belongs_to_adapter(device.as_str(), &self.adapter) {
+            return;
+        }
+        let Some(peer) = device_id_from_path_checked(device.as_str()) else {
+            return;
+        };
+        if !socket_security_ok(fd.as_raw_fd()) {
+            return;
+        }
+        if make_fd_blocking(fd.as_raw_fd()).is_err() {
+            return;
+        }
+        let Some(handler) = handler else {
+            return;
+        };
+        let stream = Box::new(FdStream::from_fd(fd, Some(peer)));
+        let device_path = device.as_str().to_string();
+        std::thread::spawn(move || {
+            let paired = Connection::system()
+                .ok()
+                .and_then(|connection| device_paired_path(&connection, &device_path).ok())
+                .unwrap_or(false);
+            if !paired {
+                return;
+            }
+            handler(stream);
+        });
     }
 
     fn request_disconnection(&self, _device: OwnedObjectPath) {}
@@ -233,6 +285,7 @@ impl ProfileIface {
 pub struct BlueZTransport {
     connection: Connection,
     adapter: String,
+    role: TransportRole,
     scanning: Arc<AtomicBool>,
     scan_generation: Arc<AtomicU64>,
     prompt_handler: Arc<Mutex<Option<PromptHandler>>>,
@@ -251,27 +304,38 @@ impl std::fmt::Debug for BlueZTransport {
 
 impl BlueZTransport {
     pub fn connect() -> Result<Self, BtError> {
+        Self::open(TransportRole::Standard)
+    }
+
+    pub(crate) fn connect_clipboard() -> Result<Self, BtError> {
+        Self::open(TransportRole::Clipboard)
+    }
+
+    fn open(role: TransportRole) -> Result<Self, BtError> {
         let connection = Connection::system()
             .map_err(|error| BtError::unsupported(format!("无法连接系统 D-Bus：{error}（请确认 BlueZ 服务已启动）")))?;
         let adapter = find_adapter(&connection)?;
         let prompt_handler: Arc<Mutex<Option<PromptHandler>>> = Arc::new(Mutex::new(None));
-        let _ = connection.object_server().at(
-            AGENT_PATH,
-            Agent {
-                prompt_handler: prompt_handler.clone(),
-            },
-        );
-        let manager =
-            Proxy::new(&connection, "org.bluez", "/org/bluez", "org.bluez.AgentManager1").map_err(dbus_error)?;
-        let agent_path =
-            ObjectPath::try_from(AGENT_PATH).map_err(|error| BtError::internal(format!("非法对象路径：{error}")))?;
-        let _: Result<(), zbus::Error> = manager.call("RegisterAgent", &(agent_path, "DisplayYesNo"));
-        let default_path =
-            ObjectPath::try_from(AGENT_PATH).map_err(|error| BtError::internal(format!("非法对象路径：{error}")))?;
-        let _: Result<(), zbus::Error> = manager.call("RequestDefaultAgent", &(default_path,));
+        if role == TransportRole::Standard {
+            let _ = connection.object_server().at(
+                AGENT_PATH,
+                Agent {
+                    prompt_handler: prompt_handler.clone(),
+                },
+            );
+            let manager =
+                Proxy::new(&connection, "org.bluez", "/org/bluez", "org.bluez.AgentManager1").map_err(dbus_error)?;
+            let agent_path = ObjectPath::try_from(AGENT_PATH)
+                .map_err(|error| BtError::internal(format!("非法对象路径：{error}")))?;
+            let _: Result<(), zbus::Error> = manager.call("RegisterAgent", &(agent_path, "DisplayYesNo"));
+            let default_path = ObjectPath::try_from(AGENT_PATH)
+                .map_err(|error| BtError::internal(format!("非法对象路径：{error}")))?;
+            let _: Result<(), zbus::Error> = manager.call("RequestDefaultAgent", &(default_path,));
+        }
         Ok(Self {
             connection,
             adapter,
+            role,
             scanning: Arc::new(AtomicBool::new(false)),
             scan_generation: Arc::new(AtomicU64::new(1)),
             prompt_handler,
@@ -293,6 +357,9 @@ impl BlueZTransport {
         let address = device.to_string();
         let objects = self.managed_objects()?;
         for (path, interfaces) in objects {
+            if !path_belongs_to_adapter(path.as_str(), &self.adapter) {
+                continue;
+            }
             let Some(properties) = interfaces.get("org.bluez.Device1") else {
                 continue;
             };
@@ -303,6 +370,31 @@ impl BlueZTransport {
         Err(BtError::not_found(format!(
             "BlueZ 中未找到设备 {address}，请先扫描或配对"
         )))
+    }
+
+    fn adapter_address(&self) -> Option<DeviceId> {
+        if let Ok(proxy) = self.adapter_proxy() {
+            if let Ok(address) = proxy.get_property::<String>("Address") {
+                if let Ok(id) = DeviceId::parse(&address) {
+                    return Some(id);
+                }
+            }
+        }
+        let objects = self.managed_objects().ok()?;
+        for (path, interfaces) in objects {
+            if path.as_str() != self.adapter.as_str() {
+                continue;
+            }
+            let properties = interfaces.get("org.bluez.Adapter1")?;
+            let address = owned_string(properties, "Address")?;
+            return DeviceId::parse(&address).ok();
+        }
+        None
+    }
+
+    fn require_adapter_address(&self) -> TransportResult<DeviceId> {
+        self.adapter_address()
+            .ok_or_else(|| BtError::unsupported("BlueZ 适配器缺少本地地址"))
     }
 
     fn adapter_proxy(&self) -> Result<Proxy<'_>, BtError> {
@@ -359,7 +451,7 @@ impl Discovery for BlueZTransport {
         };
         let mut devices = Vec::new();
         for (path, interfaces) in objects {
-            if !path.as_str().starts_with(self.adapter.as_str()) {
+            if !path_belongs_to_adapter(path.as_str(), &self.adapter) {
                 continue;
             }
             let Some(properties) = interfaces.get("org.bluez.Device1") else {
@@ -385,6 +477,17 @@ impl Discovery for BlueZTransport {
         }
         devices.sort_by(|left, right| left.name.cmp(&right.name));
         devices
+    }
+
+    fn local_address(&self) -> Option<DeviceId> {
+        self.adapter_address()
+    }
+
+    fn is_paired(&self, device: &DeviceId) -> bool {
+        let Ok(path) = self.device_path(device) else {
+            return false;
+        };
+        device_paired_path(&self.connection, &path).unwrap_or(false)
     }
 }
 
@@ -419,7 +522,15 @@ impl Pairing for BlueZTransport {
 
 impl RfcommConnector for BlueZTransport {
     fn connect_channel(&self, device: &DeviceId, channel: u8) -> TransportResult<Box<dyn TransportStream>> {
-        let stream = rfcomm_connect(device, channel)?;
+        let (protection, local_adapter) = if self.role.is_clipboard() {
+            if !self.is_paired(device) {
+                return Err(BtError::permission("剪贴板通道要求设备已在系统中配对"));
+            }
+            (ProtectionLevel::Encrypt, Some(self.require_adapter_address()?))
+        } else {
+            (ProtectionLevel::Auto, None)
+        };
+        let stream = rfcomm_connect_with(self.role, local_adapter, device, channel, protection, None)?;
         Ok(Box::new(stream))
     }
 
@@ -433,40 +544,64 @@ impl RfcommConnector for BlueZTransport {
         uuid: &str,
         options: ServiceOptions,
     ) -> TransportResult<Box<dyn TransportStream>> {
-        let channel = self
-            .find_service(device, uuid)?
+        let (protection, local_adapter) = if self.role.is_clipboard() {
+            if !self.is_paired(device) {
+                return Err(BtError::permission("剪贴板通道要求设备已在系统中配对"));
+            }
+            let protection = clipboard_protection(options.protection)
+                .ok_or_else(|| BtError::permission("剪贴板通道要求蓝牙认证加密"))?;
+            let local_adapter = self.require_adapter_address()?;
+            (protection, Some(local_adapter))
+        } else {
+            (options.protection, None)
+        };
+        let channel = query_rfcomm_channel(device, uuid, local_adapter)?
             .ok_or_else(|| BtError::not_found(format!("设备 {device} 未声明服务 {uuid}")))?;
-        let stream = rfcomm_connect_with(device, channel, options.protection, options.timeout)?;
+        let stream = rfcomm_connect_with(self.role, local_adapter, device, channel, protection, options.timeout)?;
         Ok(Box::new(stream))
     }
 
     fn find_service(&self, device: &DeviceId, uuid: &str) -> TransportResult<Option<u8>> {
-        query_rfcomm_channel(device, uuid)
+        let local_adapter = if self.role.is_clipboard() {
+            Some(self.require_adapter_address()?)
+        } else {
+            None
+        };
+        query_rfcomm_channel(device, uuid, local_adapter)
     }
 }
 
 impl RfcommService for BlueZTransport {
     fn start(&self, uuid: &str, handler: AcceptHandler) -> TransportResult<u8> {
         let handler_slot = Arc::new(Mutex::new(Some(handler)));
+        let profile_path = self.role.profile_path();
         let iface = ProfileIface {
             handler: handler_slot.clone(),
+            role: self.role,
+            adapter: self.adapter.clone(),
         };
         self.connection
             .object_server()
-            .at(PROFILE_PATH, iface)
+            .at(profile_path, iface)
             .map_err(dbus_error)?;
-        let manager =
-            Proxy::new(&self.connection, "org.bluez", "/org/bluez", "org.bluez.ProfileManager1").map_err(dbus_error)?;
-        let mut options: HashMap<String, OwnedValue> = HashMap::new();
-        options.insert("Name".to_string(), OwnedValue::from(Str::from("BluetoothTransfer")));
-        options.insert("Role".to_string(), OwnedValue::from(Str::from("server")));
-        options.insert("RequireAuthentication".to_string(), OwnedValue::from(false));
-        options.insert("RequireAuthorization".to_string(), OwnedValue::from(false));
-        let profile_path =
-            ObjectPath::try_from(PROFILE_PATH).map_err(|error| BtError::internal(format!("非法对象路径：{error}")))?;
-        manager
-            .call::<_, _, ()>("RegisterProfile", &(profile_path, uuid, options))
-            .map_err(dbus_error)?;
+        let registration = (|| -> TransportResult<()> {
+            let manager = Proxy::new(&self.connection, "org.bluez", "/org/bluez", "org.bluez.ProfileManager1")
+                .map_err(dbus_error)?;
+            let options = profile_options(self.role);
+            let profile_path = ObjectPath::try_from(profile_path)
+                .map_err(|error| BtError::internal(format!("非法对象路径：{error}")))?;
+            manager
+                .call::<_, _, ()>("RegisterProfile", &(profile_path, uuid, options))
+                .map_err(dbus_error)?;
+            Ok(())
+        })();
+        if let Err(error) = registration {
+            let _ = self.connection.object_server().remove::<ProfileIface, _>(profile_path);
+            if let Ok(mut inner) = handler_slot.lock() {
+                *inner = None;
+            }
+            return Err(error);
+        }
         if let Ok(mut slot) = self.profile_uuid.lock() {
             *slot = Some(uuid.to_string());
         }
@@ -477,10 +612,11 @@ impl RfcommService for BlueZTransport {
     }
 
     fn stop(&self) -> TransportResult<()> {
+        let profile_path = self.role.profile_path();
         let uuid = self.profile_uuid.lock().ok().and_then(|mut slot| slot.take());
         if let Some(uuid) = uuid {
             if let Ok(manager) = Proxy::new(&self.connection, "org.bluez", "/org/bluez", "org.bluez.ProfileManager1") {
-                if let Ok(profile_path) = ObjectPath::try_from(PROFILE_PATH) {
+                if let Ok(profile_path) = ObjectPath::try_from(profile_path) {
                     let _: Result<(), zbus::Error> = manager.call("UnregisterProfile", &(profile_path,));
                 }
             }
@@ -493,7 +629,7 @@ impl RfcommService for BlueZTransport {
                 }
             }
         }
-        let _ = self.connection.object_server().remove::<ProfileIface, _>(PROFILE_PATH);
+        let _ = self.connection.object_server().remove::<ProfileIface, _>(profile_path);
         Ok(())
     }
 
@@ -584,11 +720,9 @@ fn connect_with_timeout(fd: i32, address: &SockaddrRc, timeout: Duration) -> Res
     }
 }
 
-fn rfcomm_connect(device: &DeviceId, channel: u8) -> Result<FdStream, BtError> {
-    rfcomm_connect_with(device, channel, ProtectionLevel::Auto, None)
-}
-
 fn rfcomm_connect_with(
+    role: TransportRole,
+    local_adapter: Option<DeviceId>,
     device: &DeviceId,
     channel: u8,
     protection: ProtectionLevel,
@@ -605,31 +739,19 @@ fn rfcomm_connect_with(
     if fd < 0 {
         return Err(io_error("创建 RFCOMM socket 失败"));
     }
-    if protection != ProtectionLevel::Auto {
-        let level = match protection {
-            ProtectionLevel::Plain => BT_SECURITY_LOW,
-            ProtectionLevel::Encrypt => BT_SECURITY_HIGH,
-            ProtectionLevel::Auto => BT_SECURITY_MEDIUM,
-        };
-        let security = BtSecurity { level, key_size: 0 };
-        // 安全性：fd 是有效 socket，security 为栈上两字节配置结构。
-        let result = unsafe {
-            libc::setsockopt(
-                fd,
-                SOL_BLUETOOTH,
-                BT_SECURITY,
-                &security as *const BtSecurity as *const libc::c_void,
-                std::mem::size_of::<BtSecurity>() as libc::socklen_t,
-            )
-        };
-        if result != 0 {
-            let error = io_error("设置 RFCOMM 保护级别失败");
-            // 安全性：失败路径上 fd 尚未移交，立即关闭避免泄漏。
-            unsafe {
-                libc::close(fd);
-            }
-            return Err(error);
+    // 安全性：fd 刚创建成功且所有权唯一，立即移交 OwnedFd，所有失败路径自动关闭。
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let fd = owned.as_raw_fd();
+    if let Some(level) = security_level(role, protection) {
+        if let Err(error) = set_security_level(fd, level) {
+            return Err(BtError::new(
+                BtErrorKind::Io,
+                format!("设置 RFCOMM 保护级别失败：{error}"),
+            ));
         }
+    }
+    if let Some(local) = local_adapter {
+        bind_rfcomm_local(fd, &local)?;
     }
     let address = SockaddrRc {
         rc_family: libc::AF_BLUETOOTH as u16,
@@ -649,21 +771,57 @@ fn rfcomm_connect_with(
         }
     };
     if result != 0 {
-        let error = io_error("RFCOMM 连接失败");
-        // 安全性：失败路径上 fd 尚未移交，立即关闭避免泄漏。
-        unsafe {
-            libc::close(fd);
-        }
-        return Err(error);
+        return Err(io_error("RFCOMM 连接失败"));
     }
-    // 安全性：fd 是刚创建且连接成功的 socket，所有权唯一移交 OwnedFd。
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-    let stream = FdStream::from_fd(owned, Some(*device));
     set_fd_timeouts(fd, Some(RFCOMM_CONNECT_TIMEOUT), Some(RFCOMM_CONNECT_TIMEOUT))?;
-    Ok(stream)
+    Ok(FdStream::from_fd(owned, Some(*device)))
 }
 
-fn query_rfcomm_channel(device: &DeviceId, uuid: &str) -> Result<Option<u8>, BtError> {
+fn bind_rfcomm_local(fd: std::os::fd::RawFd, local: &DeviceId) -> Result<(), BtError> {
+    let address = SockaddrRc {
+        rc_family: libc::AF_BLUETOOTH as u16,
+        rc_bdaddr: bdaddr(local),
+        rc_channel: 0,
+    };
+    // 安全性：fd 为有效 RFCOMM socket，address 为按 C ABI 布局的栈变量。
+    let result = unsafe {
+        libc::bind(
+            fd,
+            &address as *const SockaddrRc as *const libc::sockaddr,
+            std::mem::size_of::<SockaddrRc>() as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io_error("绑定本地 RFCOMM 适配器失败"))
+    }
+}
+
+fn bind_l2cap_local(fd: std::os::fd::RawFd, local: &DeviceId) -> Result<(), BtError> {
+    let address = SockaddrL2 {
+        l2_family: libc::AF_BLUETOOTH as u16,
+        l2_psm: 0,
+        l2_bdaddr: bdaddr(local),
+        l2_cid: 0,
+        l2_bdaddr_type: 0,
+    };
+    // 安全性：fd 为有效 L2CAP socket，address 为按 C ABI 布局的栈变量。
+    let result = unsafe {
+        libc::bind(
+            fd,
+            &address as *const SockaddrL2 as *const libc::sockaddr,
+            std::mem::size_of::<SockaddrL2>() as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io_error("绑定本地 L2CAP 适配器失败"))
+    }
+}
+
+fn query_rfcomm_channel(device: &DeviceId, uuid: &str, local_adapter: Option<DeviceId>) -> Result<Option<u8>, BtError> {
     // 安全性：socket 系统调用无指针参数，返回值在下方检查。
     let fd = unsafe {
         libc::socket(
@@ -674,6 +832,12 @@ fn query_rfcomm_channel(device: &DeviceId, uuid: &str) -> Result<Option<u8>, BtE
     };
     if fd < 0 {
         return Err(io_error("创建 L2CAP socket 失败"));
+    }
+    // 安全性：fd 刚创建成功且所有权唯一，立即移交 OwnedFd，所有失败路径自动关闭。
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let fd = owned.as_raw_fd();
+    if let Some(local) = local_adapter {
+        bind_l2cap_local(fd, &local)?;
     }
     let address = SockaddrL2 {
         l2_family: libc::AF_BLUETOOTH as u16,
@@ -691,15 +855,9 @@ fn query_rfcomm_channel(device: &DeviceId, uuid: &str) -> Result<Option<u8>, BtE
         )
     };
     if result != 0 {
-        let error = io_error("连接 SDP 服务失败");
-        // 安全性：失败路径上 fd 尚未移交，立即关闭避免泄漏。
-        unsafe {
-            libc::close(fd);
-        }
-        return Err(error);
+        return Err(io_error("连接 SDP 服务失败"));
     }
-    // 安全性：fd 是刚创建且连接成功的 socket，所有权唯一移交 File。
-    let mut file = unsafe { File::from_raw_fd(fd) };
+    let mut file = File::from(owned);
     set_fd_timeouts(file.as_raw_fd(), Some(SDP_TIMEOUT), Some(SDP_TIMEOUT))?;
     let transaction = transaction_id();
     let request = sdp::service_search_attribute_request(uuid, transaction)?;
@@ -707,19 +865,22 @@ fn query_rfcomm_channel(device: &DeviceId, uuid: &str) -> Result<Option<u8>, BtE
     let mut response = vec![0u8; 4096];
     let mut filled = 0usize;
     loop {
+        if filled == response.len() {
+            if response.len() >= MAX_SDP_RESPONSE {
+                break;
+            }
+            let next = (response.len() * 2).min(MAX_SDP_RESPONSE);
+            response.resize(next, 0);
+        }
         let read = file.read(&mut response[filled..])?;
         if read == 0 {
             break;
         }
         filled += read;
-        if filled >= 5 {
-            let parameter_length = u16::from_be_bytes([response[2], response[3]]) as usize;
-            if filled >= 4 + parameter_length {
+        if let Some(expected) = sdp::response_length(&response[..filled]) {
+            if filled >= expected {
                 break;
             }
-        }
-        if filled == response.len() {
-            break;
         }
     }
     if filled < 5 {
@@ -736,10 +897,129 @@ fn transaction_id() -> u16 {
 }
 
 fn device_id_from_path(path: &str) -> DeviceId {
-    let fragment = path.rsplit('/').next().unwrap_or(path);
-    let hex = fragment.strip_prefix("dev_").unwrap_or(fragment);
+    device_id_from_path_checked(path).unwrap_or_else(|| DeviceId::from_bytes([0u8; 6]))
+}
+
+fn device_id_from_path_checked(path: &str) -> Option<DeviceId> {
+    let fragment = path.rsplit('/').next()?;
+    let hex = fragment.strip_prefix("dev_")?;
     let digits: String = hex.chars().filter(|ch| *ch != '_').collect();
-    DeviceId::parse(&digits).unwrap_or_else(|_| DeviceId::from_bytes([0u8; 6]))
+    let id = DeviceId::parse(&digits).ok()?;
+    (id != DeviceId::from_bytes([0u8; 6])).then_some(id)
+}
+
+fn device_paired_path(connection: &Connection, path: &str) -> Result<bool, BtError> {
+    let proxy = Proxy::new(connection, "org.bluez", path, "org.bluez.Device1").map_err(dbus_error)?;
+    proxy.get_property::<bool>("Paired").map_err(dbus_error)
+}
+
+fn security_level(role: TransportRole, protection: ProtectionLevel) -> Option<u8> {
+    match protection {
+        ProtectionLevel::Plain => Some(BT_SECURITY_LOW),
+        ProtectionLevel::Encrypt => Some(if role.is_clipboard() {
+            BT_SECURITY_HIGH
+        } else {
+            BT_SECURITY_MEDIUM
+        }),
+        ProtectionLevel::Auto => None,
+    }
+}
+
+fn set_security_level(fd: std::os::fd::RawFd, level: u8) -> std::io::Result<()> {
+    let security = BtSecurity { level, key_size: 0 };
+    // 安全性：fd 为有效 socket，security 为栈上两字节配置结构。
+    let result = unsafe {
+        libc::setsockopt(
+            fd,
+            SOL_BLUETOOTH,
+            BT_SECURITY,
+            &security as *const BtSecurity as *const libc::c_void,
+            std::mem::size_of::<BtSecurity>() as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn socket_security_level(fd: std::os::fd::RawFd) -> std::io::Result<u8> {
+    let mut security = BtSecurity { level: 0, key_size: 0 };
+    let mut length = std::mem::size_of::<BtSecurity>() as libc::socklen_t;
+    // 安全性：fd 为有效 socket，security 长度与类型同内核 BT_SECURITY 结构一致。
+    let result = unsafe {
+        libc::getsockopt(
+            fd,
+            SOL_BLUETOOTH,
+            BT_SECURITY,
+            &mut security as *mut BtSecurity as *mut libc::c_void,
+            &mut length,
+        )
+    };
+    if result == 0 {
+        Ok(security.level)
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn socket_security_ok(fd: std::os::fd::RawFd) -> bool {
+    let level = socket_security_level(fd).unwrap_or(BT_SECURITY_LOW);
+    clipboard_socket_level_ok(level)
+}
+
+// BlueZ profile 监听将 RequireAuthentication 映射为 MEDIUM；RFCOMM 已连接套接字的
+// getsockopt 返回继承的监听等级而非实际链路等级，因此服务端只拒绝低于 MEDIUM 的连接。
+fn clipboard_socket_level_ok(level: u8) -> bool {
+    level >= BT_SECURITY_MEDIUM
+}
+
+fn path_belongs_to_adapter(path: &str, adapter: &str) -> bool {
+    path.rsplit_once('/')
+        .map(|(parent, _)| parent == adapter)
+        .unwrap_or(false)
+}
+
+fn blocking_flags(flags: i32) -> i32 {
+    flags & !libc::O_NONBLOCK
+}
+
+fn make_fd_blocking(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    // 安全性：fd 为有效 socket，fcntl 的 F_GETFL/F_SETFL 只读写整数标志。
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let blocking = blocking_flags(flags);
+    if blocking == flags {
+        return Ok(());
+    }
+    // 安全性：fd 为有效 socket，blocking 为 F_GETFL 返回后仅清除 O_NONBLOCK 的标志值。
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, blocking) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn clipboard_protection(requested: ProtectionLevel) -> Option<ProtectionLevel> {
+    match requested {
+        ProtectionLevel::Plain => None,
+        ProtectionLevel::Auto | ProtectionLevel::Encrypt => Some(ProtectionLevel::Encrypt),
+    }
+}
+
+fn profile_options(role: TransportRole) -> HashMap<String, OwnedValue> {
+    let mut options: HashMap<String, OwnedValue> = HashMap::new();
+    options.insert("Name".to_string(), OwnedValue::from(Str::from("BluetoothTransfer")));
+    options.insert("Role".to_string(), OwnedValue::from(Str::from("server")));
+    options.insert(
+        "RequireAuthentication".to_string(),
+        OwnedValue::from(role.is_clipboard()),
+    );
+    options.insert("RequireAuthorization".to_string(), OwnedValue::from(false));
+    options.insert("Channel".to_string(), OwnedValue::from(0u16));
+    options
 }
 
 fn owned_string(map: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
@@ -769,6 +1049,10 @@ fn io_error(context: &str) -> BtError {
 mod tests {
     use super::*;
 
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::time::Instant;
+
     #[test]
     fn bluetooth_address_is_reversed_for_sockaddr() {
         let device = DeviceId::parse("AA:BB:CC:DD:EE:FF").unwrap();
@@ -788,5 +1072,184 @@ mod tests {
         assert!(owned_string(&map, "Name").is_none());
         assert!(owned_bool(&map, "Paired").is_none());
         assert!(owned_i16(&map, "RSSI").is_none());
+    }
+
+    #[test]
+    fn security_levels_follow_linux_bt_security_values() {
+        assert_eq!(security_level(TransportRole::Standard, ProtectionLevel::Plain), Some(1));
+        assert_eq!(
+            security_level(TransportRole::Standard, ProtectionLevel::Encrypt),
+            Some(2)
+        );
+        assert_eq!(security_level(TransportRole::Standard, ProtectionLevel::Auto), None);
+        assert_eq!(
+            security_level(TransportRole::Clipboard, ProtectionLevel::Plain),
+            Some(1)
+        );
+        assert_eq!(
+            security_level(TransportRole::Clipboard, ProtectionLevel::Encrypt),
+            Some(3)
+        );
+        assert_eq!(security_level(TransportRole::Clipboard, ProtectionLevel::Auto), None);
+        assert_eq!(BT_SECURITY_LOW, 1);
+        assert_eq!(BT_SECURITY_MEDIUM, 2);
+        assert_eq!(BT_SECURITY_HIGH, 3);
+    }
+
+    #[test]
+    fn clipboard_protection_rejects_plain_and_forces_encryption() {
+        assert_eq!(clipboard_protection(ProtectionLevel::Plain), None);
+        assert_eq!(
+            clipboard_protection(ProtectionLevel::Auto),
+            Some(ProtectionLevel::Encrypt)
+        );
+        assert_eq!(
+            clipboard_protection(ProtectionLevel::Encrypt),
+            Some(ProtectionLevel::Encrypt)
+        );
+    }
+
+    #[test]
+    fn clipboard_profile_requires_authentication_but_standard_does_not() {
+        let standard = profile_options(TransportRole::Standard);
+        let clipboard = profile_options(TransportRole::Clipboard);
+        assert_eq!(
+            standard
+                .get("RequireAuthentication")
+                .and_then(|value| value.downcast_ref::<bool>().ok()),
+            Some(false)
+        );
+        assert_eq!(
+            clipboard
+                .get("RequireAuthentication")
+                .and_then(|value| value.downcast_ref::<bool>().ok()),
+            Some(true)
+        );
+        for options in [&standard, &clipboard] {
+            assert_eq!(
+                options
+                    .get("Channel")
+                    .and_then(|value| value.downcast_ref::<u16>().ok()),
+                Some(0)
+            );
+            assert_eq!(
+                options
+                    .get("RequireAuthorization")
+                    .and_then(|value| value.downcast_ref::<bool>().ok()),
+                Some(false)
+            );
+            assert_eq!(
+                options
+                    .get("Role")
+                    .and_then(|value| value.downcast_ref::<String>().ok())
+                    .as_deref(),
+                Some("server")
+            );
+        }
+        assert_eq!(TransportRole::Standard.profile_path(), PROFILE_PATH);
+        assert_eq!(TransportRole::Clipboard.profile_path(), CLIPBOARD_PROFILE_PATH);
+        assert_ne!(PROFILE_PATH, CLIPBOARD_PROFILE_PATH);
+    }
+
+    #[test]
+    fn checked_device_path_requires_a_real_peer_address() {
+        assert_eq!(
+            device_id_from_path_checked("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01")
+                .map(|id| id.to_string())
+                .as_deref(),
+            Some("AA:BB:CC:DD:EE:01")
+        );
+        assert!(device_id_from_path_checked("garbage").is_none());
+        assert!(device_id_from_path_checked("/org/bluez/hci0/dev_AA_BB_CC_DD_EE").is_none());
+        assert!(device_id_from_path_checked("/org/bluez/hci0/dev_00_00_00_00_00_00").is_none());
+    }
+
+    #[test]
+    fn clipboard_accept_requires_authenticated_level_or_higher() {
+        assert!(!clipboard_socket_level_ok(BT_SECURITY_LOW));
+        assert!(clipboard_socket_level_ok(BT_SECURITY_MEDIUM));
+        assert!(clipboard_socket_level_ok(BT_SECURITY_HIGH));
+    }
+
+    #[test]
+    fn device_paths_are_scoped_to_their_adapter() {
+        assert!(path_belongs_to_adapter(
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01",
+            "/org/bluez/hci0"
+        ));
+        assert!(!path_belongs_to_adapter(
+            "/org/bluez/hci10/dev_AA_BB_CC_DD_EE_01",
+            "/org/bluez/hci1"
+        ));
+        assert!(!path_belongs_to_adapter("/org/bluez/hci1", "/org/bluez/hci1"));
+        assert!(!path_belongs_to_adapter(
+            "/org/bluez/hci1/dev_AA_BB_CC_DD_EE_01/child",
+            "/org/bluez/hci1"
+        ));
+    }
+
+    #[test]
+    fn blocking_flags_preserve_all_bits_except_nonblocking() {
+        let flags = libc::O_RDWR | libc::O_APPEND | libc::O_NONBLOCK;
+        assert_eq!(blocking_flags(flags), libc::O_RDWR | libc::O_APPEND);
+        assert_eq!(blocking_flags(libc::O_RDONLY), libc::O_RDONLY);
+    }
+
+    fn blocking_pair() -> (FdStream, UnixStream) {
+        let (writer, reader) = UnixStream::pair().unwrap();
+        // 安全性：fd 为有效 Unix socket，fcntl 的 F_GETFL/F_SETFL 只读写整数标志。
+        let flags = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        // 安全性：fd 为有效 Unix socket，flags 来自 F_GETFL，仅添加 O_NONBLOCK。
+        assert_eq!(
+            unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        // 安全性：reader 的所有权唯一转交给 OwnedFd，之后不再使用 reader。
+        let owned = unsafe { OwnedFd::from_raw_fd(reader.into_raw_fd()) };
+        // 安全性：fd 为有效 Unix socket，仅查询整数标志。
+        assert_eq!(
+            unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFL) } & libc::O_NONBLOCK,
+            libc::O_NONBLOCK
+        );
+        make_fd_blocking(owned.as_raw_fd()).unwrap();
+        // 安全性：fd 为有效 Unix socket，仅查询整数标志。
+        assert_eq!(
+            unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFL) } & libc::O_NONBLOCK,
+            0
+        );
+        (FdStream::from_fd(owned, None), writer)
+    }
+
+    #[test]
+    fn clipboard_inbound_stream_waits_for_delayed_write() {
+        let (mut stream, mut writer) = blocking_pair();
+        stream
+            .set_timeouts(Some(Duration::from_millis(800)), Some(Duration::from_millis(800)))
+            .unwrap();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            writer.write_all(b"hello").unwrap();
+        });
+        let mut received = [0u8; 5];
+        stream.read_exact(&mut received).unwrap();
+        handle.join().unwrap();
+        assert_eq!(&received, b"hello");
+    }
+
+    #[test]
+    fn clipboard_inbound_stream_reports_real_read_timeout() {
+        let (mut stream, _writer) = blocking_pair();
+        stream
+            .set_timeouts(Some(Duration::from_millis(100)), Some(Duration::from_millis(100)))
+            .unwrap();
+        let start = Instant::now();
+        let mut byte = [0u8; 1];
+        let error = stream.read(&mut byte).unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ));
+        assert!(start.elapsed() >= Duration::from_millis(50));
     }
 }

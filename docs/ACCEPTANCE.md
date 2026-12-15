@@ -7,7 +7,7 @@
 - 未验证：缺少硬件、系统服务或对应实现，注明原因。
 - 平台层已验证：GUI 无窗口自检、平台单元测试与打包脚本可重复执行；窗口渲染、托盘宿主面板与真机安装未验证。
 
-环境边界：本轮开发机为 WSL2，无蓝牙硬件，`/sys/class/bluetooth` 不存在，D-Bus 上没有 `org.bluez`，无显示服务器。因此真实扫描、配对、RFCOMM、OPP 互操作与 WinRT 路径均不能在本机验证；GUI 无法在本机渲染。真机验收必须记录设备型号、系统版本与操作步骤。
+早期验收环境为无蓝牙硬件和显示服务的 WSL2。2.2.0 补充了隔离 X11 桌面与 Windows 原生程序验证。真实扫描、配对、RFCOMM 和 OPP 互操作仍需真机验收，并记录设备型号、系统版本与操作步骤。
 
 通用验证入口：
 
@@ -52,6 +52,20 @@ CLI e2e 用例位于 `crates/bt-cli/tests/e2e.rs` 与 `crates/bt-cli/tests/pair_
 | SND-10 | Ctrl+C 取消发送并保留续传信息 | e2e `cancel_keeps_resume_entry_and_resume_run_finishes_it`、`zip_cancel_keeps_payload_and_resume_run_finishes_it`：脚本化传输取消后 journal 保持 paused、自产 zip 保留，CLI `resume list/run` 可继续并在完成后清理；e2e `cli_sigint_keeps_zip_payload_for_resume` 用真实 CLI 二进制、SIGINT 与停顿链路复现同一路径；引擎单测 `cancel_preserves_paused_journal_entry`、`cancel_keeps_produced_zip_until_journal_terminal_state`、`completed_produced_zip_is_removed_with_journal_entry`；GUI `canceled_zip_job_keeps_payload_for_resume` | 契约已验证（含真实进程 SIGINT）；真实蓝牙长传输未验证 |
 | SND-11 | 进度与速率 | `--events` 的 `job_progress`；e2e `send_events_are_ndjson_with_result_line` | 契约已验证 |
 | SND-12 | 剪贴板与拖放发起 | GUI 发送页动作与平台剪贴板测试 | 已接线；无显示环境未验证真实剪贴板 |
+
+## 共享剪贴板
+
+| 编号 | 验证场景 | 通过条件 |
+| --- | --- | --- |
+| CLP-01 | 新旧配置、重启、单方指定、错误地址、未配对和第三台主机接入 | 初始关闭，保存后恢复，只有已配对且互选的双方进入共享 |
+| CLP-02 | 连接前复制、双向新复制、有系统变更序号时重复复制、离线修改和重连 | 初次连接与重连都不覆盖本地内容，联机后新复制只写入对端一次。写回后一秒内首个同内容通知按回传处理 |
+| CLP-03 | 中文文本、单文件、多文件、空文件、两端大小设置不同 | 允许等于上限，任一端超限弹窗拒传，随后仍能在同一会话复制粘贴 |
+| CLP-04 | 传输中改选、停用、中断、接收方再次复制、非法文件名 | 不写入不完整的批次，不覆盖接收期间本机的新复制，不越出缓存目录 |
+| CLP-05 | 专页和其他页超限、托盘状态、普通接收并行 | 可见的超限提示，进度与简要日志只在专页显示，普通任务、历史和落盘日志不增加共享条目 |
+
+自动验证入口为 `cargo test -p bt-app -p bt-engine clipboard`、`cargo test -p bt-gui -p bt-transport` 和 `cargo run -p bt-gui -- --selftest`。双端内存流和模拟设备用于验证应用逻辑。仅在隔离的 Xvfb 显示器中可运行 `BT_TEST_XVFB="$DISPLAY" cargo test -p bt-platform isolated_x11_copy_and_paste -- --ignored`，该项测试会写入虚拟桌面的剪贴板。真机需分 Windows 与 Linux 双向验证系统配对、蓝牙监听、断开重连、文件管理器粘贴、托盘提示和普通接收并行。
+
+2.2.0 本地验证中，两个独立 Xvfb 桌面通过模拟连接完成了跨进程中文与表情同步、反向多文件粘贴、空文件接收、超限 1 字节拒传和同一会话后续同步。Windows 原生运行了应用、引擎、传输和图形界面的单元测试。蓝牙设备之间的无线链路未在这两组测试中覆盖。
 
 ## 接收
 

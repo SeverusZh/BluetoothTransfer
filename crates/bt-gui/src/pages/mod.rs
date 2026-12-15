@@ -1,5 +1,6 @@
 //! 页面渲染：每个页面只读取 UiState 快照并调用动作方法。
 
+pub mod clipboard;
 pub mod devices;
 pub mod logs;
 pub mod queue;
@@ -36,6 +37,7 @@ pub fn show(page: crate::state::Page, state: &mut UiState, ui: &mut egui::Ui) ->
         crate::state::Page::Send => send::show(state, ui),
         crate::state::Page::Queue => queue::show(state, ui),
         crate::state::Page::Receive => receive::show(state, ui),
+        crate::state::Page::Clipboard => clipboard::show(state, ui),
         crate::state::Page::Records => records::show(state, ui),
         crate::state::Page::Logs => logs::show(state, ui),
         crate::state::Page::Settings => settings::show(state, ui),

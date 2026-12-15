@@ -25,6 +25,52 @@ pub const MAX_ASSISTANT_CHUNK_SIZE: u32 = crate::ASSISTANT_MAX_FRAME_SIZE - crat
 
 pub const DEFAULT_PUSH_TEXT_FILE_NAME: &str = "bt-note.txt";
 
+/// 共享授权只适用于图形助手，不随普通发送目标或传输模式改变。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipboardSettings {
+    pub enabled: bool,
+    pub peer: Option<crate::DeviceId>,
+    pub text_mib: u32,
+    pub files_mib: u32,
+}
+
+impl Default for ClipboardSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            peer: None,
+            text_mib: 1,
+            files_mib: 20,
+        }
+    }
+}
+
+impl ClipboardSettings {
+    pub const MAX_TEXT_MIB: u32 = 16;
+    pub const MAX_FILES_MIB: u32 = 1024;
+
+    pub fn validate(&self) -> Result<(), BtError> {
+        if self.enabled && self.peer.is_none() {
+            return Err(BtError::invalid("请选择共享主机"));
+        }
+        if self
+            .peer
+            .is_some_and(|id| matches!(id.as_bytes(), [0, 0, 0, 0, 0, 0] | [255, 255, 255, 255, 255, 255]))
+        {
+            return Err(BtError::invalid("共享主机的蓝牙地址无效"));
+        }
+        if !(1..=Self::MAX_TEXT_MIB).contains(&self.text_mib) || !(1..=Self::MAX_FILES_MIB).contains(&self.files_mib) {
+            return Err(BtError::invalid("文本上限须为 1–16 MiB，文件上限须为 1–1024 MiB"));
+        }
+        Ok(())
+    }
+
+    pub fn limit(&self, files: bool) -> u64 {
+        u64::from(if files { self.files_mib } else { self.text_mib }) * 1024 * 1024
+    }
+}
+
 /// OPP 连接保护级别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]

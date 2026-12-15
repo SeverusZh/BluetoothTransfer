@@ -5,12 +5,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bt_api::clipboard::{Kind, ShareEvent};
 use bt_api::{Backend, Event, JobState, LogLevel, MockBackend, SelftestReport, SendItem};
 use bt_core::{DeviceId, Direction, Record, RecordKind, RecordStatus, SendSource};
 use eframe::egui;
 
 use crate::app::render_headless;
-use crate::state::{Page, StatusTone, UiState};
+use crate::state::{Page, ShareAlert, StatusTone, UiState};
 use crate::theme;
 
 pub fn run(report_file: Option<&Path>) -> Result<u8, bt_core::BtError> {
@@ -91,7 +92,7 @@ pub fn self_check() -> SelftestReport {
         return report;
     }
     let app_paths = bt_app::AppPaths::under(&temp_dir);
-    let mut state = UiState::new(
+    let mut state = UiState::new_sandboxed(
         backend.clone(),
         Some(temp_dir.clone()),
         Some(app_paths.clone()),
@@ -115,6 +116,8 @@ pub fn self_check() -> SelftestReport {
     }
     let status_bar = status_bar_check(&mut state, &ctx);
     report.push("status_bar", status_bar.0, status_bar.1);
+    let clipboard = clipboard_check(&mut state, &ctx);
+    report.push("clipboard", clipboard.0, clipboard.1);
     let batch_zip = batch_zip_check(&mut state, &ctx);
     report.push("batch_zip", batch_zip.0, batch_zip.1);
     let send_guard = send_busy_guard_check(&mut state, &ctx);
@@ -170,8 +173,8 @@ pub fn self_check() -> SelftestReport {
     );
     report.push(
         "pages",
-        Page::ALL.len() == 7,
-        "设备、发送、队列、接收、记录、日志、设置全部渲染",
+        Page::ALL.len() == 8,
+        "设备、发送、队列、接收、共享剪贴板、记录、日志、设置全部渲染",
     );
     report.push(
         "settings_behavior",
@@ -451,6 +454,89 @@ fn status_bar_check(state: &mut UiState, ctx: &egui::Context) -> (bool, String) 
     (
         matched == 10 && fixed_labels,
         format!("状态栏指示灯 {matched}/10，固定名称 {fixed_labels}"),
+    )
+}
+
+fn clipboard_check(state: &mut UiState, ctx: &egui::Context) -> (bool, String) {
+    let default_off = state.share.saved == bt_core::ClipboardSettings::default()
+        && !state.share.saved.enabled
+        && !state.share.sharing_active();
+    let normal_logs = state.logs.len();
+    let status_text = state.status.clone();
+    let notice = state.notice.is_some();
+    let jobs = state.jobs.len();
+    let records = state.records.len();
+    let pending = state.send.items.len();
+    state.apply_share_event(ShareEvent::Waiting);
+    state.apply_share_event(ShareEvent::Connected);
+    state.apply_share_event(ShareEvent::Progress {
+        sending: true,
+        kind: Kind::Files,
+        bytes: 1024,
+        total: 4096,
+    });
+    state.apply_share_event(ShareEvent::TooLarge {
+        sending: true,
+        kind: Kind::Files,
+        size: 20 * 1024 * 1024 + 1,
+        limit: 20 * 1024 * 1024,
+        remote: false,
+    });
+    let too_large_raised = matches!(&state.share.alert, Some(ShareAlert::TooLarge { .. }))
+        && state
+            .share
+            .alert
+            .as_ref()
+            .is_some_and(|alert| alert.message().contains("超出 1 字节"))
+        && state.focus_requested;
+    state.apply_share_event(ShareEvent::TooManyFiles { count: 300, limit: 256 });
+    let too_many_raised = matches!(
+        &state.share.alert,
+        Some(ShareAlert::TooManyFiles { count: 300, limit: 256 })
+    ) && state.focus_requested
+        && state
+            .share
+            .log
+            .entries()
+            .any(|entry| entry.message.contains("文件数量 300 个超过上限 256 个"));
+    state.apply_share_event(ShareEvent::Completed {
+        sending: true,
+        kind: Kind::Files,
+        size: 2048,
+    });
+    state.apply_share_event(ShareEvent::Error("对端中断".to_string()));
+    state.apply_share_event(ShareEvent::Disconnected);
+    let isolated = state.logs.len() == normal_logs
+        && state.status == status_text
+        && state.notice.is_some() == notice
+        && state.jobs.len() == jobs
+        && state.records.len() == records
+        && state.send.items.len() == pending
+        && !state.share.sharing_active();
+    let logged = state.share.log.len() >= 7;
+    state.page = Page::Clipboard;
+    render_headless(state, ctx);
+    let controls = [
+        "share-enabled",
+        "share-peer",
+        "share-save",
+        "share-clear-log",
+        "share-status",
+    ]
+    .iter()
+    .all(|key| crate::pages::control_state(ctx, key).is_some());
+    let alert_visible = crate::pages::control_state(ctx, "share-alert-close").is_some()
+        && crate::pages::control_state(ctx, "share-alert-open").is_some();
+    state.dismiss_share_alert();
+    state.clear_share_log();
+    render_headless(state, ctx);
+    let dismissed = state.share.alert.is_none() && state.share.log.is_empty();
+    let alert_raised = too_large_raised && too_many_raised;
+    (
+        default_off && alert_raised && isolated && logged && controls && alert_visible && dismissed,
+        format!(
+            "默认关闭 {default_off}，超限弹窗 {alert_visible}，文件数提示 {too_many_raised}，日志隔离 {isolated}，专页控件 {controls}"
+        ),
     )
 }
 

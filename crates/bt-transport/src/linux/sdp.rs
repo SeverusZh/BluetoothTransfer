@@ -3,6 +3,13 @@ use bt_core::BtError;
 /// SDP 服务发现使用的 L2CAP PSM。
 pub const SDP_PSM: u16 = 0x0001;
 pub const RFCOMM_PROTOCOL_UUID: u16 = 0x0003;
+pub const SERVICE_SEARCH_ATTRIBUTE_REQUEST: u8 = 0x06;
+pub const SERVICE_SEARCH_ATTRIBUTE_RESPONSE: u8 = 0x07;
+const PROTOCOL_DESCRIPTOR_LIST_ATTRIBUTE: u16 = 0x0004;
+const MAX_RFCOMM_CHANNEL: u64 = 30;
+const RFCOMM_UUID_128: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0x80, 0x5f, 0x9b, 0x34, 0xfb,
+];
 
 /// 解析 8-4-4-4-12 形式的 UUID 为 16 字节网络序。
 pub fn parse_uuid(text: &str) -> Result<[u8; 16], BtError> {
@@ -29,7 +36,7 @@ fn hex_value(byte: u8) -> Result<u8, BtError> {
     }
 }
 
-/// ServiceSearchAttributeRequest：搜索指定 UUID 并取全部属性。
+/// ServiceSearchAttributeRequest：搜索指定 UUID 并取协议描述符列表属性。
 pub fn service_search_attribute_request(uuid: &str, transaction: u16) -> Result<Vec<u8>, BtError> {
     let uuid = parse_uuid(uuid)?;
     let mut pattern = Vec::with_capacity(19);
@@ -37,16 +44,27 @@ pub fn service_search_attribute_request(uuid: &str, transaction: u16) -> Result<
     pattern.push(17);
     pattern.push(0x1c);
     pattern.extend_from_slice(&uuid);
-    let attribute_ids = [0x35, 0x05, 0x0a, 0x00, 0x00, 0xff, 0xff];
-    let mut parameters = Vec::with_capacity(pattern.len() + attribute_ids.len() + 2);
+    let attribute_ids = [0x35, 0x03, 0x09, 0x00, 0x04];
+    let mut parameters = Vec::with_capacity(pattern.len() + attribute_ids.len() + 3);
     parameters.extend_from_slice(&pattern);
-    parameters.extend_from_slice(&attribute_ids);
     parameters.extend_from_slice(&u16::MAX.to_be_bytes());
+    parameters.extend_from_slice(&attribute_ids);
+    parameters.push(0x00);
     let mut request = Vec::with_capacity(parameters.len() + 5);
+    request.push(SERVICE_SEARCH_ATTRIBUTE_REQUEST);
     request.extend_from_slice(&transaction.to_be_bytes());
     request.extend_from_slice(&(parameters.len() as u16).to_be_bytes());
     request.extend_from_slice(&parameters);
     Ok(request)
+}
+
+/// 根据响应头计算整条 SDP 响应长度；头部不足 5 字节时返回 `None`。
+pub fn response_length(header: &[u8]) -> Option<usize> {
+    if header.len() < 5 {
+        return None;
+    }
+    let parameter_length = u16::from_be_bytes([header[3], header[4]]) as usize;
+    Some(5 + parameter_length)
 }
 
 /// 从 ServiceSearchAttributeResponse 中提取 RFCOMM 通道号。
@@ -54,15 +72,18 @@ pub fn parse_rfcomm_channel(response: &[u8], transaction: u16) -> Result<Option<
     if response.len() < 5 {
         return Err(BtError::protocol("SDP 响应长度不足"));
     }
-    let reply_transaction = u16::from_be_bytes([response[0], response[1]]);
+    if response[0] != SERVICE_SEARCH_ATTRIBUTE_RESPONSE {
+        return Err(BtError::protocol("SDP 响应 PDU 标识不匹配"));
+    }
+    let reply_transaction = u16::from_be_bytes([response[1], response[2]]);
     if reply_transaction != transaction {
         return Err(BtError::protocol("SDP 事务号不匹配"));
     }
-    let parameter_length = u16::from_be_bytes([response[2], response[3]]) as usize;
-    if response.len() < 4 + parameter_length {
+    let parameter_length = u16::from_be_bytes([response[3], response[4]]) as usize;
+    if response.len() < 5 + parameter_length {
         return Err(BtError::protocol("SDP 响应参数截断"));
     }
-    let parameters = &response[4..4 + parameter_length];
+    let parameters = &response[5..5 + parameter_length];
     if parameters.len() < 3 {
         return Err(BtError::protocol("SDP 属性列表长度不足"));
     }
@@ -88,9 +109,12 @@ fn find_rfcomm_channel(attributes: &[Element]) -> Option<u8> {
         if pair.len() < 2 {
             continue;
         }
-        let Some(Element::Uint(0x0004)) = pair.first() else {
+        let Some(Element::Uint(attribute_id)) = pair.first() else {
             continue;
         };
+        if *attribute_id != u64::from(PROTOCOL_DESCRIPTOR_LIST_ATTRIBUTE) {
+            continue;
+        }
         let Element::Sequence(protocols) = &pair[1] else {
             continue;
         };
@@ -101,20 +125,26 @@ fn find_rfcomm_channel(attributes: &[Element]) -> Option<u8> {
             if parts.len() < 2 {
                 continue;
             }
-            let is_rfcomm = match parts.first() {
-                Some(Element::Uuid16(uuid)) => *uuid == RFCOMM_PROTOCOL_UUID,
-                Some(Element::Uuid128(uuid)) => uuid[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3],
-                _ => false,
-            };
-            if !is_rfcomm {
+            if !parts.first().is_some_and(is_rfcomm_uuid) {
                 continue;
             }
             if let Some(Element::Uint(channel)) = parts.get(1) {
-                return Some(*channel as u8);
+                if (1..=MAX_RFCOMM_CHANNEL).contains(channel) {
+                    return Some(*channel as u8);
+                }
             }
         }
     }
     None
+}
+
+fn is_rfcomm_uuid(uuid: &Element) -> bool {
+    match uuid {
+        Element::Uuid16(value) => *value == RFCOMM_PROTOCOL_UUID,
+        Element::Uuid32(value) => *value == u32::from(RFCOMM_PROTOCOL_UUID),
+        Element::Uuid128(bytes) => bytes == &RFCOMM_UUID_128,
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,32 +296,40 @@ mod tests {
 
     #[test]
     fn builds_expected_request_bytes() {
-        let request = service_search_attribute_request("9F3C0E2A-1B4D-4E6F-8A9B-0C1D2E3F4A5B", 7).unwrap();
-        assert_eq!(&request[..2], &[0, 7]);
-        let parameter_length = u16::from_be_bytes([request[2], request[3]]) as usize;
-        assert_eq!(parameter_length + 4, request.len());
-        assert_eq!(&request[4..7], &[0x35, 17, 0x1c]);
+        let request = service_search_attribute_request("5F65F395-0990-4E48-888B-624C49D8F952", 0x1234).unwrap();
         assert_eq!(
-            &request[7..23],
-            &[0x9f, 0x3c, 0x0e, 0x2a, 0x1b, 0x4d, 0x4e, 0x6f, 0x8a, 0x9b, 0x0c, 0x1d, 0x2e, 0x3f, 0x4a, 0x5b]
-        );
-        assert_eq!(
-            &request[request.len() - 9..],
-            &[0x35, 0x05, 0x0a, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff]
+            request,
+            vec![
+                0x06, 0x12, 0x34, 0x00, 0x1b, 0x35, 0x11, 0x1c, 0x5f, 0x65, 0xf3, 0x95, 0x09, 0x90, 0x4e, 0x48, 0x88,
+                0x8b, 0x62, 0x4c, 0x49, 0xd8, 0xf9, 0x52, 0xff, 0xff, 0x35, 0x03, 0x09, 0x00, 0x04, 0x00,
+            ]
         );
     }
 
     #[test]
-    fn parses_rfcomm_channel_from_attribute_list() {
-        let protocol = seq(&[uuid16(RFCOMM_PROTOCOL_UUID), uint8(10)]);
-        let pdl = seq(&[protocol]);
+    fn parses_standard_rfcomm_response_bytes() {
+        let response = [
+            0x07, 0x12, 0x34, 0x00, 0x1b, 0x00, 0x18, 0x35, 0x16, 0x35, 0x14, 0x09, 0x00, 0x04, 0x35, 0x0f, 0x35, 0x06,
+            0x19, 0x01, 0x00, 0x09, 0x00, 0x03, 0x35, 0x05, 0x19, 0x00, 0x03, 0x08, 0x0b, 0x00,
+        ];
+        assert_eq!(response.len(), 32);
+        assert_eq!(response_length(&response[..5]), Some(32));
+        assert_eq!(parse_rfcomm_channel(&response, 0x1234).unwrap(), Some(11));
+    }
+
+    #[test]
+    fn parses_rfcomm_channel_from_l2cap_and_rfcomm_layers() {
+        let l2cap = seq(&[uuid16(0x0100), uint16(3)]);
+        let rfcomm = seq(&[uuid16(RFCOMM_PROTOCOL_UUID), uint8(10)]);
+        let pdl = seq(&[l2cap, rfcomm]);
         let attribute = seq(&[uint16(0x0004), pdl]);
         let attributes = seq(&[attribute]);
         let mut parameters = Vec::new();
         parameters.extend_from_slice(&(attributes.len() as u16).to_be_bytes());
         parameters.extend_from_slice(&attributes);
-        // 属性字节数之后是 ContinuationState 长度 0（允许缺省）。
+        parameters.push(0);
         let mut response = Vec::new();
+        response.push(SERVICE_SEARCH_ATTRIBUTE_RESPONSE);
         response.extend_from_slice(&1u16.to_be_bytes());
         response.extend_from_slice(&(parameters.len() as u16).to_be_bytes());
         response.extend_from_slice(&parameters);
@@ -299,10 +337,64 @@ mod tests {
     }
 
     #[test]
-    fn rejects_bad_transaction_and_truncation() {
+    fn parses_128_bit_rfcomm_uuid() {
+        let mut rfcomm_uuid = vec![0x1c];
+        rfcomm_uuid.extend_from_slice(&RFCOMM_UUID_128);
+        let rfcomm = seq(&[rfcomm_uuid, uint8(7)]);
+        let pdl = seq(&[rfcomm]);
+        let attribute = seq(&[uint16(0x0004), pdl]);
+        let attributes = seq(&[attribute]);
+        let mut parameters = Vec::new();
+        parameters.extend_from_slice(&(attributes.len() as u16).to_be_bytes());
+        parameters.extend_from_slice(&attributes);
+        parameters.push(0);
+        let mut response = Vec::new();
+        response.push(SERVICE_SEARCH_ATTRIBUTE_RESPONSE);
+        response.extend_from_slice(&9u16.to_be_bytes());
+        response.extend_from_slice(&(parameters.len() as u16).to_be_bytes());
+        response.extend_from_slice(&parameters);
+        assert_eq!(parse_rfcomm_channel(&response, 9).unwrap(), Some(7));
+    }
+
+    #[test]
+    fn rejects_bad_pdu_transaction_and_truncation() {
         let response = [0u8, 2, 0, 0];
         assert!(parse_rfcomm_channel(&response, 2).is_err());
-        assert!(parse_rfcomm_channel(&[0, 1, 0, 9], 1).is_err());
+        assert!(parse_rfcomm_channel(&[0x07, 0, 1, 0, 9], 1).is_err());
+        assert!(parse_rfcomm_channel(&[0x06, 0, 1, 0, 0], 1).is_err());
+    }
+
+    #[test]
+    fn missing_rfcomm_or_out_of_range_channel_yields_none() {
+        let l2cap = seq(&[uuid16(0x0100), uint16(3)]);
+        let pdl = seq(&[l2cap]);
+        let attribute = seq(&[uint16(0x0004), pdl]);
+        let attributes = seq(&[attribute]);
+        let mut parameters = Vec::new();
+        parameters.extend_from_slice(&(attributes.len() as u16).to_be_bytes());
+        parameters.extend_from_slice(&attributes);
+        parameters.push(0);
+        let mut response = Vec::new();
+        response.push(SERVICE_SEARCH_ATTRIBUTE_RESPONSE);
+        response.extend_from_slice(&3u16.to_be_bytes());
+        response.extend_from_slice(&(parameters.len() as u16).to_be_bytes());
+        response.extend_from_slice(&parameters);
+        assert_eq!(parse_rfcomm_channel(&response, 3).unwrap(), None);
+
+        let rfcomm = seq(&[uuid16(RFCOMM_PROTOCOL_UUID), uint8(31)]);
+        let pdl = seq(&[rfcomm]);
+        let attribute = seq(&[uint16(0x0004), pdl]);
+        let attributes = seq(&[attribute]);
+        let mut parameters = Vec::new();
+        parameters.extend_from_slice(&(attributes.len() as u16).to_be_bytes());
+        parameters.extend_from_slice(&attributes);
+        parameters.push(0);
+        let mut response = Vec::new();
+        response.push(SERVICE_SEARCH_ATTRIBUTE_RESPONSE);
+        response.extend_from_slice(&4u16.to_be_bytes());
+        response.extend_from_slice(&(parameters.len() as u16).to_be_bytes());
+        response.extend_from_slice(&parameters);
+        assert_eq!(parse_rfcomm_channel(&response, 4).unwrap(), None);
     }
 
     #[test]

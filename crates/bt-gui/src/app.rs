@@ -15,6 +15,7 @@ use crate::theme;
 pub struct GuiRuntime {
     pub backend: SharedBackend,
     pub backend_error: Option<String>,
+    pub share_block_reason: Option<String>,
     pub default_config: Config,
     pub data_dir: Option<PathBuf>,
     pub app_paths: Option<bt_app::AppPaths>,
@@ -44,12 +45,13 @@ impl BtApp {
     pub fn new(cc: &eframe::CreationContext<'_>, runtime: GuiRuntime) -> Self {
         theme::apply_theme(&cc.egui_ctx);
         let font = theme::install_cjk_font(&cc.egui_ctx);
-        let mut state = UiState::new(
+        let mut state = UiState::new_with_share_block(
             runtime.backend,
             runtime.data_dir.clone(),
             runtime.app_paths,
             runtime.default_config,
             runtime.own_request,
+            runtime.share_block_reason,
         );
         state.set_font_report(font);
         if let Some(error) = runtime.backend_error {
@@ -223,6 +225,7 @@ impl BtApp {
                 .iter()
                 .any(|job| job.state.is_running() || job.state == bt_api::JobState::Queued)
             || self.state.send.busy;
+        let busy = busy || self.state.share.sharing_active();
         if busy {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
@@ -315,6 +318,8 @@ pub fn show_chrome(state: &mut UiState, ui: &mut egui::Ui) {
     egui::CentralPanel::default().show(ui, |ui| {
         pages::show(state.page, state, ui);
     });
+    let ctx = ui.ctx().clone();
+    pages::clipboard::show_alert(state, &ctx);
 }
 
 /// 底部状态栏：左侧 10 个指示灯，中间最近消息与关闭按钮，右侧版本号；窄窗口按行换行。
@@ -650,5 +655,110 @@ mod tests {
                 "视口 {viewport:?} 下状态切换不得改变底栏指示灯的尺寸或位置"
             );
         }
+    }
+
+    #[test]
+    fn share_alert_renders_on_every_page_and_escape_dismisses() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        pages::enable_probe();
+        let mut state = headless_state();
+        let logs_before = state.logs.len();
+        for page in Page::ALL {
+            state.page = page;
+            state.notice = None;
+            state.status = "就绪".to_string();
+            state.focus_requested = false;
+            state.apply_share_event(bt_api::clipboard::ShareEvent::TooLarge {
+                sending: true,
+                kind: bt_api::clipboard::Kind::Files,
+                size: 30 * 1024 * 1024,
+                limit: 20 * 1024 * 1024,
+                remote: false,
+            });
+            assert!(state.focus_requested, "超限事件必须请求窗口前置");
+            assert!(state.notice.is_none(), "超限弹窗不得占用状态栏消息");
+            let first = ctx.run_ui(egui::RawInput::default(), |ui| show_chrome(&mut state, ui));
+            first.drop_without_applying_deltas();
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| show_chrome(&mut state, ui));
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_text_shapes(&clipped.shape, &mut texts);
+            }
+            output.drop_without_applying_deltas();
+            let close = pages::control_state(&ctx, "share-alert-close").expect("任意页面都应渲染超限弹窗关闭按钮");
+            assert_eq!(close.text, "关闭");
+            let open = pages::control_state(&ctx, "share-alert-open").expect("任意页面都应渲染前往共享剪贴板按钮");
+            assert_eq!(open.text, "前往共享剪贴板");
+            assert!(open.primary, "前往共享剪贴板应为主按钮");
+            assert!(
+                texts.iter().any(|(text, _)| text.contains("剪贴板内容超限")),
+                "页面 {} 缺少超限标题",
+                page.label()
+            );
+            assert!(
+                texts.iter().any(|(text, _)| text.contains("未发送")
+                    && text.contains("超过本机上限")
+                    && text.contains("超出 10485760 字节")
+                    && text.contains("请在共享剪贴板页")),
+                "页面 {} 缺少具体超限说明",
+                page.label()
+            );
+            assert_eq!(
+                pages::control_state(&ctx, "status-message")
+                    .expect("状态栏消息应渲染")
+                    .text,
+                "就绪",
+                "超限弹窗不得写入状态栏消息"
+            );
+            assert_eq!(state.logs.len(), logs_before, "超限事件不得写入普通日志");
+            let esc = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let output = ctx.run_ui(esc, |ui| show_chrome(&mut state, ui));
+            output.drop_without_applying_deltas();
+            assert!(
+                state.share.alert.is_none(),
+                "Esc 应关闭超限弹窗（页面 {}）",
+                page.label()
+            );
+        }
+        assert_eq!(state.logs.len(), logs_before);
+    }
+
+    #[test]
+    fn share_too_many_files_alert_renders_and_opens_clipboard_page() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        pages::enable_probe();
+        let mut state = headless_state();
+        state.page = Page::Devices;
+        state.apply_share_event(bt_api::clipboard::ShareEvent::TooManyFiles { count: 300, limit: 256 });
+        assert!(state.focus_requested, "文件数超限必须请求窗口前置");
+        let first = ctx.run_ui(egui::RawInput::default(), |ui| show_chrome(&mut state, ui));
+        first.drop_without_applying_deltas();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| show_chrome(&mut state, ui));
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_text_shapes(&clipped.shape, &mut texts);
+        }
+        output.drop_without_applying_deltas();
+        assert!(texts.iter().any(|(text, _)| text.contains("剪贴板文件数量超限")));
+        assert!(texts
+            .iter()
+            .any(|(text, _)| text.contains("文件数量 300 个超过上限 256 个")));
+        assert!(texts.iter().any(|(text, _)| text.contains("减少文件数量")));
+        let open = pages::control_state(&ctx, "share-alert-open").expect("文件数超限弹窗应提供前往按钮");
+        assert_eq!(open.text, "前往共享剪贴板");
+        state.open_share_page();
+        assert_eq!(state.page, Page::Clipboard);
+        assert!(state.share.alert.is_none(), "前往共享页应关闭弹窗");
     }
 }

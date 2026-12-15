@@ -91,6 +91,13 @@ pub trait Discovery: Send + Sync {
     fn local_address(&self) -> Option<DeviceId> {
         None
     }
+
+    /// 查询设备是否已在系统中配对；默认使用扫描快照，平台实现应实时查询。
+    fn is_paired(&self, device: &DeviceId) -> bool {
+        self.devices()
+            .into_iter()
+            .any(|entry| entry.id == *device && entry.paired)
+    }
 }
 
 /// 配对与配对交互应答。
@@ -164,3 +171,63 @@ pub const OPP_FALLBACK_CHANNEL: u8 = 10;
 
 /// 标准 OPP 服务 UUID。
 pub const OPP_SERVICE_UUID: &str = "00001105-0000-1000-8000-00805F9B34FB";
+
+/// 剪贴板同步服务 UUID。
+pub const CLIPBOARD_UUID: &str = "5F65F395-0990-4E48-888B-624C49D8F952";
+
+/// 创建独立的剪贴板传输实例。
+///
+/// Linux 不注册配对 Agent 并使用独立 D-Bus 连接与对象路径，不影响普通接收服务；
+/// 剪贴板实例的连接与服务端校验要求系统配对及认证加密。
+pub fn clipboard_transport() -> Result<Arc<dyn BluetoothTransport>, BtError> {
+    #[cfg(target_os = "linux")]
+    {
+        let transport = linux::BlueZTransport::connect_clipboard()?;
+        Ok(Arc::new(transport))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let transport = windows::WinRtTransport::new_clipboard()?;
+        Ok(Arc::new(transport))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        Err(BtError::unsupported("当前平台没有蓝牙剪贴板传输实现"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(text: &str, paired: bool) -> DiscoveredDevice {
+        DiscoveredDevice {
+            id: DeviceId::parse(text).unwrap(),
+            name: text.to_string(),
+            rssi: None,
+            paired,
+            connected: false,
+            channels: vec![Channel::Opp],
+        }
+    }
+
+    #[test]
+    fn clipboard_uuid_matches_contract() {
+        assert_eq!(CLIPBOARD_UUID, "5F65F395-0990-4E48-888B-624C49D8F952");
+        assert_eq!(CLIPBOARD_UUID.len(), 36);
+    }
+
+    #[test]
+    fn default_is_paired_uses_scan_snapshot() {
+        let paired = DeviceId::parse("AA:BB:CC:DD:EE:01").unwrap();
+        let unpaired = DeviceId::parse("AA:BB:CC:DD:EE:02").unwrap();
+        let unknown = DeviceId::parse("AA:BB:CC:DD:EE:03").unwrap();
+        let transport = mock::MockTransport::new(vec![
+            device("AA:BB:CC:DD:EE:01", true),
+            device("AA:BB:CC:DD:EE:02", false),
+        ]);
+        assert!(Discovery::is_paired(&transport, &paired));
+        assert!(!Discovery::is_paired(&transport, &unpaired));
+        assert!(!Discovery::is_paired(&transport, &unknown));
+    }
+}

@@ -3,6 +3,7 @@
 //! 界面只依赖 bt-api 契约与 bt-app 装配根，不直接依赖 bt-engine。
 
 pub mod app;
+pub mod clipboard;
 pub mod copy;
 pub mod format;
 pub mod icon;
@@ -93,7 +94,7 @@ pub fn run_window(args: Vec<String>) -> Result<u8, BtError> {
             backend_error = Some(format!("创建应用目录失败：{}", error.message()));
         }
     }
-    let (backend, build_error) = build_backend(paths.clone());
+    let (backend, build_error, share_block_reason) = build_backend(paths.clone());
     let backend_error = match (backend_error, build_error) {
         (Some(first), Some(second)) => Some(format!("{first}；{second}")),
         (Some(first), None) => Some(first),
@@ -103,6 +104,7 @@ pub fn run_window(args: Vec<String>) -> Result<u8, BtError> {
     let runtime = GuiRuntime {
         backend,
         backend_error,
+        share_block_reason,
         default_config,
         data_dir,
         app_paths: paths,
@@ -116,21 +118,36 @@ pub fn run_window(args: Vec<String>) -> Result<u8, BtError> {
     run_native(runtime, window_state)
 }
 
-fn build_backend(paths: Option<bt_app::AppPaths>) -> (SharedBackend, Option<String>) {
+fn build_backend(paths: Option<bt_app::AppPaths>) -> (SharedBackend, Option<String>, Option<String>) {
+    build_backend_with(paths, bt_app::build_backend_shared)
+}
+
+fn build_backend_with(
+    paths: Option<bt_app::AppPaths>,
+    build: impl FnOnce(bt_app::AppPaths) -> Result<SharedBackend, BtError>,
+) -> (SharedBackend, Option<String>, Option<String>) {
     let Some(paths) = paths else {
         let fallback: SharedBackend = std::sync::Arc::new(bt_api::MockBackend::default());
         return (
             fallback,
             Some("无法确定应用数据目录，当前使用内存后端；记录与配置不会持久化".to_string()),
+            Some(
+                "无法确定应用数据目录，当前使用内存后端，共享剪贴板不会启动真实蓝牙服务；请修复应用数据目录后重启应用"
+                    .to_string(),
+            ),
         );
     };
-    match bt_app::build_backend_shared(paths.clone()) {
-        Ok(backend) => (backend, None),
+    match build(paths) {
+        Ok(backend) => (backend, None, None),
         Err(error) => {
             let fallback: SharedBackend = std::sync::Arc::new(bt_api::MockBackend::default());
             (
                 fallback,
                 Some(format!("后端初始化失败，当前使用内存后端：{}", error.message())),
+                Some(format!(
+                    "应用后端初始化失败，当前使用内存后端，共享剪贴板不会启动真实蓝牙服务；请修复后重启应用再保存：{}",
+                    error.message()
+                )),
             )
         }
     }
@@ -161,4 +178,30 @@ fn run_native(runtime: GuiRuntime, window_state: bt_platform::WindowState) -> Re
     )
     .map_err(|error| BtError::internal(format!("窗口创建失败：{error}")))?;
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_init_failure_blocks_share_service() {
+        let root = std::env::temp_dir().join(format!("bt-gui-backend-fallback-{}", std::process::id()));
+        let paths = bt_app::AppPaths::under(&root);
+        let (_, error, reason) = build_backend_with(Some(paths), |_| Err(BtError::internal("记录库损坏")));
+        let error = error.expect("应保留后端初始化错误");
+        assert!(error.contains("记录库损坏"), "{error}");
+        let reason = reason.expect("回退内存后端时必须阻止共享服务");
+        assert!(reason.contains("不会启动真实蓝牙服务"), "{reason}");
+        assert!(reason.contains("记录库损坏"), "{reason}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_paths_fallback_reports_share_block() {
+        let (_, error, reason) = build_backend_with(None, |_| panic!("无路径时不应初始化后端"));
+        assert!(error.is_some());
+        let reason = reason.expect("无数据目录时也必须阻止共享服务");
+        assert!(reason.contains("无法确定应用数据目录"), "{reason}");
+    }
 }
