@@ -2,9 +2,12 @@
 //!
 //! 本轮只能在 Linux 上做 msvc 目标检查，实际蓝牙行为需在 Windows 真机验收。
 
+mod clipboard;
+
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,6 +27,8 @@ use crate::{
     AcceptHandler, DiscoveredDevice, Discovery, PairAnswer, PairPrompt, PairPromptKind, Pairing, PromptHandler,
     RfcommConnector, RfcommService, ServiceOptions, TransportResult, TransportStream,
 };
+
+use clipboard::ClipboardStream;
 
 struct ScanSession {
     watcher: DeviceWatcher,
@@ -112,7 +117,6 @@ impl Write for RfcommStream {
 impl TransportStream for RfcommStream {
     fn set_timeouts(&mut self, read: Option<Duration>, _write: Option<Duration>) -> TransportResult<()> {
         self.read_timeout = read;
-        // WinRT StreamSocket 没有读超时 API；引擎依赖轮询取消，连接静默由上层空闲超时兜底。
         Ok(())
     }
 
@@ -139,6 +143,7 @@ pub struct WinRtTransport {
     scan: Mutex<Option<ScanSession>>,
     prompt_handler: Arc<Mutex<Option<PromptHandler>>>,
     service: Mutex<Option<ServiceSession>>,
+    clipboard: bool,
 }
 
 impl std::fmt::Debug for WinRtTransport {
@@ -149,11 +154,20 @@ impl std::fmt::Debug for WinRtTransport {
 
 impl WinRtTransport {
     pub fn new() -> Result<Self, BtError> {
+        Self::with_role(false)
+    }
+
+    pub(crate) fn new_clipboard() -> Result<Self, BtError> {
+        Self::with_role(true)
+    }
+
+    fn with_role(clipboard: bool) -> Result<Self, BtError> {
         Ok(Self {
             devices: Arc::new(Mutex::new(Vec::new())),
             scan: Mutex::new(None),
             prompt_handler: Arc::new(Mutex::new(None)),
             service: Mutex::new(None),
+            clipboard,
         })
     }
 
@@ -317,8 +331,22 @@ impl Discovery for WinRtTransport {
                 let _ = sender.send(address);
             })
             .ok()?;
-        let address = receiver.recv_timeout(Duration::from_secs(2)).ok().flatten()?;
+        let address = receiver.recv_timeout(Duration::from_secs(5)).ok().flatten()?;
         (address != 0).then(|| u64_to_device_id(address))
+    }
+
+    fn is_paired(&self, device: &DeviceId) -> bool {
+        let device = *device;
+        let (sender, receiver) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("bt-paired".to_string())
+            .spawn(move || {
+                let _ = sender.send(query_system_paired(&device));
+            });
+        if spawned.is_err() {
+            return false;
+        }
+        matches!(receiver.recv_timeout(Duration::from_secs(5)), Ok(true))
     }
 }
 
@@ -448,6 +476,9 @@ impl RfcommConnector for WinRtTransport {
         uuid: &str,
         options: ServiceOptions,
     ) -> TransportResult<Box<dyn TransportStream>> {
+        if self.clipboard && !self.is_paired(device) {
+            return Err(BtError::permission("剪贴板通道要求设备已在系统中配对"));
+        }
         let bluetooth = self.device_for(device)?;
         let service_id = Self::service_id(uuid)?;
         let services = Self::rfcomm_services(&bluetooth, &service_id)?;
@@ -456,15 +487,38 @@ impl RfcommConnector for WinRtTransport {
             return Err(BtError::not_found(format!("设备 {device} 未声明服务 {uuid}")));
         }
         let service = services.GetAt(0).map_err(winrt_error)?;
-        let protection = match options.protection {
-            ProtectionLevel::Plain => SocketProtectionLevel::PlainSocket,
-            ProtectionLevel::Encrypt => SocketProtectionLevel::BluetoothEncryptionWithAuthentication,
-            ProtectionLevel::Auto => match service.ProtectionLevel() {
-                Ok(level) if level != SocketProtectionLevel::PlainSocket => level,
-                _ => SocketProtectionLevel::PlainSocket,
-            },
+        let protection = if self.clipboard {
+            match options.protection {
+                ProtectionLevel::Plain => return Err(BtError::permission("剪贴板通道要求蓝牙认证加密")),
+                ProtectionLevel::Auto | ProtectionLevel::Encrypt => {
+                    SocketProtectionLevel::BluetoothEncryptionWithAuthentication
+                }
+            }
+        } else {
+            match options.protection {
+                ProtectionLevel::Plain => SocketProtectionLevel::PlainSocket,
+                ProtectionLevel::Encrypt => SocketProtectionLevel::BluetoothEncryptionWithAuthentication,
+                ProtectionLevel::Auto => match service.ProtectionLevel() {
+                    Ok(level) if level != SocketProtectionLevel::PlainSocket => level,
+                    _ => SocketProtectionLevel::PlainSocket,
+                },
+            }
         };
         let socket = self.open_socket(&service, protection, options.timeout)?;
+        if self.clipboard {
+            let actual = socket
+                .Information()
+                .map_err(winrt_error)?
+                .ProtectionLevel()
+                .map_err(winrt_error)?;
+            if actual != SocketProtectionLevel::BluetoothEncryptionWithAuthentication {
+                let _ = socket.Close();
+                return Err(BtError::permission("剪贴板通道未能建立认证加密连接"));
+            }
+        }
+        if self.clipboard {
+            return Ok(Box::new(ClipboardStream::new(socket, Some(*device))?));
+        }
         Ok(Box::new(RfcommStream::new(socket, Some(*device))?))
     }
 
@@ -524,6 +578,7 @@ impl RfcommService for WinRtTransport {
             .join()
             .map_err(winrt_error)?;
         let listener = StreamSocketListener::new().map_err(winrt_error)?;
+        let clipboard = self.clipboard;
         let callback = handler.clone();
         listener
             .ConnectionReceived(&TypedEventHandler::new(
@@ -532,7 +587,17 @@ impl RfcommService for WinRtTransport {
                 >| {
                     if let Some(args) = args.as_ref() {
                         if let Ok(socket) = args.Socket() {
-                            if let Ok(stream) = RfcommStream::new(socket, None) {
+                            if clipboard {
+                                let accept = callback.clone();
+                                let worker_socket = socket.clone();
+                                if std::thread::Builder::new()
+                                    .name("bt-rfcomm-accept".to_string())
+                                    .spawn(move || accept_clipboard_socket(worker_socket, accept))
+                                    .is_err()
+                                {
+                                    let _ = socket.Close();
+                                }
+                            } else if let Ok(stream) = RfcommStream::new(socket, None) {
                                 callback(Box::new(stream));
                             }
                         }
@@ -546,11 +611,22 @@ impl RfcommService for WinRtTransport {
             .map_err(winrt_error)?
             .AsString()
             .map_err(winrt_error)?;
-        listener
-            .BindServiceNameAsync(&service_name)
-            .map_err(winrt_error)?
-            .join()
-            .map_err(winrt_error)?;
+        if clipboard {
+            listener
+                .BindServiceNameWithProtectionLevelAsync(
+                    &service_name,
+                    SocketProtectionLevel::BluetoothEncryptionWithAuthentication,
+                )
+                .map_err(winrt_error)?
+                .join()
+                .map_err(winrt_error)?;
+        } else {
+            listener
+                .BindServiceNameAsync(&service_name)
+                .map_err(winrt_error)?
+                .join()
+                .map_err(winrt_error)?;
+        }
         provider.StartAdvertising(&listener).map_err(winrt_error)?;
         *self.service.lock().map_err(|_| BtError::internal("服务状态被投毒"))? = Some(ServiceSession {
             provider,
@@ -683,6 +759,101 @@ fn parse_passkey(pin: &str) -> u32 {
     pin.trim().parse().unwrap_or(0)
 }
 
+fn accept_clipboard_socket(socket: StreamSocket, callback: AcceptHandler) {
+    let Some(peer) = socket_peer(&socket) else {
+        let _ = socket.Close();
+        return;
+    };
+    let protected = socket
+        .Information()
+        .and_then(|information| information.ProtectionLevel())
+        .map(accepts_clipboard_protection)
+        .unwrap_or(false);
+    if !protected || !query_system_paired(&peer) {
+        let _ = socket.Close();
+        return;
+    }
+    if let Ok(stream) = ClipboardStream::new(socket, Some(peer)) {
+        callback(Box::new(stream));
+    }
+}
+
+fn socket_peer(socket: &StreamSocket) -> Option<DeviceId> {
+    let information = socket.Information().ok()?;
+    let host = information.RemoteHostName().ok()?;
+    if let Ok(address) = BluetoothDevice::FromHostNameAsync(&host)
+        .and_then(|operation| operation.join())
+        .and_then(|device| device.BluetoothAddress())
+    {
+        if let Some(peer) = valid_peer(u64_to_device_id(address)) {
+            return Some(peer);
+        }
+    }
+    let mut candidates = Vec::with_capacity(3);
+    if let Ok(name) = host.CanonicalName() {
+        candidates.push(name.to_string());
+    }
+    if let Ok(name) = host.DisplayName() {
+        candidates.push(name.to_string());
+    }
+    if let Ok(name) = host.RawName() {
+        candidates.push(name.to_string());
+    }
+    candidates.iter().find_map(|name| parse_host_address(name))
+}
+
+fn accepts_clipboard_protection(level: SocketProtectionLevel) -> bool {
+    level == SocketProtectionLevel::BluetoothEncryptionWithAuthentication
+}
+
+fn query_system_paired(device: &DeviceId) -> bool {
+    let address = address_to_u64(device);
+    BluetoothDevice::FromBluetoothAddressAsync(address)
+        .ok()
+        .and_then(|operation| operation.join().ok())
+        .and_then(|bluetooth| bluetooth.DeviceInformation().ok())
+        .and_then(|information| information.Pairing().ok())
+        .and_then(|pairing| pairing.IsPaired().ok())
+        .unwrap_or(false)
+}
+
+fn parse_host_address(text: &str) -> Option<DeviceId> {
+    let trimmed = text.trim();
+    if let Ok(id) = DeviceId::parse(trimmed) {
+        return valid_peer(id);
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 17 {
+        return None;
+    }
+    for start in 0..=bytes.len() - 17 {
+        let candidate = &bytes[start..start + 17];
+        let formatted = candidate.iter().enumerate().all(|(index, byte)| {
+            if index % 3 == 2 {
+                *byte == b':' || *byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        });
+        if !formatted {
+            continue;
+        }
+        let Ok(candidate) = std::str::from_utf8(candidate) else {
+            continue;
+        };
+        if let Ok(id) = DeviceId::parse(candidate) {
+            if let Some(id) = valid_peer(id) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn valid_peer(id: DeviceId) -> Option<DeviceId> {
+    (id != DeviceId::from_bytes([0u8; 6])).then_some(id)
+}
+
 fn winrt_error(error: windows::core::Error) -> BtError {
     BtError::new(BtErrorKind::Io, format!("WinRT 调用失败：{error}"))
 }
@@ -764,5 +935,42 @@ mod tests {
         let paired = DeviceId::parse("00:11:22:33:44:55").unwrap();
         assert_eq!(address_to_u64(&paired), 0x0000_0011_2233_4455);
         assert_eq!(u64_to_device_id(0x0000_0011_2233_4455), paired);
+    }
+
+    #[test]
+    fn host_addresses_parse_from_system_host_names() {
+        assert_eq!(
+            parse_host_address("AA:BB:CC:DD:EE:FF").unwrap().to_string(),
+            "AA:BB:CC:DD:EE:FF"
+        );
+        assert_eq!(
+            parse_host_address("aa-bb-cc-dd-ee-01").unwrap().to_string(),
+            "AA:BB:CC:DD:EE:01"
+        );
+        assert_eq!(
+            parse_host_address("Bluetooth#BluetoothAA:BB:CC:DD:EE:02")
+                .unwrap()
+                .to_string(),
+            "AA:BB:CC:DD:EE:02"
+        );
+        assert_eq!(
+            parse_host_address("AABBCCDDEE03").unwrap().to_string(),
+            "AA:BB:CC:DD:EE:03"
+        );
+        assert!(parse_host_address("00:00:00:00:00:00").is_none());
+        assert!(parse_host_address("not-a-bluetooth-address").is_none());
+        assert!(parse_host_address("AA:BB:CC:DD:EE").is_none());
+        assert!(parse_host_address("").is_none());
+    }
+
+    #[test]
+    fn clipboard_requires_authenticated_encryption() {
+        assert!(accepts_clipboard_protection(
+            SocketProtectionLevel::BluetoothEncryptionWithAuthentication
+        ));
+        assert!(!accepts_clipboard_protection(
+            SocketProtectionLevel::BluetoothEncryptionAllowNullAuthentication
+        ));
+        assert!(!accepts_clipboard_protection(SocketProtectionLevel::PlainSocket));
     }
 }

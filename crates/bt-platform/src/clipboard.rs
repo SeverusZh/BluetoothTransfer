@@ -5,6 +5,24 @@ use std::sync::{Mutex, OnceLock};
 
 use bt_core::BtError;
 
+/// 序号只在同一观察线程内比较。平台没有变更通知时使用内容比较。
+#[cfg(windows)]
+pub fn revision() -> Option<u64> {
+    // 安全性：此系统调用只查询当前窗口站的剪贴板序号，不接收指针。
+    let n = unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+    (n != 0).then_some(u64::from(n))
+}
+
+#[cfg(target_os = "linux")]
+mod x11;
+#[cfg(target_os = "linux")]
+pub use x11::revision;
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn revision() -> Option<u64> {
+    None
+}
+
 /// 图片剪贴板内容，RGBA8 逐行自上而下。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardImage {
@@ -54,10 +72,16 @@ fn shared() -> Result<&'static Mutex<arboard::Clipboard>, BtError> {
     }
 }
 
-impl Clipboard for SystemClipboard {
-    fn set(&self, content: ClipboardContent) -> Result<(), BtError> {
+impl SystemClipboard {
+    /// 在常驻剪贴板锁内复核会话和系统序号，防止排队等待期间发生改选或新复制。
+    pub fn set_checked(
+        &self,
+        content: ClipboardContent,
+        check: &dyn Fn() -> Result<(), BtError>,
+    ) -> Result<(), BtError> {
         let clipboard = shared()?;
         let mut clipboard = clipboard.lock().map_err(|_| BtError::internal("剪贴板锁被投毒"))?;
+        check()?;
         match content {
             ClipboardContent::Text(text) => clipboard
                 .set()
@@ -87,6 +111,12 @@ impl Clipboard for SystemClipboard {
                     .map_err(|error| clipboard_error("写入图片", error))
             }
         }
+    }
+}
+
+impl Clipboard for SystemClipboard {
+    fn set(&self, content: ClipboardContent) -> Result<(), BtError> {
+        self.set_checked(content, &|| Ok(()))
     }
 
     fn get_text(&self) -> Result<Option<String>, BtError> {

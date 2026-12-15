@@ -1,0 +1,425 @@
+use std::io::{Cursor, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use bt_core::BtErrorKind;
+use bt_transport::TransportStream;
+
+use super::super::wire::{
+    ABORT_CANCELED, ABORT_ERROR, ABORT_PROTOCOL, COMPLETE_OK, COMPLETE_REASON_NONE, MAX_PAYLOAD, REJECT_STORAGE,
+};
+use super::*;
+
+#[test]
+fn wire_frames_match_documented_layout() {
+    assert_eq!(
+        encode_frame(WireKind::Empty, &[]).unwrap(),
+        vec![7, 0, 0, 0, 0x43, 1, 1]
+    );
+    assert_eq!(
+        encode_frame(WireKind::Allow, &[]).unwrap(),
+        vec![7, 0, 0, 0, 0x43, 1, 3]
+    );
+    assert_eq!(
+        encode_frame(WireKind::ManifestOk, &[]).unwrap(),
+        vec![7, 0, 0, 0, 0x43, 1, 7]
+    );
+    let mut offer = vec![20, 0, 0, 0, 0x43, 1, 2, 0];
+    offer.extend_from_slice(&5u64.to_le_bytes());
+    offer.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(encode_frame(WireKind::Offer, &offer_payload(0, 5, 0)).unwrap(), offer);
+    let mut too_large = vec![15, 0, 0, 0, 0x43, 1, 4];
+    too_large.extend_from_slice(&1048576u64.to_le_bytes());
+    assert_eq!(
+        encode_frame(WireKind::TooLarge, &1048576u64.to_le_bytes()).unwrap(),
+        too_large
+    );
+    assert_eq!(
+        encode_frame(WireKind::Reject, &[REJECT_STORAGE]).unwrap(),
+        vec![8, 0, 0, 0, 0x43, 1, 5, 2]
+    );
+    let mut end = vec![15, 0, 0, 0, 0x43, 1, 9];
+    end.extend_from_slice(&7u64.to_le_bytes());
+    assert_eq!(encode_frame(WireKind::End, &7u64.to_le_bytes()).unwrap(), end);
+    assert_eq!(
+        encode_frame(WireKind::Complete, &[COMPLETE_OK, COMPLETE_REASON_NONE]).unwrap(),
+        vec![9, 0, 0, 0, 0x43, 1, 10, 0, 0]
+    );
+    assert_eq!(
+        encode_frame(WireKind::Abort, &[ABORT_CANCELED]).unwrap(),
+        vec![8, 0, 0, 0, 0x43, 1, 11, 1]
+    );
+
+    let manifest = manifest_payload(&[(b"a.txt", 3)]);
+    assert_eq!(&manifest[..4], &1u32.to_le_bytes());
+    assert_eq!(&manifest[4..6], &5u16.to_le_bytes());
+    assert_eq!(&manifest[6..11], b"a.txt");
+    assert_eq!(&manifest[11..19], &3u64.to_le_bytes());
+    let manifest_frame = encode_frame(WireKind::Manifest, &manifest).unwrap();
+    assert_eq!(&manifest_frame[..4], &(7 + manifest.len() as u32).to_le_bytes());
+    assert_eq!(manifest_frame[6], 6);
+
+    assert!(encode_frame(WireKind::Data, &vec![0u8; MAX_PAYLOAD + 1]).is_err());
+    assert!(encode_frame(WireKind::Data, &vec![0u8; MAX_PAYLOAD]).is_ok());
+
+    let mut wrong_magic = encode_frame(WireKind::Empty, &[]).unwrap();
+    wrong_magic[4] = 0;
+    let mut wrong_version = encode_frame(WireKind::Empty, &[]).unwrap();
+    wrong_version[5] = 2;
+    let mut unknown_type = encode_frame(WireKind::Empty, &[]).unwrap();
+    unknown_type[6] = 99;
+    let too_short = vec![6, 0, 0, 0, 0x43, 1, 1];
+    let too_large = vec![0xff, 0xff, 0xff, 0xff, 0x43, 1, 1];
+    for bad in [wrong_magic, wrong_version, unknown_type, too_short, too_large] {
+        let mut reader = Cursor::new(bad.as_slice());
+        let error = read_frame(&mut reader, &|| true).unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Protocol);
+    }
+    let truncated = vec![7, 0, 0];
+    let mut reader = Cursor::new(truncated.as_slice());
+    assert_eq!(read_frame(&mut reader, &|| true).unwrap_err().kind(), BtErrorKind::Io);
+}
+
+#[test]
+fn empty_round_sends_single_frame_without_events_or_apply() {
+    let dir = TestDir::new("empty");
+    let cache = dir.cache();
+    let st = settings(1, 1);
+    let run = run_send(&st, Vec::new(), None);
+    assert!(run.result.is_ok());
+    assert_eq!(
+        run.outbound,
+        vec![WireFrame {
+            kind: WireKind::Empty,
+            payload: Vec::new()
+        }]
+    );
+    assert!(run.events.is_empty());
+
+    let outcome = run_duplex(&st, &st, &cache, None, |_| Ok(()));
+    assert!(outcome.send.is_ok());
+    assert!(outcome.receive.is_ok());
+    assert!(outcome.applied.is_empty());
+    assert!(outcome.send_events.is_empty());
+    assert!(outcome.recv_events.is_empty());
+
+    let received = run_receive(&st, &cache, encode_frame(WireKind::Empty, &[]).unwrap());
+    assert!(received.result.is_ok());
+    assert!(received.applied.is_empty());
+    assert!(received.events.is_empty());
+    assert!(received.outbound.is_empty());
+}
+
+#[test]
+fn sender_sends_only_after_permission_and_reports_truncation() {
+    let dir = TestDir::new("sender-order");
+    let cache = dir.cache();
+    let source_dir = dir.source_dir();
+    let file = write_source(&source_dir.join("data.bin"), b"12345");
+    let files_item = Content::Files(vec![file.clone()]);
+    let text_item = Content::Text("secret-text".into());
+    let st = settings(1, 1);
+
+    let text_run = run_send(&st, Vec::new(), Some(&text_item));
+    assert!(text_run.result.is_err());
+    assert_eq!(text_run.outbound.len(), 1);
+    assert_eq!(text_run.outbound[0].kind, WireKind::Offer);
+    assert_eq!(text_run.outbound[0].payload, offer_payload(0, text_item_text_len(), 0));
+    assert!(text_run.events.is_empty());
+    assert!(text_run.result.unwrap_err().message().find("secret-text").is_none());
+
+    let no_allow = run_send(&st, Vec::new(), Some(&files_item));
+    assert!(no_allow.result.is_err());
+    let kinds: Vec<WireKind> = no_allow.outbound.iter().map(|frame| frame.kind).collect();
+    assert_eq!(kinds, vec![WireKind::Offer]);
+
+    let allow_only = run_send(&st, encode_frame(WireKind::Allow, &[]).unwrap(), Some(&files_item));
+    assert!(allow_only.result.is_err());
+    let kinds: Vec<WireKind> = allow_only.outbound.iter().map(|frame| frame.kind).collect();
+    assert_eq!(kinds, vec![WireKind::Offer, WireKind::Manifest]);
+    assert_eq!(allow_only.outbound[1].payload, manifest_payload(&[(b"data.bin", 5)]));
+    assert!(allow_only.events.is_empty());
+
+    let allow_and_manifest = run_send(
+        &st,
+        encode_all(&[(WireKind::Allow, Vec::new()), (WireKind::ManifestOk, Vec::new())]),
+        Some(&files_item),
+    );
+    assert!(allow_and_manifest.result.is_err());
+    let kinds: Vec<WireKind> = allow_and_manifest.outbound.iter().map(|frame| frame.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![WireKind::Offer, WireKind::Manifest, WireKind::Data, WireKind::End]
+    );
+    assert_eq!(allow_and_manifest.outbound[2].payload, b"12345");
+    assert!(allow_and_manifest
+        .events
+        .iter()
+        .any(|event| matches!(event, ShareEvent::Progress { bytes: 5, total: 5, .. })));
+    assert!(!completed(&allow_and_manifest.events, true));
+    assert!(error_texts(&allow_and_manifest.events).is_empty());
+
+    let text_allow_only = run_send(&st, encode_frame(WireKind::Allow, &[]).unwrap(), Some(&text_item));
+    assert!(text_allow_only.result.is_err());
+    let kinds: Vec<WireKind> = text_allow_only.outbound.iter().map(|frame| frame.kind).collect();
+    assert_eq!(kinds, vec![WireKind::Offer, WireKind::Data, WireKind::End]);
+    assert_eq!(text_allow_only.outbound[1].payload, b"secret-text");
+    assert!(cache.read_dir().unwrap().next().is_none());
+}
+
+fn text_item_text_len() -> u64 {
+    "secret-text".len() as u64
+}
+
+#[test]
+fn malformed_headers_and_frames_return_protocol_errors() {
+    let dir = TestDir::new("malformed-header");
+    let cache = dir.cache();
+    let st = settings(1, 1);
+    let mut wrong_magic = encode_frame(WireKind::Empty, &[]).unwrap();
+    wrong_magic[4] = 0;
+    let mut wrong_version = encode_frame(WireKind::Empty, &[]).unwrap();
+    wrong_version[5] = 2;
+    let mut unknown_type = encode_frame(WireKind::Empty, &[]).unwrap();
+    unknown_type[6] = 99;
+    let too_short = vec![6, 0, 0, 0, 0x43, 1, 1];
+    let huge_len = vec![0xff, 0xff, 0xff, 0xff, 0x43, 1, 1];
+    let malformed = [wrong_magic, wrong_version, unknown_type, too_short, huge_len];
+    for inbound in malformed {
+        let run = run_receive(&st, &cache, inbound);
+        assert_eq!(run.result.unwrap_err().kind(), BtErrorKind::Protocol);
+        assert!(run.applied.is_empty());
+        assert!(run.outbound.is_empty());
+        assert!(run.events.is_empty());
+    }
+    let run = run_receive(&st, &cache, vec![7, 0, 0]);
+    assert_eq!(run.result.unwrap_err().kind(), BtErrorKind::Io);
+    let mut partial_payload = vec![20, 0, 0, 0, 0x43, 1, 2];
+    partial_payload.extend_from_slice(&[0, 1, 2, 3, 4]);
+    let run = run_receive(&st, &cache, partial_payload);
+    assert_eq!(run.result.unwrap_err().kind(), BtErrorKind::Io);
+    assert!(run.outbound.is_empty());
+
+    let short_offer = run_receive(&st, &cache, encode_frame(WireKind::Offer, &[0u8; 12]).unwrap());
+    assert_eq!(short_offer.result.unwrap_err().kind(), BtErrorKind::Protocol);
+    assert_eq!(
+        short_offer.outbound,
+        vec![WireFrame {
+            kind: WireKind::Abort,
+            payload: vec![ABORT_PROTOCOL]
+        }]
+    );
+    let bad_kind = run_receive(
+        &st,
+        &cache,
+        encode_frame(WireKind::Offer, &offer_payload(9, 1, 0)).unwrap(),
+    );
+    assert_eq!(bad_kind.result.unwrap_err().kind(), BtErrorKind::Protocol);
+    assert_eq!(bad_kind.outbound[0].kind, WireKind::Abort);
+    let empty_bad = run_receive(&st, &cache, encode_frame(WireKind::Empty, &[1]).unwrap());
+    assert_eq!(empty_bad.result.unwrap_err().kind(), BtErrorKind::Protocol);
+    let unexpected_first = run_receive(&st, &cache, encode_frame(WireKind::Allow, &[]).unwrap());
+    assert_eq!(unexpected_first.result.unwrap_err().kind(), BtErrorKind::Protocol);
+    assert_eq!(unexpected_first.outbound[0].kind, WireKind::Abort);
+    assert!(fs::read_dir(&cache).unwrap().next().is_none());
+}
+
+#[test]
+fn abort_business_errors_keep_connection_synchronized() {
+    let dir = TestDir::new("abort-error");
+    let cache = dir.cache();
+    let st = settings(1, 1);
+    let text = Content::Text("abc".into());
+    let run = run_send(
+        &st,
+        encode_all(&[(WireKind::Allow, Vec::new()), (WireKind::Abort, vec![ABORT_ERROR])]),
+        Some(&text),
+    );
+    assert!(run.result.is_ok());
+    let kinds: Vec<WireKind> = run.outbound.iter().map(|frame| frame.kind).collect();
+    assert_eq!(kinds, vec![WireKind::Offer, WireKind::Data, WireKind::End]);
+    assert_eq!(error_texts(&run.events), vec!["对端中止传输"]);
+    assert!(!completed(&run.events, true));
+
+    let inbound = encode_all(&[
+        (WireKind::Offer, offer_payload(0, 2, 0)),
+        (WireKind::Data, b"ab".to_vec()),
+        (WireKind::Abort, vec![ABORT_ERROR]),
+    ]);
+    let run = run_receive(&st, &cache, inbound);
+    assert!(run.result.is_ok());
+    assert!(run.applied.is_empty());
+    assert_eq!(
+        run.outbound,
+        vec![WireFrame {
+            kind: WireKind::Allow,
+            payload: Vec::new()
+        }]
+    );
+    assert_eq!(error_texts(&run.events), vec!["对端中止传输"]);
+}
+
+#[test]
+fn duplex_truncation_returns_err_and_cleans_cache() {
+    let dir = TestDir::new("duplex-trunc");
+    let cache = dir.cache();
+    fs::write(cache.join("keep.txt"), b"old").unwrap();
+    let st = settings(1, 1);
+    let (mut sender_stream, mut peer_stream) = pipe_pair();
+    let sender_result = thread::scope(|scope| {
+        let peer_handle = scope.spawn(move || {
+            let offer = read_frame(&mut peer_stream, &|| true).unwrap();
+            assert_eq!(offer.kind, WireKind::Offer);
+            peer_stream.close_stream().unwrap();
+        });
+        let active = || true;
+        let noop = |_: ShareEvent| {};
+        let transfer = Transfer {
+            settings: &st,
+            cache: &cache,
+            active: &active,
+            emit: &noop,
+        };
+        let result = transfer.send(&mut sender_stream, Some(&Content::Text("body".into())), &|| true);
+        peer_handle.join().unwrap();
+        result
+    });
+    assert!(sender_result.is_err());
+    assert_eq!(fs::read_dir(&cache).unwrap().count(), 1);
+
+    let (mut receiver_stream, mut peer_stream) = pipe_pair();
+    let applied = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let cache_ref: &Path = &cache;
+    let receive_result = thread::scope(|scope| {
+        let peer_handle = scope.spawn(move || {
+            peer_stream
+                .write_all(&encode_frame(WireKind::Offer, &offer_payload(1, 4, 1)).unwrap())
+                .unwrap();
+            let allow = read_frame(&mut peer_stream, &|| true).unwrap();
+            assert_eq!(allow.kind, WireKind::Allow);
+            peer_stream
+                .write_all(&encode_frame(WireKind::Manifest, &manifest_payload(&[(b"a.bin", 4)])).unwrap())
+                .unwrap();
+            let confirmed = read_frame(&mut peer_stream, &|| true).unwrap();
+            assert_eq!(confirmed.kind, WireKind::ManifestOk);
+            peer_stream
+                .write_all(&encode_frame(WireKind::Data, &[1, 2]).unwrap())
+                .unwrap();
+            peer_stream.close_stream().unwrap();
+        });
+        let sink = events.clone();
+        let emit = move |event: ShareEvent| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(event);
+            }
+        };
+        let active = || true;
+        let transfer = Transfer {
+            settings: &st,
+            cache: cache_ref,
+            active: &active,
+            emit: &emit,
+        };
+        let mut apply = |content: Content| {
+            if let Ok(mut list) = applied.lock() {
+                list.push(content);
+            }
+            Ok(())
+        };
+        let result = transfer.receive(&mut receiver_stream, &mut apply);
+        peer_handle.join().unwrap();
+        result
+    });
+    assert!(receive_result.is_err());
+    assert!(applied.lock().unwrap().is_empty());
+    assert_eq!(fs::read_dir(&cache).unwrap().count(), 1);
+    assert_eq!(fs::read(cache.join("keep.txt")).unwrap(), b"old");
+    assert!(clip_dirs(&cache).is_empty());
+}
+
+#[test]
+fn authorization_is_rechecked_before_offer_after_allow_and_after_manifest_ok() {
+    let st = settings(1, 1);
+    let none_calls = AtomicUsize::new(0);
+    let run = run_send_authorized(&st, Vec::new(), None, || {
+        none_calls.fetch_add(1, Ordering::SeqCst);
+        false
+    });
+    assert!(run.result.is_ok());
+    assert_eq!(
+        run.outbound,
+        vec![WireFrame {
+            kind: WireKind::Empty,
+            payload: Vec::new()
+        }]
+    );
+    assert_eq!(none_calls.load(Ordering::SeqCst), 0);
+
+    let item = Content::Text("secret-body".into());
+    let calls = AtomicUsize::new(0);
+    let authorized = || {
+        calls.fetch_add(1, Ordering::SeqCst);
+        false
+    };
+    let run = run_send_authorized(&st, Vec::new(), Some(&item), authorized);
+    assert_eq!(run.result.unwrap_err().kind(), BtErrorKind::Canceled);
+    assert_eq!(
+        run.outbound,
+        vec![WireFrame {
+            kind: WireKind::Abort,
+            payload: vec![ABORT_CANCELED]
+        }]
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(run.events.is_empty());
+
+    let calls = AtomicUsize::new(0);
+    let authorized = || calls.fetch_add(1, Ordering::SeqCst) == 0;
+    let run = run_send_authorized(
+        &st,
+        encode_frame(WireKind::Allow, &[]).unwrap(),
+        Some(&item),
+        authorized,
+    );
+    assert_eq!(run.result.unwrap_err().kind(), BtErrorKind::Canceled);
+    let kinds: Vec<WireKind> = run.outbound.iter().map(|frame| frame.kind).collect();
+    assert_eq!(kinds, vec![WireKind::Offer, WireKind::Abort]);
+    assert_eq!(run.outbound[1].payload, vec![ABORT_CANCELED]);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(run.events.is_empty());
+
+    let dir = TestDir::new("auth");
+    let source_dir = dir.source_dir();
+    let file_item = Content::Files(vec![write_source(&source_dir.join("note.txt"), b"data")]);
+    let calls = AtomicUsize::new(0);
+    let authorized = || calls.fetch_add(1, Ordering::SeqCst) == 0;
+    let run = run_send_authorized(
+        &st,
+        encode_frame(WireKind::Allow, &[]).unwrap(),
+        Some(&file_item),
+        authorized,
+    );
+    assert_eq!(run.result.unwrap_err().kind(), BtErrorKind::Canceled);
+    let kinds: Vec<WireKind> = run.outbound.iter().map(|frame| frame.kind).collect();
+    assert_eq!(kinds, vec![WireKind::Offer, WireKind::Abort]);
+    assert_eq!(run.outbound[1].payload, vec![ABORT_CANCELED]);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(run.events.is_empty());
+
+    let calls = AtomicUsize::new(0);
+    let authorized = || calls.fetch_add(1, Ordering::SeqCst) < 2;
+    let inbound = encode_all(&[(WireKind::Allow, Vec::new()), (WireKind::ManifestOk, Vec::new())]);
+    let run = run_send_authorized(&st, inbound, Some(&file_item), authorized);
+    assert_eq!(run.result.unwrap_err().kind(), BtErrorKind::Canceled);
+    let kinds: Vec<WireKind> = run.outbound.iter().map(|frame| frame.kind).collect();
+    assert_eq!(kinds, vec![WireKind::Offer, WireKind::Manifest, WireKind::Abort]);
+    assert_eq!(run.outbound[2].payload, vec![ABORT_CANCELED]);
+    assert!(run
+        .outbound
+        .iter()
+        .all(|frame| frame.kind != WireKind::Data && frame.kind != WireKind::End));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(run.events.is_empty());
+}

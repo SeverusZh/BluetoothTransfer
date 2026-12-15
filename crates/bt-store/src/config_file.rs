@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use bt_core::{BtError, Config, ProtectionLevel, TransferMode};
+use bt_core::{BtError, ClipboardSettings, Config, ProtectionLevel, TransferMode};
 use toml::{Table, Value};
 
 /// 读取配置；文件缺失时返回传入的默认值，字段缺失的项保持默认。
@@ -65,6 +65,28 @@ pub fn load_config(path: &Path, defaults: Config) -> Result<Config, BtError> {
 /// 落盘配置，只写与默认值不同的字段，便于人工审阅与迁移。
 pub fn save_config(path: &Path, config: &Config, defaults: &Config) -> Result<(), BtError> {
     let text = render_config(config, defaults);
+    write_config(path, &text)
+}
+
+pub fn load_clipboard(path: &Path) -> Result<ClipboardSettings, BtError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ClipboardSettings::default()),
+        Err(e) => return Err(e.into()),
+    };
+    let settings: ClipboardSettings =
+        toml::from_str(&text).map_err(|_| BtError::storage("共享剪贴板配置无效，请重新设置"))?;
+    settings.validate()?;
+    Ok(settings)
+}
+
+pub fn save_clipboard(path: &Path, settings: &ClipboardSettings) -> Result<(), BtError> {
+    settings.validate()?;
+    let text = toml::to_string(settings).map_err(|_| BtError::storage("无法保存共享剪贴板配置"))?;
+    write_config(path, &text)
+}
+
+fn write_config(path: &Path, text: &str) -> Result<(), BtError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;

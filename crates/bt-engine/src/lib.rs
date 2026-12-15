@@ -4,6 +4,7 @@
 
 pub mod cancel;
 pub mod client;
+pub mod clipboard;
 pub mod detect;
 pub mod journal;
 pub mod md5;
