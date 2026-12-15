@@ -201,7 +201,12 @@ fn batch_zip_enqueues_single_produced_item_and_tracks_payload() {
     assert_eq!(jobs.len(), 1, "批量 zip 必须只产生一个任务");
     let job = jobs[0].clone();
     assert!(job.item.produced, "自产 zip 必须标记 produced");
-    assert_eq!(job.item.display_name, "待发送内容.zip");
+    assert!(
+        job.item.display_name.starts_with("待发送内容-") && job.item.display_name.ends_with(".zip"),
+        "默认文件名应带时间戳：{}",
+        job.item.display_name
+    );
+    assert_ne!(job.item.display_name, "待发送内容.zip");
     let bt_core::SendSource::File(payload) = &job.item.source else {
         panic!("批量 zip 任务应携带文件来源");
     };
@@ -233,6 +238,165 @@ fn batch_zip_enqueues_single_produced_item_and_tracks_payload() {
         "批量 zip 任务未进入取消终态",
     );
     state.poll();
+    state.backend().shutdown();
+    drop(state);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn custom_batch_zip_name_is_used_for_all_listed_files() {
+    let root = temp_root("custom-batch-zip");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let paths = AppPaths::under(&root);
+    paths.create_dirs().unwrap();
+    let inputs = root.join("inputs");
+    std::fs::create_dir_all(&inputs).unwrap();
+    std::fs::write(inputs.join("first.txt"), b"first").unwrap();
+    std::fs::write(inputs.join("second.txt"), b"second").unwrap();
+
+    let transport = Arc::new(MockTransport::new(Vec::new()));
+    let backend: SharedBackend = Arc::new(
+        bt_app::RealBackend::open_with_transport_options(paths.clone(), Some(transport.clone()), false).unwrap(),
+    );
+    let config = backend.config();
+    let mut state = UiState::new(
+        backend.clone(),
+        Some(root.clone()),
+        Some(paths.clone()),
+        config,
+        bt_platform::SendRequest::default(),
+    );
+    state.add_files(vec![inputs.join("first.txt"), inputs.join("second.txt")]);
+    state.send.selected_device = Some(bt_core::DeviceId::parse("AA:BB:CC:00:00:32").unwrap());
+    state.send.batch_zip_name = "  项目交付  ".to_string();
+
+    let gate = transport.gate_next_connect();
+    state.send_pending_as_zip();
+    wait_until(
+        || {
+            state.poll();
+            !state.send.busy
+        },
+        "自定义名称批量打包未结束",
+    );
+    state.poll();
+
+    let jobs = backend.jobs();
+    assert_eq!(jobs.len(), 1, "自定义名称批量 zip 应只产生一个任务");
+    let job = jobs[0].clone();
+    assert_eq!(job.item.display_name, "项目交付.zip");
+    let bt_core::SendSource::File(payload) = &job.item.source else {
+        panic!("批量 zip 任务应携带文件来源");
+    };
+    assert_eq!(
+        zip_entry_names(&std::fs::read(payload).unwrap()),
+        vec!["first.txt", "second.txt"],
+        "自定义压缩包名不得改变待发送列表的归档内容"
+    );
+    assert!(state.send.items.is_empty(), "入队后待发送列表应清空");
+    assert!(state.send.batch_zip_name.is_empty(), "成功后应恢复默认名称输入");
+
+    state.cancel_job(job.id);
+    gate.release();
+    wait_until(
+        || {
+            state.poll();
+            backend
+                .jobs()
+                .iter()
+                .any(|snapshot| snapshot.id == job.id && snapshot.state == JobState::Canceled)
+        },
+        "自定义名称批量 zip 任务未进入取消终态",
+    );
+    state.poll();
+    state.backend().shutdown();
+    drop(state);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn real_backend_preserves_zip_suffix_for_reserved_and_existing_extension_names() {
+    let root = temp_root("reserved-batch-zip");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let paths = AppPaths::under(&root);
+    paths.create_dirs().unwrap();
+    let inputs = root.join("inputs");
+    std::fs::create_dir_all(&inputs).unwrap();
+    let first = inputs.join("first.txt");
+    let second = inputs.join("second.txt");
+    std::fs::write(&first, b"first").unwrap();
+    std::fs::write(&second, b"second").unwrap();
+
+    let transport = Arc::new(MockTransport::new(Vec::new()));
+    let backend: SharedBackend = Arc::new(
+        bt_app::RealBackend::open_with_transport_options(paths.clone(), Some(transport.clone()), false).unwrap(),
+    );
+    let config = backend.config();
+    let mut state = UiState::new(
+        backend.clone(),
+        Some(root.clone()),
+        Some(paths.clone()),
+        config,
+        bt_platform::SendRequest::default(),
+    );
+    let device = bt_core::DeviceId::parse("AA:BB:CC:00:00:33").unwrap();
+
+    for (input, expected) in [
+        ("CON.zip", "CON_.zip"),
+        ("COM1.report", "COM1_.report.zip"),
+        ("FOO.ZIP", "FOO.zip"),
+    ] {
+        state.add_files(vec![first.clone(), second.clone()]);
+        state.send.selected_device = Some(device);
+        state.send.batch_zip_name = input.to_string();
+        let existing: Vec<_> = backend.jobs().into_iter().map(|job| job.id).collect();
+        let gate = transport.gate_next_connect();
+        state.send_pending_as_zip();
+        wait_until(
+            || {
+                state.poll();
+                !state.send.busy
+            },
+            "保留名称批量打包未结束",
+        );
+        state.poll();
+
+        let jobs = backend.jobs();
+        let job = jobs
+            .iter()
+            .find(|job| !existing.contains(&job.id))
+            .cloned()
+            .unwrap_or_else(|| panic!("输入 {input} 后未产生新任务"));
+        assert_eq!(job.item.display_name, expected, "输入 {input}");
+        assert!(job.item.display_name.ends_with(".zip"), "{}", job.item.display_name);
+        assert!(job.item.produced, "{}", job.item.display_name);
+        let bt_core::SendSource::File(payload) = &job.item.source else {
+            panic!("批量 zip 任务应携带文件来源");
+        };
+        assert_eq!(
+            zip_entry_names(&std::fs::read(payload).unwrap()),
+            vec!["first.txt", "second.txt"],
+            "输入 {input} 时归档内容应完整"
+        );
+        assert!(state.send.batch_zip_name.is_empty(), "输入 {input} 成功后应清空");
+
+        state.cancel_job(job.id);
+        gate.release();
+        wait_until(
+            || {
+                state.poll();
+                backend
+                    .jobs()
+                    .iter()
+                    .any(|snapshot| snapshot.id == job.id && snapshot.state == JobState::Canceled)
+            },
+            "保留名称批量 zip 任务未进入取消终态",
+        );
+        state.poll();
+    }
+
     state.backend().shutdown();
     drop(state);
     let _ = std::fs::remove_dir_all(&root);

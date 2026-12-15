@@ -506,6 +506,9 @@ mod tests {
         assert_eq!(no_device.text, "发送待发送项");
         assert!(!no_device.enabled, "未选设备时发送按钮应禁用");
         assert!(no_device.primary, "发送按钮应为主按钮");
+        let empty_name = control_state(&ctx, "send-batch-zip-name").expect("发送页应渲染压缩包名输入框");
+        assert_eq!(empty_name.text, "");
+        assert!(empty_name.enabled, "压缩包名输入不应依赖设备或发送列表");
 
         let device = state.devices.first().map(|device| device.id);
         state.send.selected_device = device;
@@ -529,6 +532,11 @@ mod tests {
         let batch = control_state(&ctx, "send-batch-zip").expect("发送页应渲染批量打包按钮");
         assert!(!batch.primary, "批量打包按钮应保持次要样式");
         assert!(batch.enabled, "有内容时批量打包按钮应可用");
+        state.send.batch_zip_name = "交付材料".to_string();
+        time = settle(&ctx, &mut state, Page::Send, time);
+        let custom_name = control_state(&ctx, "send-batch-zip-name").expect("发送页应渲染压缩包名输入框");
+        assert_eq!(custom_name.text, "交付材料", "输入框应显示用户输入的压缩包名");
+        assert!(custom_name.enabled, "未打包时压缩包名输入应可用");
 
         state.send.busy = true;
         time = settle(&ctx, &mut state, Page::Send, time);
@@ -543,6 +551,12 @@ mod tests {
                 .expect("发送页应渲染批量打包按钮")
                 .enabled,
             "打包期间批量打包按钮应禁用"
+        );
+        assert!(
+            !control_state(&ctx, "send-batch-zip-name")
+                .expect("发送页应渲染压缩包名输入框")
+                .enabled,
+            "打包期间压缩包名输入应禁用"
         );
         let _ = time;
     }
@@ -603,6 +617,7 @@ mod tests {
             "send-choose-files",
             "send-choose-folder",
             "send-clipboard-content",
+            "send-batch-zip-name",
         ] {
             assert!(
                 control_state(&ctx, key).is_some_and(|control| control.enabled),
@@ -618,6 +633,7 @@ mod tests {
             "send-choose-files",
             "send-choose-folder",
             "send-clipboard-content",
+            "send-batch-zip-name",
         ] {
             assert!(
                 control_state(&ctx, key).is_some_and(|control| !control.enabled),

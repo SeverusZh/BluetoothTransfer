@@ -631,6 +631,7 @@ impl UiState {
         };
         let channel = self.send.channel.channel();
         let count = items.len();
+        let archive_name = resolved_batch_zip_name(&self.send.batch_zip_name);
         let snapshot = items.clone();
         let warnings = self.send.warnings.clone();
         let backend = self.backend.clone();
@@ -638,7 +639,7 @@ impl UiState {
         self.spawn_task(move || {
             let mut archive = None;
             let result = (|| -> Result<(Vec<bt_api::JobId>, PathBuf), BtError> {
-                let packed = bt_app::pack_zip_send_items_in(&paths, &items, "待发送内容.zip")?;
+                let packed = bt_app::pack_zip_send_items_in(&paths, &items, &archive_name)?;
                 archive = Some(packed.path.clone());
                 let size = std::fs::metadata(&packed.path)
                     .map_err(|error| BtError::storage(format!("读取 zip 失败：{error}")))?
@@ -670,6 +671,7 @@ impl UiState {
                             }
                         }
                         state.discard_sent_snapshot(&snapshot, &warnings);
+                        state.send.batch_zip_name.clear();
                         state.succeed(format!("已打包 {count} 项为 zip 并加入队列"));
                     }
                     Err(error) => state.fail(error),
@@ -1337,6 +1339,19 @@ pub(super) fn is_own_temp_file(path: &std::path::Path) -> bool {
     path.starts_with(&dir) && path.is_file()
 }
 
+fn default_batch_zip_name() -> String {
+    format!("待发送内容-{}.zip", now_stamp())
+}
+
+fn resolved_batch_zip_name(input: &str) -> String {
+    let input = input.trim();
+    if input.is_empty() {
+        default_batch_zip_name()
+    } else {
+        input.to_string()
+    }
+}
+
 fn now_stamp() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1774,6 +1789,29 @@ mod tests {
     }
 
     #[test]
+    fn batch_zip_default_name_uses_unique_timestamps() {
+        let first = resolved_batch_zip_name("   ");
+        let second = resolved_batch_zip_name("");
+
+        assert!(first.starts_with("待发送内容-"), "{first}");
+        assert!(first.ends_with(".zip"), "{first}");
+        assert_ne!(first, "待发送内容.zip");
+        let stem = first
+            .strip_prefix("待发送内容-")
+            .and_then(|name| name.strip_suffix(".zip"))
+            .expect("默认名应包含时间戳部分");
+        assert!(!stem.is_empty(), "{first}");
+        assert!(stem.chars().all(|ch| ch.is_ascii_digit() || ch == '-'), "{stem}");
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn batch_zip_custom_name_is_trimmed_and_keeps_user_suffix() {
+        assert_eq!(resolved_batch_zip_name("  项目交付  "), "项目交付");
+        assert_eq!(resolved_batch_zip_name("项目交付.zip"), "项目交付.zip");
+    }
+
+    #[test]
     fn batch_zip_rejects_empty_list() {
         let (mut state, backend) = headless_state();
         state.send.selected_device = Some(DeviceId::parse("AA:BB:CC:00:00:01").unwrap());
@@ -1860,6 +1898,7 @@ mod tests {
             .items
             .push(SendItem::from_source(SendSource::Folder(root.join("missing-folder"))));
         state.send.selected_device = Some(DeviceId::parse("AA:BB:CC:00:00:21").unwrap());
+        state.send.batch_zip_name = "失败后保留".to_string();
         let before = state.send.items.len();
         state.send_pending_as_zip();
         assert!(state.send.busy, "打包期间应保持 busy");
@@ -1876,6 +1915,7 @@ mod tests {
         let notice = state.notice.as_ref().expect("必须给出失败提示");
         assert_eq!(notice.kind, crate::state::NoticeKind::Error);
         assert!(notice.text.contains("目录不存在"), "{}", notice.text);
+        assert_eq!(state.send.batch_zip_name, "失败后保留", "打包失败后应保留用户输入");
         let pending = std::fs::read_dir(&paths.pending_dir).unwrap().count();
         assert_eq!(pending, 0, "失败路径不得残留 pending 产物");
         let _ = std::fs::remove_dir_all(&root);
@@ -1903,6 +1943,7 @@ mod tests {
         );
         state.add_files(vec![first]);
         state.send.selected_device = Some(DeviceId::parse("AA:BB:CC:00:00:01").unwrap());
+        state.send.batch_zip_name = "  交付材料  ".to_string();
         state.send.warnings.push("打包前的警告".to_string());
 
         state.send_pending_as_zip();
@@ -1931,9 +1972,60 @@ mod tests {
             "只清理打包前的警告，打包期间新产生的警告保留"
         );
         assert_eq!(backend.jobs().len(), 1, "打包应入队一个任务");
+        assert_eq!(backend.jobs()[0].item.display_name, "交付材料.zip");
+        assert!(state.send.batch_zip_name.is_empty(), "成功后应清空自定义名称");
         let notice = state.notice.as_ref().expect("应有成功提示");
         assert_eq!(notice.kind, crate::state::NoticeKind::Info);
         assert!(notice.text.contains("已打包 1 项"), "{}", notice.text);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_zip_uses_timestamped_default_name_when_input_is_empty() {
+        let root = temp_root("batch-default-name");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = bt_app::AppPaths::under(&root);
+        paths.create_dirs().unwrap();
+        let first = root.join("first.txt");
+        let second = root.join("second.txt");
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&second, b"second").unwrap();
+        let backend: bt_api::SharedBackend = Arc::new(bt_app::mock_backend(&paths).unwrap());
+        let config = backend.config();
+        let mut state = UiState::new(
+            backend.clone(),
+            Some(root.clone()),
+            Some(paths.clone()),
+            config,
+            bt_platform::SendRequest::default(),
+        );
+        state.add_files(vec![first, second]);
+        state.send.selected_device = Some(DeviceId::parse("AA:BB:CC:00:00:01").unwrap());
+        state.send.batch_zip_name = "   ".to_string();
+
+        state.send_pending_as_zip();
+        wait_until(
+            || {
+                state.poll();
+                !state.send.busy
+            },
+            "批量打包未结束",
+        );
+        state.poll();
+
+        let jobs = backend.jobs();
+        assert_eq!(jobs.len(), 1, "批量打包应入队一个任务");
+        let name = &jobs[0].item.display_name;
+        assert!(name.starts_with("待发送内容-"), "{name}");
+        assert!(name.ends_with(".zip"), "{name}");
+        let stem = name
+            .strip_prefix("待发送内容-")
+            .and_then(|name| name.strip_suffix(".zip"))
+            .expect("默认名应包含时间戳部分");
+        assert!(!stem.is_empty(), "{name}");
+        assert!(stem.chars().all(|ch| ch.is_ascii_digit() || ch == '-'), "{stem}");
+        assert!(state.send.batch_zip_name.is_empty(), "成功后应恢复默认名称输入");
         let _ = std::fs::remove_dir_all(&root);
     }
 

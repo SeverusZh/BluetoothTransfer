@@ -136,10 +136,32 @@ pub fn show(state: &mut UiState, ui: &mut egui::Ui) {
         let batch = ui.add_enabled(batch_enabled, egui::Button::new("打包为 zip 发送"));
         record_control(ui.ctx(), "send-batch-zip", "打包为 zip 发送", batch_enabled);
         if batch
-            .on_hover_text("把当前列表全部内容打成一个 zip；与单文件 zip 选项并存时优先生效")
+            .on_hover_text(
+                "把当前列表全部内容打成一个 zip；压缩包名取右侧输入框，留空时自动生成带时间戳的名称；与单文件 zip 选项并存时优先生效",
+            )
             .clicked()
         {
             state.send_pending_as_zip();
+        }
+        let name_enabled = !busy;
+        let name_response = ui.add_enabled(
+            name_enabled,
+            egui::TextEdit::singleline(&mut state.send.batch_zip_name)
+                .desired_width(220.0)
+                .hint_text("压缩包名（默认带时间戳）"),
+        );
+        record_control(
+            ui.ctx(),
+            "send-batch-zip-name",
+            &state.send.batch_zip_name,
+            name_enabled,
+        );
+        if name_enabled {
+            name_response.on_hover_text(
+                "用于打包发送整个列表；留空时自动使用“待发送内容-时间戳.zip”；.zip 后缀自动补齐，非法字符会清洗，超长名称会截断",
+            );
+        } else {
+            name_response.on_disabled_hover_text("打包期间不能修改压缩包名；打包结束后再编辑");
         }
         if state.send.busy {
             ui.spinner();
