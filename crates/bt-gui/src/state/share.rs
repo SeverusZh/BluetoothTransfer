@@ -201,6 +201,10 @@ pub struct SharePage {
     pub log: ShareLog,
     pub alert: Option<ShareAlert>,
     pub error: Option<String>,
+    pub connection_issue: Option<String>,
+    logged_connection_issue: Option<String>,
+    waiting_logged: bool,
+    session_connected: bool,
 }
 
 impl SharePage {
@@ -214,6 +218,10 @@ impl SharePage {
             log: ShareLog::default(),
             alert: None,
             error,
+            connection_issue: None,
+            logged_connection_issue: None,
+            waiting_logged: false,
+            session_connected: false,
         }
     }
 
@@ -243,6 +251,12 @@ impl SharePage {
         self.saved.enabled
             && !self.sharing_active()
             && matches!(self.status, ShareStatus::Error | ShareStatus::Disconnected)
+    }
+
+    pub fn connection_issue_text(&self) -> Option<String> {
+        self.connection_issue
+            .as_ref()
+            .map(|reason| format!("{reason}，将自动重试"))
     }
 }
 
@@ -282,6 +296,10 @@ impl UiState {
         self.share.sharing = None;
         self.share.progress = None;
         self.share.alert = None;
+        self.share.connection_issue = None;
+        self.share.logged_connection_issue = None;
+        self.share.waiting_logged = false;
+        self.share.session_connected = false;
         let Some(paths) = self.app_paths.clone() else {
             let message = "无法确定应用数据目录，共享剪贴板未启动".to_string();
             self.share.status = ShareStatus::Error;
@@ -316,6 +334,10 @@ impl UiState {
         let had_session = self.share.sharing.take().is_some();
         self.share.progress = None;
         self.share.alert = None;
+        self.share.connection_issue = None;
+        self.share.logged_connection_issue = None;
+        self.share.waiting_logged = false;
+        self.share.session_connected = false;
         if !self.share.saved.enabled {
             self.share.status = ShareStatus::Disabled;
             if previous.enabled || had_session {
@@ -361,12 +383,23 @@ impl UiState {
         if closed {
             self.share.sharing = None;
             self.share.progress = None;
+            self.share.connection_issue = None;
+            self.share.logged_connection_issue = None;
+            self.share.waiting_logged = false;
             if self.share.saved.enabled && self.share.status != ShareStatus::Error {
-                self.share.status = ShareStatus::Disconnected;
-                self.share
-                    .log
-                    .push(ShareLogLevel::Info, "共享剪贴板服务已停止；重新保存设置可再次启动");
+                if self.share.session_connected {
+                    self.share.status = ShareStatus::Disconnected;
+                    self.share
+                        .log
+                        .push(ShareLogLevel::Info, "共享剪贴板服务已停止；重新保存设置可再次启动");
+                } else {
+                    let message = "共享剪贴板服务已停止；请点击“重试保存”重新启动".to_string();
+                    self.share.status = ShareStatus::Error;
+                    self.share.error = Some(message.clone());
+                    self.share.log.push(ShareLogLevel::Error, message);
+                }
             }
+            self.share.session_connected = false;
         }
     }
 
@@ -375,14 +408,34 @@ impl UiState {
             ShareEvent::Waiting => {
                 self.share.status = ShareStatus::Waiting;
                 self.share.progress = None;
-                self.share.log.push(ShareLogLevel::Info, "等待对方在线并互选");
+                self.share.connection_issue = None;
+                self.share.logged_connection_issue = None;
+                if !self.share.waiting_logged {
+                    self.share.log.push(ShareLogLevel::Info, "等待对方在线并互选");
+                    self.share.waiting_logged = true;
+                }
             }
             ShareEvent::Connected => {
                 self.share.status = ShareStatus::Connected;
                 self.share.error = None;
+                self.share.connection_issue = None;
+                self.share.logged_connection_issue = None;
+                self.share.waiting_logged = false;
+                self.share.session_connected = true;
                 self.share
                     .log
                     .push(ShareLogLevel::Info, "对方已在线并互选，仅同步之后的新复制内容");
+            }
+            ShareEvent::ConnectionIssue(message) => {
+                if self.share.status != ShareStatus::Connected {
+                    self.share.status = ShareStatus::Waiting;
+                    self.share.progress = None;
+                    self.share.connection_issue = Some(message.clone());
+                }
+                if self.share.logged_connection_issue.as_deref() != Some(message.as_str()) {
+                    self.share.logged_connection_issue = Some(message.clone());
+                    self.share.log.push(ShareLogLevel::Error, message);
+                }
             }
             ShareEvent::Progress {
                 sending,
@@ -419,6 +472,10 @@ impl UiState {
                 self.share.progress = None;
                 self.share.status = ShareStatus::Connected;
                 self.share.error = None;
+                self.share.connection_issue = None;
+                self.share.logged_connection_issue = None;
+                self.share.waiting_logged = false;
+                self.share.session_connected = true;
                 self.share.log.push(
                     ShareLogLevel::Success,
                     format!(
@@ -438,6 +495,9 @@ impl UiState {
             ShareEvent::Disconnected => {
                 self.share.progress = None;
                 self.share.status = ShareStatus::Disconnected;
+                self.share.connection_issue = None;
+                self.share.logged_connection_issue = None;
+                self.share.waiting_logged = false;
                 self.share
                     .log
                     .push(ShareLogLevel::Info, "连接已断开；重新上线后只同步之后的新复制内容");
@@ -491,6 +551,10 @@ impl UiState {
         let had_session = self.share.sharing.take().is_some();
         self.share.progress = None;
         self.share.alert = None;
+        self.share.connection_issue = None;
+        self.share.logged_connection_issue = None;
+        self.share.waiting_logged = false;
+        self.share.session_connected = false;
         self.share.status = ShareStatus::Disabled;
         if had_session {
             self.share.log.push(ShareLogLevel::Info, "已按关闭意图停用本次共享");
@@ -514,6 +578,8 @@ impl UiState {
 
     pub fn clear_share_log(&mut self) {
         self.share.log.clear();
+        self.share.logged_connection_issue = None;
+        self.share.waiting_logged = false;
     }
 }
 

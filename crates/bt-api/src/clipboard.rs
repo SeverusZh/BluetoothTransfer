@@ -68,5 +68,6 @@ pub enum ShareEvent {
         size: u64,
     },
     Error(String),
+    ConnectionIssue(String),
     Disconnected,
 }

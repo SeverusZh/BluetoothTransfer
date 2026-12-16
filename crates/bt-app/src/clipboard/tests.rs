@@ -1,13 +1,15 @@
 use std::fs;
 use std::io::{Read, Write};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::Instant;
 
 use bt_api::clipboard::{Content, Kind};
 use bt_transport::mock::{pipe_pair, MockStream, MockTransport, PipeStream};
-use bt_transport::DiscoveredDevice;
+use bt_transport::{
+    AcceptHandler, DiscoveredDevice, Discovery, Pairing, PromptHandler, RfcommConnector, RfcommService, TransportResult,
+};
 
 use super::*;
 
@@ -42,6 +44,7 @@ struct Desktop {
     revision: AtomicU64,
     writes: AtomicU64,
     reads: AtomicU64,
+    read_error: Mutex<Option<BtError>>,
 }
 
 impl Desktop {
@@ -54,6 +57,12 @@ impl Desktop {
     fn text(&self, text: &str) {
         self.copy(Content::Text(text.into()));
     }
+
+    fn fail_reads(&self, error: BtError) {
+        if let Ok(mut slot) = self.read_error.lock() {
+            *slot = Some(error);
+        }
+    }
 }
 
 impl Clipboard for Desktop {
@@ -63,6 +72,9 @@ impl Clipboard for Desktop {
 
     fn read(&self) -> Result<Option<Content>, BtError> {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        if let Some(error) = self.read_error.lock().ok().and_then(|slot| slot.clone()) {
+            return Err(error);
+        }
         Ok(self.value.lock().unwrap().clone())
     }
 
@@ -70,6 +82,18 @@ impl Clipboard for Desktop {
         self.copy(content);
         self.writes.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+}
+
+struct NoRevision(Arc<Desktop>);
+
+impl Clipboard for NoRevision {
+    fn read(&self) -> Result<Option<Content>, BtError> {
+        self.0.read()
+    }
+
+    fn write(&self, content: Content) -> Result<(), BtError> {
+        self.0.write(content)
     }
 }
 
@@ -116,7 +140,7 @@ fn transport(peer: DeviceId) -> MockTransport {
     }])
 }
 
-fn endpoint(peer: DeviceId, board: Arc<Desktop>, root: &Scratch) -> (Worker, Sharing) {
+fn endpoint(peer: DeviceId, board: Arc<dyn Clipboard>, root: &Scratch) -> (Worker, Sharing) {
     let (events, rx) = bounded(128);
     let (wake, stop) = bounded(1);
     let active = Arc::new(AtomicBool::new(true));
@@ -151,6 +175,41 @@ fn wait(share: &Sharing, accept: impl Fn(&ShareEvent) -> bool) -> ShareEvent {
         if accept(&event) {
             return event;
         }
+    }
+}
+
+fn wait_any(share: &Sharing, accept: impl Fn(&ShareEvent) -> bool) -> ShareEvent {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let event = share.events.recv_deadline(deadline).expect("没有收到预期的共享事件");
+        if accept(&event) {
+            return event;
+        }
+    }
+}
+
+fn issue_of(share: &Sharing) -> String {
+    match share
+        .events
+        .recv_timeout(Duration::from_secs(2))
+        .expect("未收到连接问题事件")
+    {
+        ShareEvent::ConnectionIssue(reason) => reason,
+        other => panic!("应为 ConnectionIssue，实际 {other:?}"),
+    }
+}
+
+fn assert_no_event(share: &Sharing) {
+    if let Some(event) = share.events.try_iter().next() {
+        panic!("意外事件：{event:?}");
+    }
+}
+
+fn wait_listening(transport: &MockTransport) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !transport.is_listening() {
+        assert!(Instant::now() < deadline, "监听未启动");
+        thread::yield_now();
     }
 }
 
@@ -308,7 +367,6 @@ fn expired_cache_preserves_current_selection_and_unrelated_directories() {
 
 #[test]
 fn listener_ignores_others_and_rebaselines_on_the_next_connection() {
-    use bt_transport::RfcommService;
     let root = Scratch::new();
     let board = Arc::new(Desktop::default());
     let (worker, share) = endpoint(A, board.clone(), &root);
@@ -414,5 +472,420 @@ fn sender_checks_pairing_again_after_remote_accepts() {
         let mut response = vec![];
         peer.read_to_end(&mut response).unwrap();
         assert_eq!(response, [8, 0, 0, 0, 0x43, 1, 11, 1]);
+    });
+}
+
+fn expect_issue(share: &Sharing, parts: &[&str]) -> String {
+    let issue = issue_of(share);
+    for part in parts {
+        assert!(issue.contains(part), "{issue} 缺少 {part}");
+    }
+    assert_no_event(share);
+    issue
+}
+
+#[derive(Default)]
+struct Probe {
+    local: Option<DeviceId>,
+    paired: bool,
+    listening: AtomicBool,
+    attempts: AtomicUsize,
+    connect_error: Option<BtError>,
+    // 持有接受回调以保持其事件通道存活。
+    handler: Mutex<Option<AcceptHandler>>,
+}
+
+impl Discovery for Probe {
+    fn start_scan(&self, _: Option<Duration>) -> TransportResult<()> {
+        Ok(())
+    }
+
+    fn cancel_scan(&self) -> TransportResult<()> {
+        Ok(())
+    }
+
+    fn devices(&self) -> Vec<DiscoveredDevice> {
+        Vec::new()
+    }
+
+    fn local_address(&self) -> Option<DeviceId> {
+        self.local
+    }
+
+    fn is_paired(&self, _: &DeviceId) -> bool {
+        self.paired
+    }
+}
+
+impl Pairing for Probe {
+    fn pair(&self, _: &DeviceId) -> TransportResult<()> {
+        Err(BtError::unsupported("测试"))
+    }
+
+    fn answer(&self, _: bool) -> TransportResult<()> {
+        Ok(())
+    }
+
+    fn unpair(&self, _: &DeviceId) -> TransportResult<()> {
+        Ok(())
+    }
+
+    fn set_prompt_handler(&self, _: Option<PromptHandler>) {}
+}
+
+impl RfcommConnector for Probe {
+    fn connect_channel(&self, _: &DeviceId, _: u8) -> TransportResult<Box<dyn TransportStream>> {
+        Err(BtError::unsupported("测试"))
+    }
+
+    fn connect_service(&self, _: &DeviceId, _: &str) -> TransportResult<Box<dyn TransportStream>> {
+        Err(self.connect_error.clone().unwrap_or_else(|| BtError::not_found("测试")))
+    }
+
+    fn find_service(&self, _: &DeviceId, _: &str) -> TransportResult<Option<u8>> {
+        Ok(None)
+    }
+}
+
+impl RfcommService for Probe {
+    fn start(&self, _: &str, _: AcceptHandler) -> TransportResult<u8> {
+        Err(BtError::unsupported("测试"))
+    }
+
+    fn start_with_diagnostics(
+        &self,
+        _: &str,
+        handler: AcceptHandler,
+        on_error: Arc<dyn Fn(BtError) + Send + Sync>,
+    ) -> TransportResult<u8> {
+        if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(BtError::timeout("首次监听失败"));
+        }
+        self.listening.store(true, Ordering::SeqCst);
+        if let Ok(mut slot) = self.handler.lock() {
+            *slot = Some(handler);
+        }
+        on_error(BtError::permission(
+            "WinRT 剪贴板接受失败：身份无法确认（HRESULT 0x80070005）",
+        ));
+        Ok(3)
+    }
+
+    fn stop(&self) -> TransportResult<()> {
+        self.listening.store(false, Ordering::SeqCst);
+        if let Ok(mut slot) = self.handler.lock() {
+            *slot = None;
+        }
+        Ok(())
+    }
+
+    fn is_listening(&self) -> bool {
+        self.listening.load(Ordering::SeqCst)
+    }
+
+    fn channel(&self) -> Option<u8> {
+        self.is_listening().then_some(3)
+    }
+}
+
+fn handshake_issue(
+    worker: &Worker,
+    share: &Sharing,
+    peer: DeviceId,
+    stream: MockStream,
+    initiator: bool,
+    step: &str,
+    reason: &str,
+) {
+    worker.handle(&transport(peer), Box::new(stream), initiator);
+    expect_issue(share, &[if initiator { "主动连接：" } else { "监听：" }, step, reason]);
+}
+
+#[test]
+fn handshake_failures_before_online_report_issues_without_disconnect() {
+    let root = Scratch::new();
+    let board = Arc::new(Desktop::default());
+    let (dialer, dialer_events) = endpoint(B, board.clone(), &root);
+    let (listener, listener_events) = endpoint(A, board.clone(), &root);
+
+    handshake_issue(
+        &dialer,
+        &dialer_events,
+        B,
+        MockStream::new(Some(B), Vec::new()),
+        true,
+        "等待握手应答失败",
+        "连接提前关闭",
+    );
+    let stalled = MockStream::new(Some(B), Vec::new());
+    stalled.set_stall(true);
+    handshake_issue(&dialer, &dialer_events, B, stalled, true, "等待握手应答失败", "超时");
+    handshake_issue(
+        &dialer,
+        &dialer_events,
+        B,
+        MockStream::new(Some(B), b"rejected".to_vec()),
+        true,
+        "等待握手应答失败",
+        "协议",
+    );
+    let mut closed = MockStream::new(Some(B), Vec::new());
+    closed.close_stream().unwrap();
+    handshake_issue(&dialer, &dialer_events, B, closed, true, "写握手请求失败", "连接被重置");
+
+    handshake_issue(
+        &listener,
+        &listener_events,
+        A,
+        MockStream::new(Some(A), Vec::new()),
+        false,
+        "等待握手请求失败",
+        "连接提前关闭",
+    );
+    let stalled = MockStream::new(Some(A), Vec::new());
+    stalled.set_stall(true);
+    handshake_issue(
+        &listener,
+        &listener_events,
+        A,
+        stalled,
+        false,
+        "等待握手请求失败",
+        "超时",
+    );
+    handshake_issue(
+        &listener,
+        &listener_events,
+        A,
+        MockStream::new(Some(A), b"BADPROTO".to_vec()),
+        false,
+        "等待握手请求失败",
+        "协议",
+    );
+    let mut closed = MockStream::new(Some(A), b"BTCLIP\x01?".to_vec());
+    closed.close_stream().unwrap();
+    handshake_issue(
+        &listener,
+        &listener_events,
+        A,
+        closed,
+        false,
+        "写握手应答失败",
+        "连接被重置",
+    );
+    assert_eq!(board.reads.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn pre_online_identity_pairing_and_baseline_failures_are_sanitized() {
+    let root = Scratch::new();
+    let board = Arc::new(Desktop::default());
+    let (worker, share) = endpoint(B, board.clone(), &root);
+    worker.handle(&transport(B), Box::new(MockStream::new(Some(THIRD), Vec::new())), true);
+    expect_issue(&share, &["主动连接：", "核对对端身份失败", "对端身份不匹配"]);
+    worker.handle(&transport(B), Box::new(MockStream::new(None, Vec::new())), true);
+    expect_issue(&share, &["主动连接：", "核对对端身份失败", "无法确认对端身份"]);
+    worker.handle(
+        &MockTransport::default(),
+        Box::new(MockStream::new(Some(B), Vec::new())),
+        true,
+    );
+    expect_issue(&share, &["主动连接：", "核对配对状态失败"]);
+    worker.handle(&transport(B), Box::new(MockStream::new(Some(THIRD), Vec::new())), false);
+    expect_issue(&share, &["监听：", "核对对端身份失败", "对端身份不匹配"]);
+
+    let plain = Arc::new(Desktop::default());
+    plain.fail_reads(BtError::new(
+        BtErrorKind::Io,
+        "读取失败 AA:BB:CC:DD:EE:FF /secret/clip.txt 0x80070490",
+    ));
+    let (worker, share) = endpoint(B, Arc::new(NoRevision(plain)), &root);
+    worker.handle(
+        &transport(B),
+        Box::new(MockStream::new(Some(B), b"BTCLIP\x01!".to_vec())),
+        true,
+    );
+    let issue = expect_issue(&share, &["主动连接：", "建立剪贴板基线失败", "无法读取剪贴板"]);
+    assert!(!issue.contains("AA:BB") && !issue.contains("secret") && !issue.contains("0x80070490"));
+}
+
+#[test]
+fn listener_rejects_unknown_peers_and_honors_stop() {
+    let root = Scratch::new();
+    let board = Arc::new(Desktop::default());
+    let (worker, share) = endpoint(A, board, &root);
+    let radio = transport(A);
+    radio.set_local_address(Some(B));
+    thread::scope(|scope| {
+        let worker_thread = scope.spawn(|| worker.serve(&radio).unwrap());
+        wait_listening(&radio);
+        assert_eq!(
+            share.events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            ShareEvent::Waiting
+        );
+        assert_eq!(radio.service_uuid().as_deref(), Some(CLIPBOARD_UUID));
+        assert!(radio.deliver(Box::new(MockStream::new(None, Vec::new()))));
+        expect_issue(
+            &share,
+            &["监听：", "核对对端身份失败", "无法确认对端身份", "已拒绝连接"],
+        );
+        let wrong = MockStream::new(Some(THIRD), Vec::new());
+        assert!(radio.deliver(Box::new(wrong.clone())));
+        expect_issue(&share, &["监听：", "对端身份不匹配", "已拒绝连接"]);
+        assert!(wrong.is_closed());
+
+        for _ in 0..128 {
+            worker.events.try_send(ShareEvent::Waiting).expect("填满事件通道");
+        }
+        assert!(radio.deliver(Box::new(MockStream::new(None, Vec::new()))));
+        while share.events.try_recv().is_ok() {}
+        let stopped = share.events.clone();
+        drop(share);
+        let _ = radio.deliver(Box::new(MockStream::new(None, Vec::new())));
+        worker_thread.join().unwrap();
+        assert!(stopped.try_iter().next().is_none(), "停止后不应再发事件");
+    });
+}
+
+#[test]
+fn winrt_errors_keep_code_without_exposing_raw_text() {
+    let error = BtError::new(
+        BtErrorKind::Io,
+        "WinRT 连接失败：服务枚举（RfcommDeviceServicesResult.GetAt，HRESULT 0x80070005）。",
+    );
+    let issue = session::error_issue(Role::Initiator, "查找或连接对端服务失败", &error);
+    assert!(issue.contains("查找或连接对端服务失败"));
+    assert!(issue.contains("服务枚举失败"));
+    assert!(issue.contains("0x80070005"));
+    assert!(!issue.contains("RfcommDeviceServicesResult"));
+    let path = BtError::new(BtErrorKind::Io, "读取失败 AA:BB:CC:DD:EE:FF /secret 0x80070490");
+    assert!(!session::error_issue(Role::Initiator, "查找或连接对端服务失败", &path).contains("0x80070490"));
+    let protection = BtError::permission("剪贴板通道未能建立认证加密连接（实际保护级别 明文）");
+    let issue = session::error_issue(Role::Initiator, "查找或连接对端服务失败", &protection);
+    assert!(issue.contains("认证加密"));
+    assert!(!issue.contains("权限不足"));
+    let pairing = BtError::permission("剪贴板通道要求设备已在系统中配对");
+    assert!(session::error_issue(Role::Initiator, "查找或连接对端服务失败", &pairing).contains("配对"));
+    let missing = BtError::not_found("设备 AA:BB:CC:DD:EE:FF 未声明服务");
+    let issue = session::error_issue(Role::Initiator, "查找或连接对端服务失败", &missing);
+    assert!(issue.contains("服务不存在"));
+    assert!(!issue.contains("AA:BB"));
+    let protection_stage = BtError::new(
+        BtErrorKind::Io,
+        "WinRT 连接失败：保护校验（StreamSocket.Information，HRESULT 0x8007000D）",
+    );
+    let issue = session::error_issue(Role::Initiator, "查找或连接对端服务失败", &protection_stage);
+    assert!(issue.contains("保护校验失败"));
+    assert!(issue.contains("0x8007000D"));
+    assert!(!issue.contains("StreamSocket.Information"));
+    let diagnostic = BtError::permission("监听连接被拒绝：未满足认证加密或系统配对要求（WinRT HRESULT 0x80070005）");
+    assert_eq!(
+        session::listener_diagnostic_issue(&diagnostic),
+        "监听连接被拒绝：未满足认证加密或系统配对要求（WinRT HRESULT 0x80070005）"
+    );
+}
+
+#[test]
+fn dialer_retries_after_failures_and_recovers_after_disconnect() {
+    let root = Scratch::new();
+    let (worker, share) = endpoint(B, Arc::new(Desktop::default()), &root);
+    let radio = transport(B);
+    radio.script_failure();
+    radio.script_connect(b"BTCLIP\x01!".to_vec());
+    radio.script_connect(b"BTCLIP\x01!".to_vec());
+    thread::scope(|scope| {
+        let worker_thread = scope.spawn(|| worker.connect(&radio).unwrap());
+        let issue = issue_of(&share);
+        assert!(issue.contains("主动连接：查找或连接对端服务失败：超时"), "{issue}");
+        wait_any(&share, |event| *event == ShareEvent::Connected);
+        wait_any(&share, |event| *event == ShareEvent::Disconnected);
+        wait_any(&share, |event| *event == ShareEvent::Connected);
+        drop(share);
+        worker_thread.join().unwrap();
+    });
+}
+
+#[test]
+fn connect_not_found_reports_sanitized_issue() {
+    let root = Scratch::new();
+    let (worker, share) = endpoint(B, Arc::new(Desktop::default()), &root);
+    let probe = Probe {
+        local: Some(A),
+        paired: true,
+        connect_error: Some(BtError::not_found("设备 AA:BB:CC:DD:EE:FF 未声明服务")),
+        ..Probe::default()
+    };
+    thread::scope(|scope| {
+        let worker_thread = scope.spawn(|| worker.connect(&probe).unwrap());
+        let issue = issue_of(&share);
+        assert!(
+            issue.contains("主动连接：查找或连接对端服务失败：对端服务不存在"),
+            "{issue}"
+        );
+        assert!(!issue.contains("AA:BB"));
+        drop(share);
+        worker_thread.join().unwrap();
+    });
+}
+
+#[test]
+fn listener_recovery_waits_and_preserves_synchronous_rejection() {
+    let root = Scratch::new();
+    let (worker, share) = endpoint(A, Arc::new(Desktop::default()), &root);
+    let probe = Probe {
+        local: Some(B),
+        paired: true,
+        ..Probe::default()
+    };
+    let failure = worker.serve(&probe).unwrap_err();
+    assert!(failure.contains("监听：启动监听服务失败：超时"), "{failure}");
+    worker.report_issue(failure);
+    expect_issue(&share, &["监听：启动监听服务失败", "超时"]);
+    thread::scope(|scope| {
+        let worker_thread = scope.spawn(|| worker.serve(&probe).unwrap());
+        assert_eq!(
+            wait_any(&share, |event| *event == ShareEvent::Waiting),
+            ShareEvent::Waiting
+        );
+        expect_issue(&share, &["监听：WinRT 剪贴板接受失败", "身份无法确认", "0x80070005"]);
+        drop(share);
+        worker_thread.join().unwrap();
+    });
+}
+
+#[test]
+fn invalid_peer_during_online_session_does_not_drop_existing_connection() {
+    let root = Scratch::new();
+    let (worker, share) = endpoint(A, Arc::new(Desktop::default()), &root);
+    let radio = transport(A);
+    radio.set_local_address(Some(B));
+    let events = share.events.clone();
+    thread::scope(|scope| {
+        let worker_thread = scope.spawn(|| worker.serve(&radio).unwrap());
+        wait_listening(&radio);
+        let (mut peer, server) = pipe_pair();
+        peer.set_timeouts(Some(Duration::from_secs(2)), None).unwrap();
+        assert!(radio.deliver(Box::new(Link(server, A))));
+        peer.write_all(b"BTCLIP\x01?").unwrap();
+        let mut ack = [0; 8];
+        peer.read_exact(&mut ack).unwrap();
+        wait_any(&share, |event| *event == ShareEvent::Connected);
+
+        let wrong = MockStream::new(Some(THIRD), Vec::new());
+        assert!(radio.deliver(Box::new(wrong.clone())));
+        expect_issue(&share, &["监听：", "对端身份不匹配"]);
+        assert!(wrong.is_closed());
+
+        let empty = [7, 0, 0, 0, 0x43, 1, 1];
+        peer.write_all(&empty).unwrap();
+        let mut response = [0; 7];
+        peer.read_exact(&mut response).unwrap();
+        assert_eq!(response, empty);
+        assert_no_event(&share);
+
+        drop(share);
+        peer.close_stream().unwrap();
+        worker_thread.join().unwrap();
+        assert!(events.try_iter().next().is_none(), "停用后不应再发事件");
     });
 }

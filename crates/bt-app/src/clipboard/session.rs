@@ -1,9 +1,10 @@
 use std::cell::Cell;
+use std::io::ErrorKind;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use bt_api::clipboard::{Clipboard, Content, ShareEvent};
-use bt_core::BtError;
+use bt_core::{BtError, BtErrorKind};
 use bt_engine::clipboard::Transfer;
 use bt_transport::{BluetoothTransport, TransportStream};
 
@@ -19,27 +20,171 @@ const POLL_INTERVAL: Duration = Duration::from_millis(400);
 #[cfg(test)]
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
-fn expect(stream: &mut dyn TransportStream, expected: &[u8]) -> Result<(), BtError> {
-    let mut data = [0; 8];
-    stream.read_exact(&mut data)?;
-    if data != expected {
-        return Err(BtError::protocol("共享剪贴板版本或握手不匹配"));
-    }
-    Ok(())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Role {
+    Initiator,
+    Listener,
 }
 
-fn handshake(stream: &mut dyn TransportStream, initiator: bool) -> Result<(), BtError> {
-    stream.set_timeouts(Some(TIMEOUT), Some(TIMEOUT))?;
-    if initiator {
-        stream.write_all(HELLO)?;
-        stream.flush()?;
-        expect(stream, ACCEPT)
-    } else {
-        expect(stream, HELLO)?;
-        stream.write_all(ACCEPT)?;
-        stream.flush()?;
-        Ok(())
+impl Role {
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Initiator => "主动连接",
+            Self::Listener => "监听",
+        }
     }
+}
+
+pub(super) enum SessionFailure {
+    BeforeOnline(String),
+    Online(BtError),
+}
+
+fn winrt_hresult(text: &str) -> Option<String> {
+    let rest = text.strip_prefix("WinRT ")?;
+    for marker in ["HRESULT 0x", "(0x", "（0x", "：0x"] {
+        let mut search = rest;
+        while let Some((_, tail)) = search.split_once(marker) {
+            if let Some(hex) = tail.get(..8) {
+                let boundary = tail.as_bytes().get(8).is_none_or(|byte| !byte.is_ascii_hexdigit());
+                if boundary && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Some(format!("0x{}", hex.to_ascii_uppercase()));
+                }
+            }
+            search = tail;
+        }
+    }
+    None
+}
+
+fn append_winrt(reason: &str, error: &BtError) -> String {
+    match winrt_hresult(error.message()) {
+        Some(code) => format!("{reason}（WinRT HRESULT {code}）"),
+        None => reason.to_string(),
+    }
+}
+
+const WINRT_STAGES: [&str; 12] = [
+    "设备查询",
+    "服务发现",
+    "服务枚举",
+    "服务端点",
+    "套接字创建",
+    "连接请求",
+    "连接",
+    "保护校验",
+    "流构造",
+    "连接超时",
+    "连接线程启动",
+    "连接线程异常结束",
+];
+
+fn winrt_stage(text: &str) -> Option<&'static str> {
+    let body = text.strip_prefix("WinRT 连接失败：")?;
+    let stage = body.split_once('（').map_or(body, |(stage, _)| stage);
+    let stage = stage.split('(').next().unwrap_or(stage).trim();
+    WINRT_STAGES.iter().copied().find(|known| *known == stage)
+}
+
+pub(super) fn issue(role: Role, step: &str, reason: &str) -> String {
+    format!("{}：{step}：{reason}", role.label())
+}
+
+fn classify(error: &BtError) -> String {
+    let message = error.message();
+    match error.kind() {
+        BtErrorKind::NotFound => "对端服务不存在".to_string(),
+        BtErrorKind::Permission if message.contains("配对") => "共享主机未配对或配对状态无法确认".to_string(),
+        BtErrorKind::Permission if message.contains("认证加密") => "蓝牙连接未满足认证加密要求".to_string(),
+        BtErrorKind::Permission => "权限不足".to_string(),
+        BtErrorKind::Protocol => "协议不匹配".to_string(),
+        BtErrorKind::Unsupported | BtErrorKind::NotImplemented => "平台不支持".to_string(),
+        BtErrorKind::Canceled => "已取消".to_string(),
+        BtErrorKind::InvalidArgument => "参数无效".to_string(),
+        BtErrorKind::Timeout => "超时".to_string(),
+        _ => match winrt_stage(message) {
+            Some(stage) => append_winrt(&format!("{stage}失败"), error),
+            None => append_winrt("蓝牙通信失败", error),
+        },
+    }
+}
+
+pub(super) fn prepare_issue(error: &BtError) -> String {
+    format!("无法开始共享：蓝牙传输不可用（{}）", classify(error))
+}
+
+pub(super) fn error_issue(role: Role, step: &str, error: &BtError) -> String {
+    issue(role, step, &classify(error))
+}
+
+pub(super) fn baseline_issue(role: Role, error: &BtError) -> String {
+    let reason = match error.kind() {
+        BtErrorKind::Permission => "无法读取剪贴板，权限不足",
+        _ => "无法读取剪贴板",
+    };
+    issue(role, "建立剪贴板基线失败", &append_winrt(reason, error))
+}
+
+pub(super) fn listener_diagnostic_issue(error: &BtError) -> String {
+    let message = error.message().trim();
+    if message.is_empty() {
+        return "监听：服务异常".to_string();
+    }
+    if message.starts_with("监听") {
+        message.to_string()
+    } else {
+        format!("监听：{message}")
+    }
+}
+
+fn io_reason(error: &std::io::Error) -> String {
+    match error.kind() {
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => "超时".to_string(),
+        ErrorKind::UnexpectedEof | ErrorKind::WriteZero => "连接提前关闭".to_string(),
+        ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe | ErrorKind::NotConnected => {
+            "连接被重置".to_string()
+        }
+        ErrorKind::PermissionDenied => "权限不足".to_string(),
+        ErrorKind::ConnectionRefused => "连接被拒绝".to_string(),
+        _ => match winrt_hresult(&error.to_string()) {
+            Some(code) => format!("蓝牙通信失败（WinRT HRESULT {code}）"),
+            None => "读写失败".to_string(),
+        },
+    }
+}
+
+fn handshake(stream: &mut dyn TransportStream, role: Role) -> Result<(), String> {
+    stream
+        .set_timeouts(Some(TIMEOUT), Some(TIMEOUT))
+        .map_err(|error| error_issue(role, "设置握手超时失败", &error))?;
+    let fail = |step: &str, error: std::io::Error| issue(role, step, &io_reason(&error));
+    match role {
+        Role::Initiator => {
+            stream.write_all(HELLO).map_err(|error| fail("写握手请求失败", error))?;
+            stream.flush().map_err(|error| fail("写握手请求失败", error))?;
+            let mut response = [0u8; 8];
+            stream
+                .read_exact(&mut response)
+                .map_err(|error| fail("等待握手应答失败", error))?;
+            if response != ACCEPT {
+                return Err(issue(role, "等待握手应答失败", "协议版本或握手内容不匹配"));
+            }
+        }
+        Role::Listener => {
+            let mut request = [0u8; 8];
+            stream
+                .read_exact(&mut request)
+                .map_err(|error| fail("等待握手请求失败", error))?;
+            if request != HELLO {
+                return Err(issue(role, "等待握手请求失败", "协议版本或握手内容不匹配"));
+            }
+            stream
+                .write_all(ACCEPT)
+                .map_err(|error| fail("写握手应答失败", error))?;
+            stream.flush().map_err(|error| fail("写握手应答失败", error))?;
+        }
+    }
+    Ok(())
 }
 
 /// 没有系统变更序号时只保留当前快照，断开后立即释放。
@@ -140,15 +285,36 @@ impl Worker {
         transport: &dyn BluetoothTransport,
         stream: &mut dyn TransportStream,
         initiator: bool,
-    ) -> Result<(), BtError> {
-        if !self.active() || stream.peer() != Some(self.peer) || !transport.is_paired(&self.peer) {
-            return Err(BtError::permission("共享主机身份或配对状态不匹配"));
-        }
-        handshake(stream, initiator)?;
+    ) -> Result<(), SessionFailure> {
+        let role = if initiator { Role::Initiator } else { Role::Listener };
         if !self.active() {
             return Ok(());
         }
-        let mut watch = Watch::baseline(self.clipboard.as_ref())?;
+        let peer = stream.peer();
+        if peer.is_none() || peer != Some(self.peer) {
+            let reason = if peer.is_none() {
+                "无法确认对端身份"
+            } else {
+                "对端身份不匹配"
+            };
+            return Err(SessionFailure::BeforeOnline(issue(role, "核对对端身份失败", reason)));
+        }
+        if !transport.is_paired(&self.peer) {
+            return Err(SessionFailure::BeforeOnline(issue(
+                role,
+                "核对配对状态失败",
+                "共享主机未配对或配对状态已失效",
+            )));
+        }
+        handshake(stream, role).map_err(SessionFailure::BeforeOnline)?;
+        if !self.active() {
+            return Ok(());
+        }
+        let mut watch = Watch::baseline(self.clipboard.as_ref())
+            .map_err(|error| SessionFailure::BeforeOnline(baseline_issue(role, &error)))?;
+        if !self.active() {
+            return Ok(());
+        }
         let checked = Cell::new(Instant::now());
         let authorize_now = || {
             if !self.active() || !transport.is_paired(&self.peer) {
@@ -182,14 +348,18 @@ impl Worker {
                         None
                     }
                 };
-                transfer.send(stream, item.as_ref(), &authorize_now)?;
+                transfer
+                    .send(stream, item.as_ref(), &authorize_now)
+                    .map_err(SessionFailure::Online)?;
             } else {
-                transfer.receive(stream, &mut |item| {
-                    if !authorize_now() {
-                        return Err(BtError::canceled("共享主机已取消配对"));
-                    }
-                    watch.apply(item, &|| self.active())
-                })?;
+                transfer
+                    .receive(stream, &mut |item| {
+                        if !authorize_now() {
+                            return Err(BtError::canceled("共享主机已取消配对"));
+                        }
+                        watch.apply(item, &|| self.active())
+                    })
+                    .map_err(SessionFailure::Online)?;
                 if initiator && self.stop.recv_timeout(POLL_INTERVAL).is_ok() {
                     break;
                 }

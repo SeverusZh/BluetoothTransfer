@@ -907,3 +907,196 @@ fn fallback_mock_backend_blocks_share_with_valid_paths() {
     drop(state);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+fn share_messages(state: &UiState) -> Vec<String> {
+    state.share.log.entries().map(|entry| entry.message.clone()).collect()
+}
+
+fn count_log_message(state: &UiState, text: &str) -> usize {
+    share_messages(state)
+        .into_iter()
+        .filter(|message| message.as_str() == text)
+        .count()
+}
+
+#[test]
+fn share_connection_issue_waits_merges_and_recovers() {
+    let (mut state, harness) = share_state("connection-issue");
+    let peer = DeviceId::parse("AA:BB:CC:DD:EE:34").unwrap();
+    state.share.draft.enabled = true;
+    state.share.draft.peer = Some(peer);
+    state.save_share_settings();
+    let logs_before = state.logs.len();
+    let status_before = state.status.clone();
+    let notice_before = state.notice.clone();
+    let reason = "主动连接：等待握手应答失败：连接提前关闭";
+    let changed = "监听：等待握手请求超时";
+    for event in [
+        ShareEvent::Waiting,
+        ShareEvent::ConnectionIssue(reason.to_string()),
+        ShareEvent::ConnectionIssue(reason.to_string()),
+        ShareEvent::ConnectionIssue(changed.to_string()),
+    ] {
+        assert!(harness.send(0, event));
+    }
+    state.poll();
+    assert_eq!(state.share.status, ShareStatus::Waiting);
+    assert_eq!(state.share.connection_issue.as_deref(), Some(changed));
+    assert_eq!(
+        state.share.connection_issue_text(),
+        Some(format!("{changed}，将自动重试"))
+    );
+    assert_eq!(count_log_message(&state, reason), 1, "重复原因应合并");
+    assert_eq!(count_log_message(&state, changed), 1, "变化原因应新增");
+    assert!(state
+        .share
+        .log
+        .entries()
+        .any(|entry| entry.level == ShareLogLevel::Error && entry.message == reason));
+    assert!(harness.send(0, ShareEvent::Connected));
+    state.poll();
+    assert_eq!(state.share.status, ShareStatus::Connected);
+    assert!(state.share.connection_issue.is_none());
+    assert!(state.share.connection_issue_text().is_none());
+
+    assert!(harness.send(0, ShareEvent::Error("当前复制内容包含不支持的文件夹".to_string())));
+    assert!(harness.send(
+        0,
+        ShareEvent::Progress {
+            sending: false,
+            kind: Kind::Text,
+            bytes: 1,
+            total: 2,
+        }
+    ));
+    state.poll();
+    let error = state.share.error.clone();
+    let progress = state.share.progress.clone();
+    let third_party = "监听：对端身份不匹配，已拒绝连接";
+    for _ in 0..2 {
+        assert!(harness.send(0, ShareEvent::ConnectionIssue(third_party.to_string())));
+    }
+    state.poll();
+    assert_eq!(state.share.status, ShareStatus::Connected, "在线期间不得标记离线");
+    assert!(state.share.error == error && state.share.progress == progress);
+    assert!(state.share.connection_issue.is_none());
+    assert_eq!(count_log_message(&state, third_party), 1);
+
+    assert!(harness.send(0, ShareEvent::Disconnected));
+    state.poll();
+    assert_eq!(state.share.status, ShareStatus::Disconnected);
+    assert!(harness.send(0, ShareEvent::ConnectionIssue(reason.to_string())));
+    state.poll();
+    assert_eq!(state.share.status, ShareStatus::Waiting);
+    assert_eq!(count_log_message(&state, reason), 2, "成功后重试失败应重新记录");
+    assert!(harness.send(0, ShareEvent::Connected));
+    state.poll();
+    assert!(state.share.connection_issue.is_none());
+    assert_eq!(state.logs.len(), logs_before);
+    assert_eq!(state.status, status_before);
+    assert_eq!(state.notice, notice_before);
+    drop(state);
+    harness.cleanup();
+}
+
+#[test]
+fn share_connection_issue_clear_and_switch_reset_tracking() {
+    let (mut state, harness) = share_state("connection-issue-reset");
+    let first = DeviceId::parse("AA:BB:CC:DD:EE:35").unwrap();
+    let second = DeviceId::parse("AA:BB:CC:DD:EE:36").unwrap();
+    state.share.draft.enabled = true;
+    state.share.draft.peer = Some(first);
+    state.save_share_settings();
+    let reason = "主动连接：等待握手应答超时";
+    assert!(harness.send(0, ShareEvent::ConnectionIssue(reason.to_string())));
+    state.poll();
+    assert_eq!(count_log_message(&state, reason), 1);
+    state.clear_share_log();
+    assert!(state.share.log.is_empty());
+    assert_eq!(
+        state.share.connection_issue.as_deref(),
+        Some(reason),
+        "清空记录不应丢失当前失败原因"
+    );
+    assert!(harness.send(0, ShareEvent::ConnectionIssue(reason.to_string())));
+    state.poll();
+    assert_eq!(count_log_message(&state, reason), 1, "清空后相同错误应重新记录");
+
+    state.share.draft.peer = Some(second);
+    assert_eq!(
+        state.share.connection_issue.as_deref(),
+        Some(reason),
+        "仅编辑主机不应清除当前重试状态"
+    );
+    state.save_share_settings();
+    assert_eq!(harness.start_count(), 2);
+    assert!(state.share.connection_issue.is_none(), "切换主机应清除旧主机失败原因");
+    assert!(harness.send(1, ShareEvent::ConnectionIssue(reason.to_string())));
+    state.poll();
+    assert_eq!(state.share.connection_issue.as_deref(), Some(reason));
+    assert_eq!(count_log_message(&state, reason), 2, "新会话应重新记录相同原因");
+
+    state.share.draft.enabled = false;
+    state.save_share_settings();
+    assert_eq!(state.share.status, ShareStatus::Disabled);
+    assert!(state.share.connection_issue.is_none());
+    state.share.draft.enabled = true;
+    state.save_share_settings();
+    assert_eq!(state.share.status, ShareStatus::Waiting);
+    assert_eq!(harness.start_count(), 3);
+    assert!(state.share.connection_issue.is_none());
+    drop(state);
+    harness.cleanup();
+}
+
+#[test]
+fn share_waiting_recovers_and_closes_before_or_after_connected() {
+    let (mut state, harness) = share_state("connection-close");
+    let peer = DeviceId::parse("AA:BB:CC:DD:EE:37").unwrap();
+    state.share.draft.enabled = true;
+    state.share.draft.peer = Some(peer);
+    state.save_share_settings();
+    let reason = "监听：等待握手请求超时";
+    assert!(harness.send(0, ShareEvent::Waiting));
+    assert!(harness.send(0, ShareEvent::Waiting));
+    state.poll();
+    assert_eq!(count_log_message(&state, "等待对方在线并互选"), 1, "重复等待不得刷屏");
+    assert!(harness.send(0, ShareEvent::ConnectionIssue(reason.to_string())));
+    state.poll();
+    assert_eq!(state.share.connection_issue.as_deref(), Some(reason));
+    assert!(harness.send(0, ShareEvent::Waiting));
+    state.poll();
+    assert!(state.share.connection_issue.is_none(), "Waiting 恢复应清除失败原因");
+    assert_eq!(count_log_message(&state, "等待对方在线并互选"), 1);
+    assert!(harness.send(0, ShareEvent::ConnectionIssue(reason.to_string())));
+    state.poll();
+    assert_eq!(count_log_message(&state, reason), 2, "Waiting 恢复应重置去重标记");
+
+    harness.senders.lock().expect("发送端锁有效").clear();
+    state.poll();
+    assert_eq!(state.share.status, ShareStatus::Error, "未连接时通道关闭不得报断开");
+    assert!(state.share.retry_available());
+    let error = state.share.error.clone().expect("应提示共享服务已停止可重试");
+    assert!(
+        error.contains("共享剪贴板服务已停止") && error.contains("重试保存"),
+        "{error}"
+    );
+    assert!(state.share.connection_issue.is_none());
+
+    state.save_share_settings();
+    assert_eq!(harness.start_count(), 2);
+    assert_eq!(state.share.status, ShareStatus::Waiting);
+    assert!(state.share.error.is_none());
+    assert!(harness.send(0, ShareEvent::Connected));
+    state.poll();
+    assert_eq!(state.share.status, ShareStatus::Connected);
+    harness.senders.lock().expect("发送端锁有效").clear();
+    state.poll();
+    assert_eq!(
+        state.share.status,
+        ShareStatus::Disconnected,
+        "已连接后通道关闭才报真正断开"
+    );
+    drop(state);
+    harness.cleanup();
+}

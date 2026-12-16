@@ -154,6 +154,16 @@ pub trait RfcommService: Send + Sync {
     /// 开始监听并返回实际通道号。
     fn start(&self, uuid: &str, handler: AcceptHandler) -> TransportResult<u8>;
 
+    /// 开始监听并通过回调上报接受连接路径上的脱敏失败；默认忽略诊断回调。
+    fn start_with_diagnostics(
+        &self,
+        uuid: &str,
+        handler: AcceptHandler,
+        _on_error: Arc<dyn Fn(BtError) + Send + Sync>,
+    ) -> TransportResult<u8> {
+        self.start(uuid, handler)
+    }
+
     fn stop(&self) -> TransportResult<()>;
 
     fn is_listening(&self) -> bool;

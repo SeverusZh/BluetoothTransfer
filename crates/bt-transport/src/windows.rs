@@ -3,13 +3,16 @@
 //! 本轮只能在 Linux 上做 msvc 目标检查，实际蓝牙行为需在 Windows 真机验收。
 
 mod clipboard;
+mod diagnostics;
+mod identity;
 
 use std::collections::HashSet;
+use std::future::IntoFuture;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bt_core::{BtError, BtErrorKind, Channel, DeviceId, ProtectionLevel};
 use windows::core::{Ref, GUID, HSTRING};
@@ -29,6 +32,13 @@ use crate::{
 };
 
 use clipboard::ClipboardStream;
+
+use diagnostics::{
+    clipboard_accept_error, connect_stage_error, connect_thread_error, emit, hresult_detail, io_error_detail,
+    AcceptDiagnostics, AcceptStage,
+};
+
+const INCOMING_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct ScanSession {
     watcher: DeviceWatcher,
@@ -187,13 +197,13 @@ impl WinRtTransport {
         }
     }
 
-    fn device_for(&self, device: &DeviceId) -> Result<BluetoothDevice, BtError> {
+    fn lookup_device(&self, device: &DeviceId) -> windows::core::Result<BluetoothDevice> {
         let address = address_to_u64(device);
-        let found = BluetoothDevice::FromBluetoothAddressAsync(address)
-            .map_err(winrt_error)?
-            .join()
-            .map_err(winrt_error)?;
-        Ok(found)
+        BluetoothDevice::FromBluetoothAddressAsync(address)?.join()
+    }
+
+    fn device_for(&self, device: &DeviceId) -> Result<BluetoothDevice, BtError> {
+        self.lookup_device(device).map_err(winrt_error)
     }
 
     fn service_id(uuid: &str) -> Result<RfcommServiceId, BtError> {
@@ -201,32 +211,48 @@ impl WinRtTransport {
         RfcommServiceId::FromUuid(GUID::from_u128(value)).map_err(winrt_error)
     }
 
-    fn rfcomm_services(
+    fn rfcomm_services_raw(
         bluetooth: &BluetoothDevice,
         service_id: &RfcommServiceId,
-    ) -> Result<RfcommDeviceServicesResult, BtError> {
+    ) -> Result<RfcommDeviceServicesResult, SdpLookupError> {
         // 远端服务可能在配对后才启动；SDP 缓存会漏掉新服务，服务发现必须实时查询。
         let result = bluetooth
             .GetRfcommServicesForIdWithCacheModeAsync(service_id, BluetoothCacheMode::Uncached)
-            .map_err(winrt_error)?
+            .map_err(|error| SdpLookupError::winrt("服务发现", "GetRfcommServicesForIdWithCacheModeAsync", error))?
             .join()
-            .map_err(winrt_error)?;
-        let status = result.Error().map_err(winrt_error)?;
+            .map_err(|error| SdpLookupError::winrt("服务发现", "GetRfcommServicesForIdWithCacheModeAsync", error))?;
+        let status = result
+            .Error()
+            .map_err(|error| SdpLookupError::winrt("服务发现", "RfcommDeviceServicesResult.Error", error))?;
         if status == BluetoothError::Success {
             Ok(result)
         } else {
-            Err(BtError::new(BtErrorKind::Io, format!("WinRT SDP 查询失败：{status:?}")))
+            Err(SdpLookupError::Status(status))
         }
     }
 
-    fn paired_device_ids() -> Result<HashSet<DeviceId>, BtError> {
-        let selector = BluetoothDevice::GetDeviceSelectorFromPairingState(true).map_err(winrt_error)?;
-        let found = DeviceInformation::FindAllAsyncAqsFilter(&selector)
-            .map_err(winrt_error)?
-            .join()
-            .map_err(winrt_error)?;
+    fn rfcomm_services(
+        bluetooth: &BluetoothDevice,
+        service_id: &RfcommServiceId,
+        clipboard: bool,
+    ) -> Result<RfcommDeviceServicesResult, BtError> {
+        Self::rfcomm_services_raw(bluetooth, service_id).map_err(|error| error.into_bt_error(clipboard))
+    }
+
+    fn paired_device_ids(deadline: Instant) -> Result<HashSet<DeviceId>, BtError> {
+        let selector = BluetoothDevice::GetDeviceSelectorFromPairingState(true).map_err(pairing_error)?;
+        let operation = DeviceInformation::FindAllAsyncAqsFilter(&selector).map_err(pairing_error)?;
+        let cancel = operation.clone();
+        let found = await_pairing_operation(
+            operation.into_future(),
+            || {
+                let _ = cancel.Cancel();
+            },
+            deadline,
+        )?;
+        let size = found.Size().map_err(pairing_error)?;
         let mut ids = HashSet::new();
-        for index in 0..found.Size().unwrap_or(0) {
+        for index in 0..size {
             let Ok(info) = found.GetAt(index) else {
                 continue;
             };
@@ -246,7 +272,7 @@ impl Discovery for WinRtTransport {
         self.stop_watcher();
         let devices = self.devices.clone();
         let cancel = Arc::new(AtomicBool::new(false));
-        let paired = Arc::new(Self::paired_device_ids().unwrap_or_default());
+        let paired = Arc::new(Self::paired_device_ids(Instant::now() + INCOMING_QUERY_TIMEOUT).unwrap_or_default());
         let selector = BluetoothDevice::GetDeviceSelector().map_err(winrt_error)?;
         let watcher = DeviceInformation::CreateWatcherAqsFilter(&selector).map_err(winrt_error)?;
         let added_store = devices.clone();
@@ -336,17 +362,7 @@ impl Discovery for WinRtTransport {
     }
 
     fn is_paired(&self, device: &DeviceId) -> bool {
-        let device = *device;
-        let (sender, receiver) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("bt-paired".to_string())
-            .spawn(move || {
-                let _ = sender.send(query_system_paired(&device));
-            });
-        if spawned.is_err() {
-            return false;
-        }
-        matches!(receiver.recv_timeout(Duration::from_secs(5)), Ok(true))
+        query_system_paired(device)
     }
 }
 
@@ -479,14 +495,24 @@ impl RfcommConnector for WinRtTransport {
         if self.clipboard && !self.is_paired(device) {
             return Err(BtError::permission("剪贴板通道要求设备已在系统中配对"));
         }
-        let bluetooth = self.device_for(device)?;
+        let clipboard = self.clipboard;
+        let map_error = |stage: &'static str, method: &'static str, error: windows::core::Error| {
+            map_connect_error(clipboard, stage, method, error)
+        };
+        let bluetooth = self
+            .lookup_device(device)
+            .map_err(|error| map_error("设备查询", "FromBluetoothAddressAsync", error))?;
         let service_id = Self::service_id(uuid)?;
-        let services = Self::rfcomm_services(&bluetooth, &service_id)?;
-        let services = services.Services().map_err(winrt_error)?;
+        let services = Self::rfcomm_services(&bluetooth, &service_id, clipboard)?;
+        let services = services
+            .Services()
+            .map_err(|error| map_error("服务枚举", "RfcommDeviceServicesResult.Services", error))?;
         if services.Size().unwrap_or(0) == 0 {
             return Err(BtError::not_found(format!("设备 {device} 未声明服务 {uuid}")));
         }
-        let service = services.GetAt(0).map_err(winrt_error)?;
+        let service = services
+            .GetAt(0)
+            .map_err(|error| map_error("服务枚举", "RfcommDeviceServicesResult.GetAt", error))?;
         let protection = if self.clipboard {
             match options.protection {
                 ProtectionLevel::Plain => return Err(BtError::permission("剪贴板通道要求蓝牙认证加密")),
@@ -506,18 +532,25 @@ impl RfcommConnector for WinRtTransport {
         };
         let socket = self.open_socket(&service, protection, options.timeout)?;
         if self.clipboard {
-            let actual = socket
-                .Information()
-                .map_err(winrt_error)?
-                .ProtectionLevel()
-                .map_err(winrt_error)?;
-            if actual != SocketProtectionLevel::BluetoothEncryptionWithAuthentication {
+            let actual = match socket_protection(&socket) {
+                Ok(level) => level,
+                Err(error) => {
+                    let _ = socket.Close();
+                    return Err(error);
+                }
+            };
+            if !clipboard::accepts_clipboard_protection(actual) {
                 let _ = socket.Close();
                 return Err(BtError::permission("剪贴板通道未能建立认证加密连接"));
             }
         }
         if self.clipboard {
-            return Ok(Box::new(ClipboardStream::new(socket, Some(*device))?));
+            return Ok(Box::new(ClipboardStream::with_service(
+                socket,
+                Some(*device),
+                bluetooth,
+                service,
+            )?));
         }
         Ok(Box::new(RfcommStream::new(socket, Some(*device))?))
     }
@@ -525,7 +558,7 @@ impl RfcommConnector for WinRtTransport {
     fn find_service(&self, device: &DeviceId, uuid: &str) -> TransportResult<Option<u8>> {
         let bluetooth = self.device_for(device)?;
         let service_id = Self::service_id(uuid)?;
-        let services = Self::rfcomm_services(&bluetooth, &service_id)?;
+        let services = Self::rfcomm_services(&bluetooth, &service_id, self.clipboard)?;
         let services = services.Services().map_err(winrt_error)?;
         if services.Size().unwrap_or(0) == 0 {
             Ok(None)
@@ -542,36 +575,105 @@ impl WinRtTransport {
         protection: SocketProtectionLevel,
         timeout: Option<Duration>,
     ) -> Result<StreamSocket, BtError> {
-        let socket = StreamSocket::new().map_err(winrt_error)?;
-        let hostname = service.ConnectionHostName().map_err(winrt_error)?;
-        let service_name = service.ConnectionServiceName().map_err(winrt_error)?;
+        let clipboard = self.clipboard;
+        let map_error = |stage: &'static str, method: &'static str, error: windows::core::Error| {
+            map_connect_error(clipboard, stage, method, error)
+        };
+        let socket = StreamSocket::new().map_err(|error| map_error("套接字创建", "StreamSocket", error))?;
+        let hostname = service.ConnectionHostName().map_err(|error| {
+            let _ = socket.Close();
+            map_error("服务端点", "RfcommDeviceService.ConnectionHostName", error)
+        })?;
+        let service_name = service.ConnectionServiceName().map_err(|error| {
+            let _ = socket.Close();
+            map_error("服务端点", "RfcommDeviceService.ConnectionServiceName", error)
+        })?;
+        let operation = socket
+            .ConnectWithProtectionLevelAsync(&hostname, &service_name, protection)
+            .map_err(|error| {
+                let _ = socket.Close();
+                map_error("连接请求", "ConnectWithProtectionLevelAsync", error)
+            })?;
         let Some(timeout) = timeout else {
-            socket
-                .ConnectWithProtectionLevelAsync(&hostname, &service_name, protection)
-                .map_err(winrt_error)?
-                .join()
-                .map_err(winrt_error)?;
+            if let Err(error) = operation.join() {
+                let _ = socket.Close();
+                return Err(map_error("连接", "ConnectWithProtectionLevelAsync", error));
+            }
             return Ok(socket);
         };
+        let canceled = Arc::new(AtomicBool::new(false));
+        let worker_canceled = canceled.clone();
         let worker_socket = socket.clone();
+        let worker_operation = operation.clone();
         let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let result = worker_socket
-                .ConnectWithProtectionLevelAsync(&hostname, &service_name, protection)
-                .map_err(winrt_error)
-                .and_then(|operation| operation.join().map_err(winrt_error));
-            let _ = sender.send(result);
-        });
+        let spawned = std::thread::Builder::new()
+            .name("bt-rfcomm-connect".to_string())
+            .spawn(move || {
+                let result = match worker_operation.join() {
+                    Ok(()) if worker_canceled.load(Ordering::Acquire) => {
+                        let _ = worker_socket.Close();
+                        Err(BtError::canceled("WinRT RFCOMM 连接已取消"))
+                    }
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        let _ = worker_socket.Close();
+                        Err(map_connect_error(
+                            clipboard,
+                            "连接",
+                            "ConnectWithProtectionLevelAsync",
+                            error,
+                        ))
+                    }
+                };
+                let _ = sender.send(result);
+            });
+        if let Err(error) = spawned {
+            canceled.store(true, Ordering::Release);
+            let _ = operation.Cancel();
+            let _ = socket.Close();
+            return Err(if clipboard {
+                connect_thread_error(&error)
+            } else {
+                BtError::from(error)
+            });
+        }
         match receiver.recv_timeout(timeout) {
             Ok(Ok(())) => Ok(socket),
-            Ok(Err(error)) => Err(error),
-            Err(_) => Err(BtError::timeout("WinRT RFCOMM 连接超时")),
+            Ok(Err(error)) => {
+                let _ = socket.Close();
+                Err(error)
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                canceled.store(true, Ordering::Release);
+                let _ = operation.Cancel();
+                let _ = socket.Close();
+                Err(if clipboard {
+                    BtError::timeout("WinRT 连接失败：连接超时（ConnectWithProtectionLevelAsync）")
+                } else {
+                    BtError::timeout("WinRT RFCOMM 连接超时")
+                })
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                canceled.store(true, Ordering::Release);
+                let _ = operation.Cancel();
+                let _ = socket.Close();
+                Err(if clipboard {
+                    BtError::internal("WinRT 连接失败：连接线程异常结束（ConnectWithProtectionLevelAsync）")
+                } else {
+                    BtError::timeout("WinRT RFCOMM 连接超时")
+                })
+            }
         }
     }
 }
 
-impl RfcommService for WinRtTransport {
-    fn start(&self, uuid: &str, handler: AcceptHandler) -> TransportResult<u8> {
+impl WinRtTransport {
+    fn start_service(
+        &self,
+        uuid: &str,
+        handler: AcceptHandler,
+        diagnostics: Option<AcceptDiagnostics>,
+    ) -> TransportResult<u8> {
         let service_id = Self::service_id(uuid)?;
         let provider = RfcommServiceProvider::CreateAsync(&service_id)
             .map_err(winrt_error)?
@@ -580,25 +682,48 @@ impl RfcommService for WinRtTransport {
         let listener = StreamSocketListener::new().map_err(winrt_error)?;
         let clipboard = self.clipboard;
         let callback = handler.clone();
+        let accept_diagnostics = if clipboard { diagnostics } else { None };
         listener
             .ConnectionReceived(&TypedEventHandler::new(
                 move |_sender, args: Ref<
                     windows::Networking::Sockets::StreamSocketListenerConnectionReceivedEventArgs,
                 >| {
                     if let Some(args) = args.as_ref() {
-                        if let Ok(socket) = args.Socket() {
-                            if clipboard {
-                                let accept = callback.clone();
-                                let worker_socket = socket.clone();
-                                if std::thread::Builder::new()
-                                    .name("bt-rfcomm-accept".to_string())
-                                    .spawn(move || accept_clipboard_socket(worker_socket, accept))
-                                    .is_err()
-                                {
-                                    let _ = socket.Close();
+                        match args.Socket() {
+                            Ok(socket) => {
+                                if clipboard {
+                                    let accept = callback.clone();
+                                    let worker_diagnostics = accept_diagnostics.clone();
+                                    let worker_socket = socket.clone();
+                                    let spawned = std::thread::Builder::new()
+                                        .name("bt-rfcomm-accept".to_string())
+                                        .spawn(move || {
+                                            clipboard::accept_socket(worker_socket, accept, worker_diagnostics)
+                                        });
+                                    if let Err(error) = spawned {
+                                        let _ = socket.Close();
+                                        emit(
+                                            accept_diagnostics.as_ref(),
+                                            clipboard_accept_error(
+                                                AcceptStage::ThreadStart,
+                                                Some(io_error_detail(&error)),
+                                            ),
+                                        );
+                                    }
+                                } else if let Ok(stream) = RfcommStream::new(socket, None) {
+                                    callback(Box::new(stream));
                                 }
-                            } else if let Ok(stream) = RfcommStream::new(socket, None) {
-                                callback(Box::new(stream));
+                            }
+                            Err(error) => {
+                                if clipboard {
+                                    emit(
+                                        accept_diagnostics.as_ref(),
+                                        clipboard_accept_error(
+                                            AcceptStage::SocketAccess,
+                                            Some(hresult_detail(error.code())),
+                                        ),
+                                    );
+                                }
                             }
                         }
                     }
@@ -635,6 +760,25 @@ impl RfcommService for WinRtTransport {
             uuid: uuid.to_string(),
         });
         Ok(0)
+    }
+}
+
+impl RfcommService for WinRtTransport {
+    fn start(&self, uuid: &str, handler: AcceptHandler) -> TransportResult<u8> {
+        self.start_service(uuid, handler, None)
+    }
+
+    fn start_with_diagnostics(
+        &self,
+        uuid: &str,
+        handler: AcceptHandler,
+        on_error: Arc<dyn Fn(BtError) + Send + Sync>,
+    ) -> TransportResult<u8> {
+        if self.clipboard {
+            self.start_service(uuid, handler, Some(on_error))
+        } else {
+            self.start_service(uuid, handler, None)
+        }
     }
 
     fn stop(&self) -> TransportResult<()> {
@@ -737,6 +881,45 @@ fn is_mac(text: &str) -> bool {
     true
 }
 
+enum SdpLookupError {
+    WinRt {
+        stage: &'static str,
+        method: &'static str,
+        error: windows::core::Error,
+    },
+    Status(BluetoothError),
+}
+
+impl SdpLookupError {
+    fn winrt(stage: &'static str, method: &'static str, error: windows::core::Error) -> Self {
+        Self::WinRt { stage, method, error }
+    }
+
+    fn into_bt_error(self, clipboard: bool) -> BtError {
+        match self {
+            Self::WinRt { stage, method, error } => map_connect_error(clipboard, stage, method, error),
+            Self::Status(status) if clipboard => BtError::new(
+                BtErrorKind::Io,
+                format!("WinRT 连接失败：服务发现（BluetoothError {status:?}）"),
+            ),
+            Self::Status(status) => BtError::new(BtErrorKind::Io, format!("WinRT SDP 查询失败：{status:?}")),
+        }
+    }
+}
+
+fn map_connect_error(
+    clipboard: bool,
+    stage: &'static str,
+    method: &'static str,
+    error: windows::core::Error,
+) -> BtError {
+    if clipboard {
+        connect_stage_error(stage, method, error)
+    } else {
+        winrt_error(error)
+    }
+}
+
 fn address_to_u64(device: &DeviceId) -> u64 {
     let bytes = device.as_bytes();
     u64::from_be_bytes([0, 0, bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]])
@@ -759,99 +942,60 @@ fn parse_passkey(pin: &str) -> u32 {
     pin.trim().parse().unwrap_or(0)
 }
 
-fn accept_clipboard_socket(socket: StreamSocket, callback: AcceptHandler) {
-    let Some(peer) = socket_peer(&socket) else {
-        let _ = socket.Close();
-        return;
-    };
-    let protected = socket
+fn socket_protection(socket: &StreamSocket) -> Result<SocketProtectionLevel, BtError> {
+    let information = socket
         .Information()
-        .and_then(|information| information.ProtectionLevel())
-        .map(accepts_clipboard_protection)
-        .unwrap_or(false);
-    if !protected || !query_system_paired(&peer) {
-        let _ = socket.Close();
-        return;
-    }
-    if let Ok(stream) = ClipboardStream::new(socket, Some(peer)) {
-        callback(Box::new(stream));
-    }
+        .map_err(|error| connect_stage_error("保护校验", "StreamSocket.Information", error))?;
+    information
+        .ProtectionLevel()
+        .map_err(|error| connect_stage_error("保护校验", "StreamSocketInformation.ProtectionLevel", error))
 }
 
-fn socket_peer(socket: &StreamSocket) -> Option<DeviceId> {
-    let information = socket.Information().ok()?;
-    let host = information.RemoteHostName().ok()?;
-    if let Ok(address) = BluetoothDevice::FromHostNameAsync(&host)
-        .and_then(|operation| operation.join())
-        .and_then(|device| device.BluetoothAddress())
-    {
-        if let Some(peer) = valid_peer(u64_to_device_id(address)) {
-            return Some(peer);
-        }
+fn query_system_paired_result(device: &DeviceId, deadline: Instant) -> Result<bool, BtError> {
+    let operation = BluetoothDevice::FromBluetoothAddressAsync(address_to_u64(device)).map_err(pairing_error)?;
+    let cancel = operation.clone();
+    let bluetooth = await_pairing_operation(
+        operation.into_future(),
+        || {
+            let _ = cancel.Cancel();
+        },
+        deadline,
+    )?;
+    let information = bluetooth.DeviceInformation().map_err(pairing_error)?;
+    let pairing = information.Pairing().map_err(pairing_error)?;
+    if pairing.IsPaired().map_err(pairing_error)? {
+        return Ok(true);
     }
-    let mut candidates = Vec::with_capacity(3);
-    if let Ok(name) = host.CanonicalName() {
-        candidates.push(name.to_string());
-    }
-    if let Ok(name) = host.DisplayName() {
-        candidates.push(name.to_string());
-    }
-    if let Ok(name) = host.RawName() {
-        candidates.push(name.to_string());
-    }
-    candidates.iter().find_map(|name| parse_host_address(name))
+    let live = WinRtTransport::paired_device_ids(deadline)?;
+    live_paired_contains(device, Ok(live))
 }
 
-fn accepts_clipboard_protection(level: SocketProtectionLevel) -> bool {
-    level == SocketProtectionLevel::BluetoothEncryptionWithAuthentication
+fn live_paired_contains(device: &DeviceId, live: Result<HashSet<DeviceId>, BtError>) -> Result<bool, BtError> {
+    live.map(|paired| paired.contains(device))
 }
 
 fn query_system_paired(device: &DeviceId) -> bool {
-    let address = address_to_u64(device);
-    BluetoothDevice::FromBluetoothAddressAsync(address)
-        .ok()
-        .and_then(|operation| operation.join().ok())
-        .and_then(|bluetooth| bluetooth.DeviceInformation().ok())
-        .and_then(|information| information.Pairing().ok())
-        .and_then(|pairing| pairing.IsPaired().ok())
-        .unwrap_or(false)
+    query_system_paired_result(device, Instant::now() + INCOMING_QUERY_TIMEOUT).unwrap_or(false)
 }
 
-fn parse_host_address(text: &str) -> Option<DeviceId> {
-    let trimmed = text.trim();
-    if let Ok(id) = DeviceId::parse(trimmed) {
-        return valid_peer(id);
-    }
-    let bytes = trimmed.as_bytes();
-    if bytes.len() < 17 {
-        return None;
-    }
-    for start in 0..=bytes.len() - 17 {
-        let candidate = &bytes[start..start + 17];
-        let formatted = candidate.iter().enumerate().all(|(index, byte)| {
-            if index % 3 == 2 {
-                *byte == b':' || *byte == b'-'
-            } else {
-                byte.is_ascii_hexdigit()
-            }
-        });
-        if !formatted {
-            continue;
-        }
-        let Ok(candidate) = std::str::from_utf8(candidate) else {
-            continue;
-        };
-        if let Ok(id) = DeviceId::parse(candidate) {
-            if let Some(id) = valid_peer(id) {
-                return Some(id);
-            }
-        }
-    }
-    None
+fn pairing_error(error: windows::core::Error) -> BtError {
+    clipboard_accept_error(AcceptStage::Pairing, Some(hresult_detail(error.code())))
 }
 
-fn valid_peer(id: DeviceId) -> Option<DeviceId> {
-    (id != DeviceId::from_bytes([0u8; 6])).then_some(id)
+fn pairing_timeout_error() -> BtError {
+    clipboard_accept_error(AcceptStage::Pairing, Some("超时".to_string()))
+}
+
+fn await_pairing_operation<T, F, C>(future: F, cancel: C, deadline: Instant) -> Result<T, BtError>
+where
+    F: std::future::Future<Output = windows::core::Result<T>>,
+    C: FnOnce(),
+{
+    match clipboard::await_winrt(future, cancel, deadline).map_err(|_| pairing_timeout_error())? {
+        Some(Ok(value)) => Ok(value),
+        Some(Err(error)) => Err(pairing_error(error)),
+        None => Err(pairing_timeout_error()),
+    }
 }
 
 fn winrt_error(error: windows::core::Error) -> BtError {
@@ -938,39 +1082,34 @@ mod tests {
     }
 
     #[test]
-    fn host_addresses_parse_from_system_host_names() {
-        assert_eq!(
-            parse_host_address("AA:BB:CC:DD:EE:FF").unwrap().to_string(),
-            "AA:BB:CC:DD:EE:FF"
-        );
-        assert_eq!(
-            parse_host_address("aa-bb-cc-dd-ee-01").unwrap().to_string(),
-            "AA:BB:CC:DD:EE:01"
-        );
-        assert_eq!(
-            parse_host_address("Bluetooth#BluetoothAA:BB:CC:DD:EE:02")
-                .unwrap()
-                .to_string(),
-            "AA:BB:CC:DD:EE:02"
-        );
-        assert_eq!(
-            parse_host_address("AABBCCDDEE03").unwrap().to_string(),
-            "AA:BB:CC:DD:EE:03"
-        );
-        assert!(parse_host_address("00:00:00:00:00:00").is_none());
-        assert!(parse_host_address("not-a-bluetooth-address").is_none());
-        assert!(parse_host_address("AA:BB:CC:DD:EE").is_none());
-        assert!(parse_host_address("").is_none());
+    fn live_pairing_resolves_aep_false_negative() {
+        let peer = DeviceId::parse("DD:EE:FF:00:11:33").unwrap();
+        let listed = HashSet::from([peer, DeviceId::parse("AA:BB:CC:00:11:44").unwrap()]);
+        assert!(live_paired_contains(&peer, Ok(listed.clone())).unwrap());
+        let other = DeviceId::parse("11:22:33:44:55:66").unwrap();
+        assert!(!live_paired_contains(&other, Ok(listed)).unwrap());
+        let error = pairing_error(windows::core::Error::from_hresult(windows::core::HRESULT(
+            0x8007_0005u32 as i32,
+        )));
+        assert!(live_paired_contains(&peer, Err(error)).is_err());
     }
 
     #[test]
-    fn clipboard_requires_authenticated_encryption() {
-        assert!(accepts_clipboard_protection(
-            SocketProtectionLevel::BluetoothEncryptionWithAuthentication
-        ));
-        assert!(!accepts_clipboard_protection(
-            SocketProtectionLevel::BluetoothEncryptionAllowNullAuthentication
-        ));
-        assert!(!accepts_clipboard_protection(SocketProtectionLevel::PlainSocket));
+    fn pairing_wait_times_out_and_cancels() {
+        let canceled = Arc::new(Mutex::new(false));
+        let flag = canceled.clone();
+        let error = await_pairing_operation(
+            std::future::pending::<windows::core::Result<bool>>(),
+            move || {
+                if let Ok(mut guard) = flag.lock() {
+                    *guard = true;
+                }
+            },
+            Instant::now() + Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert!(error.message().contains("系统配对状态"));
+        assert!(error.message().contains("超时"));
+        assert!(canceled.lock().map(|guard| *guard).unwrap_or(false));
     }
 }

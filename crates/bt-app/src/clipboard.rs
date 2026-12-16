@@ -5,18 +5,22 @@ mod session;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bt_api::clipboard::{Clipboard, Kind, ShareEvent};
-use bt_core::{BtError, ClipboardSettings, DeviceId, ProtectionLevel};
+use bt_core::{BtError, BtErrorKind, ClipboardSettings, DeviceId, ProtectionLevel};
 use bt_store::config_file::{load_clipboard, save_clipboard};
-use bt_transport::{BluetoothTransport, ServiceOptions, TransportStream, CLIPBOARD_UUID};
-use crossbeam_channel::{bounded, Receiver, Sender};
+use bt_transport::{AcceptHandler, BluetoothTransport, ServiceOptions, TransportStream, CLIPBOARD_UUID};
+use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 
 use crate::AppPaths;
+use session::{issue, Role, SessionFailure};
 
+#[cfg(not(test))]
 const RETRY: Duration = Duration::from_secs(4);
+#[cfg(test)]
+const RETRY: Duration = Duration::from_millis(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub fn load_settings(paths: &AppPaths) -> Result<ClipboardSettings, BtError> {
@@ -100,16 +104,19 @@ impl Worker {
         }
     }
 
+    fn report_issue(&self, reason: String) {
+        if self.active() {
+            self.emit(ShareEvent::ConnectionIssue(reason));
+        }
+    }
+
     fn run(&self) {
-        self.emit(ShareEvent::Waiting);
-        let mut last_error = None;
         while self.active() {
-            let result = bt_transport::clipboard_transport().and_then(|transport| self.serve(&*transport));
-            if let Err(error) = result {
-                if self.active() && last_error.as_ref() != Some(&error) {
-                    self.emit(ShareEvent::Error(error.message().to_owned()));
-                }
-                last_error = Some(error);
+            let result = bt_transport::clipboard_transport()
+                .map_err(|error| session::prepare_issue(&error))
+                .and_then(|transport| self.serve(&*transport));
+            if let Err(reason) = result {
+                self.report_issue(reason);
             }
             if !self.active() || self.stop.recv_timeout(RETRY).is_ok() {
                 break;
@@ -117,45 +124,50 @@ impl Worker {
         }
     }
 
-    fn serve(&self, transport: &dyn BluetoothTransport) -> Result<(), BtError> {
+    fn serve(&self, transport: &dyn BluetoothTransport) -> Result<(), String> {
         let local = transport
             .local_address()
             .filter(|id| id != &self.peer && id.as_bytes() != &[0; 6] && id.as_bytes() != &[255; 6])
-            .ok_or_else(|| BtError::permission("请检查本机蓝牙适配器和共享主机地址"))?;
+            .ok_or_else(|| "无法开始共享：本机蓝牙地址不可用".to_string())?;
+        let role = if local < self.peer {
+            Role::Initiator
+        } else {
+            Role::Listener
+        };
         if !transport.is_paired(&self.peer) {
-            return Err(BtError::permission("无法确认共享主机的配对状态，请检查蓝牙配对"));
+            return Err(issue(role, "核对配对状态失败", "共享主机未配对或配对状态无法确认"));
         }
         if !self.active() {
             return Ok(());
         }
         // 两端独立确定同一个拨号方，一条连接承载双向变化。
-        if local < self.peer {
+        if role == Role::Initiator {
             self.connect(transport)
         } else {
             self.listen(transport)
         }
     }
 
-    fn connect(&self, transport: &dyn BluetoothTransport) -> Result<(), BtError> {
+    fn connect(&self, transport: &dyn BluetoothTransport) -> Result<(), String> {
         let options = ServiceOptions {
             protection: ProtectionLevel::Encrypt,
             timeout: Some(CONNECT_TIMEOUT),
         };
-        let mut waiting = false;
         while self.active() {
             if !transport.is_paired(&self.peer) {
-                return Err(BtError::permission("共享主机未配对"));
+                return Err(issue(
+                    Role::Initiator,
+                    "核对配对状态失败",
+                    "共享主机未配对或配对状态已失效",
+                ));
             }
             match transport.connect_service_with_options(&self.peer, CLIPBOARD_UUID, options) {
-                Ok(stream) => {
-                    self.handle(transport, stream, true);
-                    waiting = false;
+                Ok(stream) => self.handle(transport, stream, true),
+                Err(error) => {
+                    if self.active() {
+                        self.report_issue(session::error_issue(Role::Initiator, "查找或连接对端服务失败", &error));
+                    }
                 }
-                Err(_) if !waiting => {
-                    self.emit(ShareEvent::Waiting);
-                    waiting = true;
-                }
-                Err(_) => {}
             }
             if !self.active() || self.stop.recv_timeout(RETRY).is_ok() {
                 break;
@@ -164,45 +176,150 @@ impl Worker {
         Ok(())
     }
 
-    fn listen(&self, transport: &dyn BluetoothTransport) -> Result<(), BtError> {
+    fn listen(&self, transport: &dyn BluetoothTransport) -> Result<(), String> {
         let (tx, rx) = bounded(1);
         let peer = self.peer;
         let active = self.active.clone();
-        transport.start(
-            CLIPBOARD_UUID,
-            Arc::new(move |stream| {
-                if active.load(Ordering::Acquire) && stream.peer() == Some(peer) {
-                    let _ = tx.try_send(stream);
-                }
-            }),
-        )?;
+        let start = Arc::new(ListenerStart::new(self.events.clone(), self.active.clone()));
+        let handler_start = start.clone();
+        let error_start = start.clone();
+        let handler_active = active.clone();
+        let handler: AcceptHandler = Arc::new(move |mut stream: Box<dyn TransportStream>| {
+            if !handler_active.load(Ordering::Acquire) {
+                return;
+            }
+            let rejection = match stream.peer() {
+                None => Some(issue(
+                    Role::Listener,
+                    "核对对端身份失败",
+                    "无法确认对端身份，已拒绝连接",
+                )),
+                Some(id) if id != peer => Some(issue(Role::Listener, "核对对端身份失败", "对端身份不匹配，已拒绝连接")),
+                Some(_) => None,
+            };
+            if let Some(reason) = rejection {
+                let _ = stream.close_stream();
+                handler_start.report(reason);
+                return;
+            }
+            if !handler_active.load(Ordering::Acquire) {
+                return;
+            }
+            if let Err(error) = tx.try_send(stream) {
+                let mut stream = match error {
+                    TrySendError::Full(stream) | TrySendError::Disconnected(stream) => stream,
+                };
+                let _ = stream.close_stream();
+            }
+        });
+        let error_active = active;
+        let on_error: Arc<dyn Fn(BtError) + Send + Sync> = Arc::new(move |error| {
+            if !error_active.load(Ordering::Acquire) {
+                return;
+            }
+            error_start.report(session::listener_diagnostic_issue(&error));
+        });
+        transport
+            .start_with_diagnostics(CLIPBOARD_UUID, handler, on_error)
+            .map_err(|error| session::error_issue(Role::Listener, "启动监听服务失败", &error))?;
+        if self.active() {
+            self.emit(ShareEvent::Waiting);
+        }
+        start.open();
+        let mut failure = None;
         while self.active() {
             crossbeam_channel::select! {
                 recv(self.stop) -> _ => break,
                 recv(rx) -> stream => match stream {
                     Ok(stream) => self.handle(transport, stream, false),
-                    Err(_) => break,
+                    Err(_) => {
+                        if self.active() {
+                            failure = Some(issue(Role::Listener, "服务中断", "连接通道已关闭"));
+                        }
+                        break;
+                    }
                 },
                 default(RETRY) => {
-                    if !transport.is_listening() || !transport.is_paired(&peer) {
+                    if !self.active() {
+                        break;
+                    }
+                    if !transport.is_listening() {
+                        failure = Some(issue(Role::Listener, "服务中断", "本机监听已停止"));
+                        break;
+                    }
+                    if !transport.is_paired(&peer) {
+                        failure = Some(issue(Role::Listener, "核对配对状态失败", "共享主机未配对或配对状态已失效"));
                         break;
                     }
                 }
             }
         }
-        transport.stop()
+        let _ = transport.stop();
+        match failure {
+            Some(reason) => Err(reason),
+            None => Ok(()),
+        }
     }
 
     fn handle(&self, transport: &dyn BluetoothTransport, mut stream: Box<dyn TransportStream>, initiator: bool) {
         let result = self.session(transport, &mut *stream, initiator);
         let _ = stream.close_stream();
-        if self.active() {
-            if let Err(err) = result {
-                if !matches!(err.kind(), bt_core::BtErrorKind::Io | bt_core::BtErrorKind::Timeout) {
-                    self.emit(ShareEvent::Error(err.message().to_owned()));
-                }
+        if !self.active() {
+            return;
+        }
+        match result {
+            Ok(()) => {}
+            Err(SessionFailure::BeforeOnline(reason)) => {
+                self.emit(ShareEvent::ConnectionIssue(reason));
             }
-            self.emit(ShareEvent::Disconnected);
+            Err(SessionFailure::Online(error)) => {
+                if !matches!(error.kind(), BtErrorKind::Io | BtErrorKind::Timeout) {
+                    self.emit(ShareEvent::Error(error.message().to_owned()));
+                }
+                self.emit(ShareEvent::Disconnected);
+            }
+        }
+    }
+}
+
+struct ListenerStart {
+    state: Mutex<(bool, Option<String>)>,
+    events: Sender<ShareEvent>,
+    active: Arc<AtomicBool>,
+}
+
+impl ListenerStart {
+    fn new(events: Sender<ShareEvent>, active: Arc<AtomicBool>) -> Self {
+        Self {
+            state: Mutex::new((false, None)),
+            events,
+            active,
+        }
+    }
+
+    fn report(&self, reason: String) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.0 {
+            let _ = self.events.try_send(ShareEvent::ConnectionIssue(reason));
+        } else {
+            state.1 = Some(reason);
+        }
+    }
+
+    fn open(&self) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        state.0 = true;
+        if let Some(reason) = state.1.take() {
+            if self.active.load(Ordering::Acquire) {
+                let _ = self.events.try_send(ShareEvent::ConnectionIssue(reason));
+            }
         }
     }
 }

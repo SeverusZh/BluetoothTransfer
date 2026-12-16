@@ -157,6 +157,9 @@ pub fn show(state: &mut UiState, ui: &mut egui::Ui) {
         }
     });
     record_control(ui.ctx(), "share-status", status.label(), true);
+    if let Some(issue) = state.share.connection_issue_text() {
+        ui.label(RichText::new(issue).size(12.0).color(theme::DANGER));
+    }
     if let Some(progress) = &state.share.progress {
         record_control(ui.ctx(), "share-progress", &progress.label(), true);
         let ratio = if progress.total == 0 {
@@ -433,5 +436,50 @@ mod tests {
         assert_eq!(save.text, "重试保存");
         assert!(save.primary);
         assert!(!state.share.dirty());
+    }
+
+    #[test]
+    fn clipboard_page_shows_connection_issue_while_waiting_and_keeps_connected_session() {
+        let (ctx, mut state) = setup();
+        use bt_api::clipboard::ShareEvent;
+        let timeout = "主动连接：等待握手应答超时";
+        let third_party = "监听：对端身份不匹配，已拒绝连接";
+        state.apply_share_event(ShareEvent::Waiting);
+        state.apply_share_event(ShareEvent::ConnectionIssue(timeout.to_string()));
+        let texts = render_texts(&ctx, &mut state);
+        assert_eq!(control_state(&ctx, "share-status").unwrap().text, "等待对方在线互选");
+        assert!(
+            texts.iter().any(|text| text == &format!("{timeout}，将自动重试")),
+            "页面应显示失败原因和自动重试提示：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == timeout),
+            "共享记录应显示具体原因：{texts:?}"
+        );
+        assert!(!texts.iter().any(|text| text == "已连接"));
+
+        state.apply_share_event(ShareEvent::Connected);
+        let texts = render_texts(&ctx, &mut state);
+        assert_eq!(control_state(&ctx, "share-status").unwrap().text, "已连接");
+        assert!(
+            texts.iter().all(|text| !text.ends_with("将自动重试")),
+            "连接成功后应清除最近失败原因：{texts:?}"
+        );
+
+        state.apply_share_event(ShareEvent::ConnectionIssue(third_party.to_string()));
+        let texts = render_texts(&ctx, &mut state);
+        assert_eq!(
+            control_state(&ctx, "share-status").unwrap().text,
+            "已连接",
+            "在线期间的连接问题不得把有效会话显示为离线"
+        );
+        assert!(
+            texts.iter().any(|text| text == third_party),
+            "连接问题应记入专页日志：{texts:?}"
+        );
+        assert!(
+            texts.iter().all(|text| !text.ends_with("将自动重试")),
+            "在线期间的连接问题不得显示成正在重试：{texts:?}"
+        );
     }
 }

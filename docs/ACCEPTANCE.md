@@ -62,6 +62,7 @@ CLI e2e 用例位于 `crates/bt-cli/tests/e2e.rs` 与 `crates/bt-cli/tests/pair_
 | CLP-03 | 中文文本、单文件、多文件、空文件、两端大小设置不同 | 允许等于上限，任一端超限弹窗拒传，随后仍能在同一会话复制粘贴 |
 | CLP-04 | 传输中改选、停用、中断、接收方再次复制、非法文件名 | 不写入不完整的批次，不覆盖接收期间本机的新复制，不越出缓存目录 |
 | CLP-05 | 专页和其他页超限、托盘状态、普通接收并行 | 可见的超限提示，进度与简要日志只在专页显示，普通任务、历史和落盘日志不增加共享条目 |
+| CLP-06 | 握手前后状态与未上线失败诊断、恢复及上线后断线 | 握手完成前（未上线）失败通过 `ConnectionIssue(String)` 单独诊断，不发送 `Connected` 或 `Disconnected`；相同原因重复出现合并为一条，恢复联机后清除；只有真正建立连接后的中断才发送 `Disconnected`；原协议 v1 与已配对、互选等共享授权条件不变 |
 
 自动验证入口为 `cargo test -p bt-app -p bt-engine clipboard`、`cargo test -p bt-gui -p bt-transport` 和 `cargo run -p bt-gui -- --selftest`。双端内存流和模拟设备用于验证应用逻辑。仅在隔离的 Xvfb 显示器中可运行 `BT_TEST_XVFB="$DISPLAY" cargo test -p bt-platform isolated_x11_copy_and_paste -- --ignored`，该项测试会写入虚拟桌面的剪贴板。真机需分 Windows 与 Linux 双向验证系统配对、蓝牙监听、断开重连、文件管理器粘贴、托盘提示和普通接收并行。
 

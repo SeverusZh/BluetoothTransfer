@@ -6,11 +6,18 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use bt_core::DeviceId;
-use windows::Networking::Sockets::StreamSocket;
+use windows::Devices::Bluetooth::BluetoothDevice;
+use windows::Devices::Bluetooth::Rfcomm::RfcommDeviceService;
+use windows::Networking::Sockets::{SocketProtectionLevel, StreamSocket};
 use windows::Storage::Streams::{DataReader, DataReaderLoadOperation, DataWriter, InputStreamOptions};
 
-use super::winrt_error;
-use crate::{TransportResult, TransportStream};
+use super::diagnostics::{
+    clipboard_accept_error, connect_stage_error, emit, hresult_detail, protection_category, AcceptDiagnostics,
+    AcceptStage,
+};
+use super::identity::socket_peer_from_information;
+use super::query_system_paired_result;
+use crate::{AcceptHandler, TransportResult, TransportStream};
 
 const CLIPBOARD_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIPBOARD_READ_CHUNK: usize = 64 * 1024;
@@ -26,17 +33,94 @@ pub(super) struct ClipboardStream {
     read_buffer: Vec<u8>,
     read_offset: usize,
     wake: Arc<WakeSignal>,
+    _service_lifetime: Option<ClipboardServiceObjects>,
+}
+
+struct ClipboardServiceObjects {
+    _bluetooth: BluetoothDevice,
+    _service: RfcommDeviceService,
+}
+
+pub(super) fn accepts_clipboard_protection(level: SocketProtectionLevel) -> bool {
+    level == SocketProtectionLevel::BluetoothEncryptionWithAuthentication
+}
+
+fn resolve_incoming(socket: &StreamSocket) -> TransportResult<DeviceId> {
+    let deadline = Instant::now() + super::INCOMING_QUERY_TIMEOUT;
+    let information = socket
+        .Information()
+        .map_err(|error| clipboard_accept_error(AcceptStage::SocketAccess, Some(hresult_detail(error.code()))))?;
+    let peer = socket_peer_from_information(&information, deadline)?;
+    let protection = information
+        .ProtectionLevel()
+        .map_err(|error| clipboard_accept_error(AcceptStage::Protection, Some(hresult_detail(error.code()))))?;
+    if !accepts_clipboard_protection(protection) {
+        return Err(clipboard_accept_error(
+            AcceptStage::Protection,
+            Some(format!("实际保护级别 {}", protection_category(protection))),
+        ));
+    }
+    if query_system_paired_result(&peer, deadline)? {
+        Ok(peer)
+    } else {
+        Err(clipboard_accept_error(AcceptStage::Pairing, Some("未配对".to_string())))
+    }
+}
+
+pub(super) fn accept_socket(socket: StreamSocket, callback: AcceptHandler, diagnostics: Option<AcceptDiagnostics>) {
+    let peer = match resolve_incoming(&socket) {
+        Ok(peer) => peer,
+        Err(error) => {
+            emit(diagnostics.as_ref(), error);
+            let _ = socket.Close();
+            return;
+        }
+    };
+    match ClipboardStream::new(socket, Some(peer)) {
+        Ok(stream) => callback(Box::new(stream)),
+        Err(error) => emit(diagnostics.as_ref(), error),
+    }
 }
 
 impl ClipboardStream {
     pub(super) fn new(socket: StreamSocket, peer: Option<DeviceId>) -> TransportResult<Self> {
-        let input = socket.InputStream().map_err(winrt_error)?;
-        let reader = DataReader::CreateDataReader(&input).map_err(winrt_error)?;
+        Self::create(socket, peer, None)
+    }
+
+    pub(super) fn with_service(
+        socket: StreamSocket,
+        peer: Option<DeviceId>,
+        bluetooth: BluetoothDevice,
+        service: RfcommDeviceService,
+    ) -> TransportResult<Self> {
+        Self::create(
+            socket,
+            peer,
+            Some(ClipboardServiceObjects {
+                _bluetooth: bluetooth,
+                _service: service,
+            }),
+        )
+    }
+
+    fn create(
+        socket: StreamSocket,
+        peer: Option<DeviceId>,
+        service_lifetime: Option<ClipboardServiceObjects>,
+    ) -> TransportResult<Self> {
+        let input = socket
+            .InputStream()
+            .map_err(|error| connect_stage_error("流构造", "StreamSocket.InputStream", error))?;
+        let reader = DataReader::CreateDataReader(&input)
+            .map_err(|error| connect_stage_error("流构造", "DataReader.CreateDataReader", error))?;
         reader
             .SetInputStreamOptions(InputStreamOptions::Partial)
-            .map_err(winrt_error)?;
-        let output = socket.OutputStream().map_err(winrt_error)?;
-        let writer = DataWriter::CreateDataWriter(&output).map_err(winrt_error)?;
+            .map_err(|error| connect_stage_error("流构造", "DataReader.SetInputStreamOptions", error))?;
+        let output = socket
+            .OutputStream()
+            .map_err(|error| connect_stage_error("流构造", "StreamSocket.OutputStream", error))?;
+        let writer = DataWriter::CreateDataWriter(&output)
+            .map_err(|error| connect_stage_error("流构造", "DataWriter.CreateDataWriter", error))?;
         Ok(Self {
             socket,
             reader,
@@ -48,6 +132,7 @@ impl ClipboardStream {
             read_buffer: Vec::new(),
             read_offset: 0,
             wake: Arc::new(WakeSignal::default()),
+            _service_lifetime: service_lifetime,
         })
     }
 }
@@ -109,18 +194,37 @@ impl Write for ClipboardStream {
             .writer
             .StoreAsync()
             .map_err(|error| std::io::Error::other(format!("WinRT 提交写入失败：{error}")))?;
-        await_u32_operation(operation, self.write_timeout, "WinRT 写入超时")?;
+        let written = await_u32_operation(operation, self.write_timeout, "WinRT 写入超时")?;
+        ensure_store_complete(written, buffer.len())?;
         Ok(buffer.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
+        let pending = self
+            .writer
+            .UnstoredBufferLength()
+            .map_err(|error| std::io::Error::other(format!("WinRT 读取待写长度失败：{error}")))?;
+        if pending == 0 {
+            return Ok(());
+        }
         let operation = self
             .writer
             .StoreAsync()
             .map_err(|error| std::io::Error::other(format!("WinRT 刷新失败：{error}")))?;
         let timeout = self.write_timeout.or(Some(CLIPBOARD_FLUSH_TIMEOUT));
-        await_u32_operation(operation, timeout, "WinRT 刷新超时")?;
+        let written = await_u32_operation(operation, timeout, "WinRT 刷新超时")?;
+        ensure_store_complete(written, pending as usize)
+    }
+}
+
+fn ensure_store_complete(written: u32, expected: usize) -> std::io::Result<()> {
+    if written as usize == expected {
         Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::WriteZero,
+            format!("WinRT 写入长度不一致：{written}/{expected}"),
+        ))
     }
 }
 
@@ -232,6 +336,26 @@ where
     }
 }
 
+pub(super) fn await_winrt<T, F, C>(
+    future: F,
+    cancel: C,
+    deadline: Instant,
+) -> std::io::Result<Option<windows::core::Result<T>>>
+where
+    F: Future<Output = windows::core::Result<T>>,
+    C: FnOnce(),
+{
+    let signal = Arc::new(WakeSignal::default());
+    let mut future = pin!(future);
+    match wait_until(future.as_mut(), &signal, Some(deadline))? {
+        Some(result) => Ok(Some(result)),
+        None => {
+            cancel();
+            Ok(None)
+        }
+    }
+}
+
 fn await_u32_operation(
     operation: DataReaderLoadOperation,
     timeout: Option<Duration>,
@@ -330,5 +454,23 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(result, 7);
+    }
+
+    #[test]
+    fn short_store_is_reported_as_write_failure() {
+        assert!(ensure_store_complete(4, 4).is_ok());
+        let error = ensure_store_complete(3, 4).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
+    }
+
+    #[test]
+    fn clipboard_requires_authenticated_encryption() {
+        assert!(accepts_clipboard_protection(
+            SocketProtectionLevel::BluetoothEncryptionWithAuthentication
+        ));
+        assert!(!accepts_clipboard_protection(
+            SocketProtectionLevel::BluetoothEncryptionAllowNullAuthentication
+        ));
+        assert!(!accepts_clipboard_protection(SocketProtectionLevel::PlainSocket));
     }
 }
