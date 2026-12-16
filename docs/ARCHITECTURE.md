@@ -22,7 +22,7 @@
 - 迁移工具
 - 自检
 
-当前交付为 2.2.0 重构版本：GUI、CLI、引擎、存储与平台集成均已接线，真实蓝牙与 Windows 路径的验证边界见下文。
+当前交付为 2.2.1-alpha.1 预发布版本：GUI、CLI、引擎、存储与平台集成均已接线，真实蓝牙与 Windows 路径的验证边界见下文。
 
 ## crate 依赖图与职责边界
 
@@ -184,12 +184,15 @@ Windows：
 
 ## 版本与发布
 
-- 整个工作区共用单一版本号，当前为 2.2.0，写在根 Cargo.toml 的 workspace.package 中。
+- 整个工作区共用单一版本号，当前为 2.2.1-alpha.1，写在根 Cargo.toml 的 workspace.package 中。
+- 版本号支持 `x.y.z` 以及 `x.y.z-alpha.N`、`x.y.z-beta.N`、`x.y.z-rc.N`。
 - 构建工具链固定在根 `rust-toolchain.toml`，当前为 1.100.1，含 rustfmt 与 clippy；质量门禁与发布构建使用同一版本。
 - MSRV 当前为 1.95，与 `clippy.toml` 的 `msrv`、README 和 CI 的 MSRV 构建任务一致；`cargo xtask msrv` 校验 workspace 声明不低于依赖要求。
-- 发布标签形如 v2.2.0；标签必须与工作区版本一致，由 CI 校验。
+- 发布标签形如 `v<version>`；标签必须与工作区版本一致，由 CI 校验。
+- 预发布仅由精确的 `v<version>` 标签触发，不合入 main，不标记为 latest；main 只发布稳定版。
 - CI 矩阵覆盖 ubuntu-latest 与 windows-latest，执行格式化、静态检查、测试、发布构建与 GUI 自检。
 - 发布产物：cli-only 压缩包、GUI 单文件可执行、NSIS 安装器、deb 与 AppImage；发布流程只允许在 CI 里执行。
+- 预发布产物文件名保留完整 SemVer；Windows 文件资源数值版本为 `x.y.z.0`，Linux `.deb` 包内版本使用 `~` 形式，例如 `x.y.z-alpha.N` 对应 `x.y.z~alpha.N`。
 - CLI 的 --version、GUI 标题版本、安装器脚本与 CI 版本校验都读取同一份 workspace.package.version；变更记录写入 CHANGELOG.md。
 - 契约版本记在 bt-api 的 CONTRACT_VERSION，当前为 4；经 bt-api 暴露的公开结构新增或删除字段属于不兼容变更，必须同时递增版本并在本节记录。
 - 版本 4：ShareEvent 新增 ConnectionIssue(String)，未进入联机状态（握手完成前）的连接失败单独诊断，不发送 Connected 或 Disconnected；相同原因重复出现合并为一条，恢复联机后清除；只有真正建立连接后的中断才发送 Disconnected。公开枚举的穷尽匹配需要补充分支；原协议 v1 与共享授权条件不变。

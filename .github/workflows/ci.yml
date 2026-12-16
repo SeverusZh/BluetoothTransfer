@@ -22,6 +22,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.read.outputs.version }}
+      prerelease: ${{ steps.read.outputs.prerelease }}
+      publish: ${{ steps.read.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
 
@@ -30,20 +32,29 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version=$(awk '/^\[workspace\.package\]/{block=1;next} /^\[/{block=0} block && /^version[[:space:]]*=/{gsub(/[^0-9.]/,"");print;exit}' Cargo.toml)
-          if [ -z "$version" ]; then
-            echo "无法从 Cargo.toml 读取 workspace.package.version" >&2
-            exit 1
-          fi
-          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "版本号 $version 不是 x.y.z 形式" >&2
-            exit 1
-          fi
-          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
-            echo "标签 ${GITHUB_REF_NAME} 与工作区版本 v${version} 不一致" >&2
-            exit 1
-          fi
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "packaging")
+          from release_version import is_prerelease_version, read_workspace_version, should_publish, tag_matches_version
+
+          try:
+              version = read_workspace_version(Path("Cargo.toml"))
+          except ValueError as error:
+              print(error, file=sys.stderr)
+              raise SystemExit(1)
+          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if ref_type == "tag" and not tag_matches_version(ref_name, version):
+              print(f"标签 {ref_name} 与工作区版本 v{version} 不一致", file=sys.stderr)
+              raise SystemExit(1)
+          print(f"version={version}")
+          print(f"prerelease={'true' if is_prerelease_version(version) else 'false'}")
+          publish = should_publish(os.environ.get("GITHUB_EVENT_NAME", ""), os.environ.get("GITHUB_REF", ""), version)
+          print(f"publish={'true' if publish else 'false'}")
+          PY
 
   quality:
     name: 质量门禁
@@ -277,8 +288,9 @@ jobs:
     name: 发布 Release
     needs: [version, quality, msrv, windows-package, linux-package]
     if: >-
-      github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) ||
-      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) ||
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') &&
+      needs.version.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -359,10 +371,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
         run: |
           set -euo pipefail
           tag="v${VERSION}"
           args=(release create "$tag" --target "$GITHUB_SHA" --title "蓝牙传输 ${tag}")
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease --latest=false --verify-tag)
+          fi
           if [ -f release-notes.md ]; then
             args+=(--notes-file release-notes.md)
           else
@@ -382,14 +398,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
         run: |
           set -euo pipefail
           tag="v${VERSION}"
           is_draft=$(gh release view "$tag" --json isDraft --jq '.isDraft')
           is_prerelease=$(gh release view "$tag" --json isPrerelease --jq '.isPrerelease')
-          if [ "$is_draft" != "false" ] || [ "$is_prerelease" != "false" ]; then
-            echo "Release ${tag} 状态异常：draft=${is_draft} prerelease=${is_prerelease}" >&2
+          if [ "$is_draft" != "false" ] || [ "$is_prerelease" != "$PRERELEASE" ]; then
+            echo "Release ${tag} 状态异常：draft=${is_draft} prerelease=${is_prerelease}，期望 prerelease=${PRERELEASE}" >&2
             exit 1
           fi
           count=$(gh release view "$tag" --json assets --jq '.assets | length')
+          expected=$(( $(find artifacts -type f | wc -l) + 1 ))
+          if [ "$count" -ne "$expected" ]; then
+            echo "Release ${tag} 资产数量异常：期望 ${expected} 个，实际 ${count} 个" >&2
+            exit 1
+          fi
           echo "::notice::Release ${tag} 已发布，资产 ${count} 个"

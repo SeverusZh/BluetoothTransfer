@@ -14,6 +14,9 @@ SetCompressorDictSize 64
 !ifndef OUTPUT_FILE
   !define OUTPUT_FILE "..\..\dist\BluetoothTransfer-${VERSION}-setup.exe"
 !endif
+!ifndef NUMERIC_VERSION
+  !define NUMERIC_VERSION "${VERSION}.0"
+!endif
 
 !define APP_NAME "蓝牙传输"
 !define APP_EXE "bt-gui.exe"
@@ -30,7 +33,7 @@ ShowInstDetails show
 ShowUninstDetails show
 BrandingText "${APP_NAME}"
 
-VIProductVersion "${VERSION}.0"
+VIProductVersion "${NUMERIC_VERSION}"
 VIAddVersionKey /LANG=2052 "ProductName" "${APP_NAME}"
 VIAddVersionKey /LANG=2052 "FileDescription" "${APP_NAME} 安装器"
 VIAddVersionKey /LANG=2052 "FileVersion" "${VERSION}"

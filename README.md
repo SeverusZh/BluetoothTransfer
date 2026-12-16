@@ -1,7 +1,7 @@
 # 蓝牙传输
 
 [![CI](https://github.com/SeverusZh/BluetoothTransfer/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SeverusZh/BluetoothTransfer/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-2.2.0-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.2.1--alpha.1-blue)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 跨平台蓝牙文件传输工具，Rust 重写版本。图形界面与命令行共用同一套后端，覆盖设备发现、配对、OPP 与私有助手通道发送、断点续传、接收、记录、迁移与自检。
@@ -9,7 +9,7 @@
 发送页支持文本框 Ctrl+V 原生粘贴；剪贴板中的文件、图片或文本可作为待发送文件加入，单文件待发送项可直接编辑发送文件名，改动只影响发送名称，不修改本地文件。待发送列表可整体打包为一个 zip 发送，可在打包按钮右侧自定义压缩包名，留空时生成带时间戳的默认名，累计源大小上限 4 GiB。底部状态栏使用固定名称与状态灯，状态变化只更新灯色与悬停说明。
 
 - 仓库：https://github.com/SeverusZh/BluetoothTransfer
-- 版本：2.2.0
+- 版本：2.2.1-alpha.1
 - 许可证：MIT
 - 工具链：固定 1.100.1，MSRV 1.95
 
@@ -28,7 +28,9 @@
 
 ## 下载与安装
 
-发布由 `.github/workflows/ci.yml` 负责：`main` 上的质量门禁与 Windows、Linux 打包全部通过后，自动读取根 `Cargo.toml` 的 `workspace.package.version`，创建 `v<version>` 标签并发布 Release，不需要人工打标签或手动触发。推送 `v*` 标签与在 `main` 上手动 dispatch 是兼容与兜底路径；同名 Release 已存在时幂等跳过。v2.2.0 资产在流水线首次于 `main` 通过后生成。
+发布由 `.github/workflows/ci.yml` 负责：`main` 上的质量门禁与 Windows、Linux 打包全部通过后，自动读取根 `Cargo.toml` 的 `workspace.package.version`，创建 `v<version>` 标签并发布稳定版 Release，不需要人工打标签或手动触发。预发布版本只由精确的 `v<version>` 标签触发，不合入 `main`，不标记为 latest；同名 Release 已存在时幂等跳过。
+
+### 稳定版 2.2.0
 
 | 平台 | 产物 | 文件名 |
 | --- | --- | --- |
@@ -46,9 +48,21 @@
 - [bluetooth-transfer_2.2.0_amd64.deb](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.2.0/bluetooth-transfer_2.2.0_amd64.deb)
 - [BluetoothTransfer-2.2.0-x86_64.AppImage](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.2.0/BluetoothTransfer-2.2.0-x86_64.AppImage)
 
+### 预发布 2.2.1-alpha.1
+
+预发布不合入 `main`，也不更新 latest；稳定版仍为 2.2.0。Windows 安装器会覆盖 `%LOCALAPPDATA%\Programs\BluetoothTransfer` 下的同一安装位置，复测推荐使用绿色包。建议两端先退出原托盘程序，再同时换用本预发布版。真机蓝牙互通尚未确认；反馈请提供两端共享页显示的错误阶段与错误码，并遮盖设备名称与地址。
+
+| 平台 | 产物 | 下载 |
+| --- | --- | --- |
+| Windows | 安装器 | [BluetoothTransfer-2.2.1-alpha.1-setup.exe](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.2.1-alpha.1/BluetoothTransfer-2.2.1-alpha.1-setup.exe) |
+| Windows | 图形界面绿色包 | [BluetoothTransfer-2.2.1-alpha.1-windows-x64.zip](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.2.1-alpha.1/BluetoothTransfer-2.2.1-alpha.1-windows-x64.zip) |
+| Windows | cli-only 包 | [BluetoothTransfer-2.2.1-alpha.1-cli-windows-x64.zip](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.2.1-alpha.1/BluetoothTransfer-2.2.1-alpha.1-cli-windows-x64.zip) |
+| Linux | deb 包 | [bluetooth-transfer_2.2.1-alpha.1_amd64.deb](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.2.1-alpha.1/bluetooth-transfer_2.2.1-alpha.1_amd64.deb) |
+| Linux | AppImage | [BluetoothTransfer-2.2.1-alpha.1-x86_64.AppImage](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.2.1-alpha.1/BluetoothTransfer-2.2.1-alpha.1-x86_64.AppImage) |
+
 ### Windows
 
-- 安装器：per-user 安装到 `%LOCALAPPDATA%\Programs\BluetoothTransfer`，写入 `HKCU`，不申请管理员权限；默认创建开始菜单项与卸载入口，可选资源管理器右键菜单、SendTo 快捷方式与开机自启。静默安装为 `BluetoothTransfer-2.2.0-setup.exe /S`。
+- 安装器：per-user 安装到 `%LOCALAPPDATA%\Programs\BluetoothTransfer`，写入 `HKCU`，不申请管理员权限；默认创建开始菜单项与卸载入口，可选资源管理器右键菜单、SendTo 快捷方式与开机自启。静默安装为 `BluetoothTransfer-<version>-setup.exe /S`。
 - 绿色包：解压后直接运行 `bt-gui.exe`，包内附 `LICENSE`，仓库存在 `README.md` 时一并打入。
 - cli-only 包：`bt.exe` 与 `btrecv.exe`，不链接 GUI 依赖，适合脚本与服务器环境。
 - 升级只覆盖程序文件，保留 `%LOCALAPPDATA%\BlueToothTransfer` 与 `%APPDATA%\BlueToothTransfer` 下的配置、记录与日志。
@@ -58,7 +72,7 @@
 
 ### Linux
 
-- deb 包：`sudo apt install ./bluetooth-transfer_2.2.0_amd64.deb`，安装 `/usr/bin/bt-gui`、`/usr/bin/bt`、`/usr/bin/btrecv`、桌面文件与图标。`postinst`/`postrm` 只尝试刷新桌面数据库与图标缓存，失败不阻断安装。
+- deb 包：`sudo apt install ./bluetooth-transfer_<version>_amd64.deb`，安装 `/usr/bin/bt-gui`、`/usr/bin/bt`、`/usr/bin/btrecv`、桌面文件与图标。`postinst`/`postrm` 只尝试刷新桌面数据库与图标缓存，失败不阻断安装。
 - AppImage：`chmod +x` 后直接运行；无 FUSE 环境使用 `APPIMAGE_EXTRACT_AND_RUN=1`。
 - 运行依赖 BlueZ 提供的 `org.bluez` D-Bus 服务；图形界面还需要 X11 或 Wayland 会话。
 
@@ -344,6 +358,7 @@ CI 在 `.github/workflows/ci.yml` 中按触发事件运行：`版本校验` 读�
 10. 2.1.0 的 Windows 托盘图标在真实桌面的显示、最小化与关闭到托盘、资源管理器重启后的图标恢复，以及托盘失效时的窗口自动恢复；本机只验证 Windows 目标类型检查与图标资源结构。
 11. 2.1.1 在 Windows/macOS 真实桌面以及真实蓝牙传输中的状态栏与自定义压缩包名交互；本机仅在 Xvfb 与 Mock 后端下实际操作验证输入、打包入队、默认时间戳命名和底栏固定名称。
 12. 2.2.0 的共享剪贴板仍需两台真机验证蓝牙互连、系统剪贴板和托盘交互，尤其是 Windows 与 Linux 互通及不同 Wayland 桌面的选区桥接。
+13. 2.2.1-alpha.1 的 Windows 共享剪贴板连接识别、系统配对复核与握手前错误诊断仍需两台真机复测，真机蓝牙互通尚未确认。
 
 开发阶段的验收记录与上述边界的细节见 `docs/ACCEPTANCE.md`，发布侧边界见 `docs/RELEASE.md`。
 

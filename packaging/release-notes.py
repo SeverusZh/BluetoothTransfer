@@ -9,9 +9,10 @@ import re
 import sys
 from pathlib import Path
 
+from release_version import is_valid_version
+
 ROOT = Path(__file__).resolve().parents[1]
-HEADING = re.compile(r"^##\s+(?P<version>\d+\.\d+\.\d+)(?:\s|$)")
-VERSION_PATTERN = re.compile(r"^\d+\.\d+\.\d+$")
+HEADING = re.compile(r"^##\s+(?P<version>\S+)(?:\s|$)")
 
 
 def extract_version_section(text: str, version: str) -> str | None:
@@ -39,13 +40,13 @@ def extract_version_section(text: str, version: str) -> str | None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", required=True, help="版本号，格式 x.y.z")
+    parser.add_argument("--version", required=True, help="版本号，格式 x.y.z 或 x.y.z-{alpha,beta,rc}.N")
     parser.add_argument("--changelog", type=Path, default=ROOT / "CHANGELOG.md", help="CHANGELOG 路径")
     parser.add_argument("--output", type=Path, help="说明输出文件，默认写标准输出")
     args = parser.parse_args()
 
-    if not VERSION_PATTERN.match(args.version):
-        print(f"版本号 {args.version} 不是 x.y.z 形式", file=sys.stderr)
+    if not is_valid_version(args.version):
+        print(f"版本号 {args.version} 不受支持，只接受 x.y.z 或 x.y.z-{{alpha,beta,rc}}.N（N 为正整数）", file=sys.stderr)
         return 2
     try:
         text = args.changelog.read_text(encoding="utf-8")

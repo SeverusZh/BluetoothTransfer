@@ -7,14 +7,19 @@ makensis 也不会按系统 ANSI 代码页读取中文。
 
 import argparse
 import os
-import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSION_PATTERN = re.compile(r"^\d+\.\d+\.\d+$")
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / "packaging"))
+from release_version import is_valid_version
+
+
+def numeric_version(version: str) -> str:
+    return f"{version.split('-', 1)[0]}.0"
 
 
 def find_makensis(explicit: str | None) -> Path | None:
@@ -36,14 +41,17 @@ def find_makensis(explicit: str | None) -> Path | None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", required=True, help="安装器版本，格式 x.y.z")
+    parser.add_argument("--version", required=True, help="安装器版本，格式 x.y.z 或 x.y.z-{alpha,beta,rc}.N")
     parser.add_argument("--build-dir", default=str(ROOT / "target" / "release"), help="包含 exe 的构建目录")
     parser.add_argument("--output", help="输出安装器路径，默认写入 dist")
     parser.add_argument("--makensis", help="makensis 可执行文件路径")
     args = parser.parse_args()
 
-    if not VERSION_PATTERN.match(args.version):
-        print(f"版本号 {args.version} 不是 x.y.z 形式", file=sys.stderr)
+    if not is_valid_version(args.version):
+        print(
+            f"版本号 {args.version} 不受支持，只接受 x.y.z 或 x.y.z-{{alpha,beta,rc}}.N（N 为正整数）",
+            file=sys.stderr,
+        )
         return 2
     makensis = find_makensis(args.makensis)
     if makensis is None or not makensis.is_file():
@@ -63,6 +71,7 @@ def main() -> int:
         f"{option}INPUTCHARSET",
         "UTF8",
         f"{option}DVERSION={args.version}",
+        f"{option}DNUMERIC_VERSION={numeric_version(args.version)}",
         f"{option}DBUILD_DIR={build_dir}",
         f"{option}DOUTPUT_FILE={output}",
         str(script),

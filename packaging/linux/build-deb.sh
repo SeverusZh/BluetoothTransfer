@@ -15,6 +15,11 @@ if [ -z "$VERSION" ]; then
   exit 1
 fi
 
+DEB_VERSION=$VERSION
+case "$VERSION" in
+  *-*) DEB_VERSION="${VERSION%%-*}~${VERSION#*-}" ;;
+esac
+
 for binary in bt-gui bt btrecv; do
   if [ ! -x "$BUILD_DIR/$binary" ]; then
     echo "缺少 $BUILD_DIR/$binary，请先运行 cargo build --release -p bt-gui -p bt-cli" >&2
@@ -42,7 +47,7 @@ done
 
 cat > "$STAGE/DEBIAN/control" <<EOF
 Package: bluetooth-transfer
-Version: $VERSION
+Version: $DEB_VERSION
 Section: utils
 Priority: optional
 Architecture: $ARCH

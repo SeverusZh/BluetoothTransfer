@@ -2,9 +2,10 @@
 
 ## 版本
 
-- 工作区单一版本号写在根 `Cargo.toml` 的 `workspace.package.version`，当前为 2.2.0。
+- 工作区单一版本号写在根 `Cargo.toml` 的 `workspace.package.version`，当前为 2.2.1-alpha.1。
+- 版本号支持 `x.y.z` 以及 `x.y.z-alpha.N`、`x.y.z-beta.N`、`x.y.z-rc.N`，N 为正整数。
 - 发布标签必须是 `v<version>`；版本校验作业会在标签与工作区版本不一致时直接失败。
-- `main` 上的质量门禁与打包全部通过后自动创建标签并发布，不需要人工打标签或手动触发。
+- 预发布只能由精确的 `v<version>` 标签触发，不合入 main，不标记为 latest；`main` 上的质量门禁与打包全部通过后只自动创建稳定版标签并发布，不需要人工打标签或手动触发。
 - 发布流程只允许在 CI 中执行；本地脚本用于验证打包逻辑，不代替 Windows 真机安装验证。
 
 ## 发布流水线
@@ -16,9 +17,9 @@
 | 事件 | 门禁与打包 | 发布 |
 | --- | --- | --- |
 | `pull_request` | 执行 | 不执行 |
-| `push` 到 `main` | 执行 | 执行 |
-| `workflow_dispatch` 在 `main` | 执行 | 执行 |
-| `push` 标签 `v*` | 执行 | 执行，标签必须等于工作区版本 |
+| `push` 到 `main` | 执行 | 仅在稳定版时执行 |
+| `workflow_dispatch` 在 `main` | 执行 | 仅在稳定版时执行 |
+| `push` 标签 `v*` | 执行 | 执行，标签必须等于工作区版本；预发布仅由精确标签触发 |
 | `workflow_dispatch` 在其它分支 | 执行 | 不执行 |
 
 ### 作业依赖
@@ -30,16 +31,17 @@ version ──┬── quality ──────────┐
 msrv ──────────────────────────┘
 ```
 
-- `version`：从根 `Cargo.toml` 的 `workspace.package.version` 读取版本，校验 `x.y.z` 形式；标签触发时还要求 `v<version>` 与标签名一致。
+- `version`：从根 `Cargo.toml` 的 `workspace.package.version` 读取版本，校验 `x.y.z` 或 `x.y.z-{alpha,beta,rc}.N` 形式；标签触发时还要求 `v<version>` 与标签名一致。
 - `quality`：双平台执行 MSRV 元数据检查、格式化、Clippy `-D warnings`、测试、发布构建、纯 CLI 构建与 GUI 自检。
 - `msrv`：用 1.95.0 执行 `cargo check --workspace --all-targets`。
 - `windows-package`：release 构建、NSIS 编码校验、生成安装器、PE 子系统与资源校验、GUI zip 与 cli-only zip、体积断言、校验和，上传 `windows-release`。
 - `linux-package`：release 构建、`.deb`、AppImage、体积断言、校验和，上传 `linux-release`。
-- `publish`：依赖以上全部作业，下载全部 artifact，生成 `combined-sha256sums.txt`，用 CHANGELOG 对应版本段落生成说明，发布非 draft、非 prerelease 的 Release 并附全部资产。
+- `publish`：依赖以上全部作业，下载全部 artifact，生成 `combined-sha256sums.txt`，用 CHANGELOG 对应版本段落生成说明，发布非 draft 的 Release 并附全部资产；稳定版为非 prerelease 并更新 latest，预发布标记 prerelease 且不更新 latest。
 
 ### 幂等与版本
 
 - 版本唯一来源是 `Cargo.toml` 的 `workspace.package.version`，流水线不写死版本号。
+- `main` 上工作区版本为预发布时只执行门禁与打包，不创建标签或 Release；预发布只走精确标签。
 - Release `v<version>` 已存在时记录 notice 并跳过发布，退出码 0，不覆盖已发布资产。
 - 标签 `v<version>` 已存在且指向当前提交时继续创建 Release，覆盖标签触发与重跑场景。
 - 标签 `v<version>` 已存在但指向其它提交时记录 notice 并跳过，绝不移动标签。
@@ -59,7 +61,7 @@ msrv ─────────────────────────
 
 ### 失败排查
 
-- 版本校验失败：检查 `Cargo.toml` 的 `workspace.package.version` 与标签名是否一致。
+- 版本校验失败：检查 `Cargo.toml` 的 `workspace.package.version` 是否符合受支持格式，以及标签名是否与 `v<version>` 一致。
 - Windows 打包失败：查看 `Windows 打包` 作业的编码校验、安装器生成与 PE 校验步骤；`winresource` 需要 Windows SDK 的 `rc.exe`，`windows-latest` 自带。
 - Linux 打包失败：查看依赖安装、appimagetool 下载与体积断言。
 - 发布失败：查看 `发布前检查` 的 notice 与 `创建 Release` 的 `gh` 输出；Release 已存在时按设计跳过，不是失败。
@@ -82,6 +84,8 @@ msrv ─────────────────────────
 发布构建使用根 `Cargo.toml` 的 release 配置：`opt-level = "z"`、`lto = true`、`codegen-units = 1`、`panic = "abort"`、`strip = true`。
 
 ## 产物结构
+
+产物文件名中的 `<version>` 始终保留完整 SemVer，例如 `2.2.1-alpha.1`。Windows 文件与安装器的数值资源版本取 `x.y.z.0`；Linux `.deb` 的包内 `Version` 字段使用 `~` 形式，例如 `2.2.1-alpha.1` 对应 `2.2.1~alpha.1`。
 
 Windows GUI 绿色包：
 
@@ -231,19 +235,19 @@ cargo build --release -p bt-gui -p bt-cli
 # 纯 CLI
 cargo build --release -p bt-cli --no-default-features
 
-# Linux 包
-VERSION=2.2.0 packaging/linux/build-deb.sh
-VERSION=2.2.0 APPIMAGETOOL=/path/to/appimagetool packaging/linux/build-appimage.sh
+# Linux 包，产物文件名保留完整 SemVer
+VERSION=2.2.1-alpha.1 packaging/linux/build-deb.sh
+VERSION=2.2.1-alpha.1 APPIMAGETOOL=/path/to/appimagetool packaging/linux/build-appimage.sh
 
-# Windows 安装器：显式 UTF-8 输入字符集，输出 dist/BluetoothTransfer-2.2.0-setup.exe
-python3 packaging/windows/build-installer.py --version 2.2.0 --build-dir target/release
+# Windows 安装器：显式 UTF-8 输入字符集，输出 dist/BluetoothTransfer-2.2.1-alpha.1-setup.exe
+python3 packaging/windows/build-installer.py --version 2.2.1-alpha.1 --build-dir target/release
 
 # 安装器源码编码与 PE 子系统校验
 python3 packaging/windows/check-nsi-encoding.py
 python3 packaging/windows/verify-pe.py target/release/bt-gui.exe target/release/bt.exe target/release/btrecv.exe
 
 # 从 CHANGELOG 抽取发布说明
-python3 packaging/release-notes.py --version 2.2.0 --output release-notes.md
+python3 packaging/release-notes.py --version 2.2.1-alpha.1 --output release-notes.md
 ```
 
 ## 图标
