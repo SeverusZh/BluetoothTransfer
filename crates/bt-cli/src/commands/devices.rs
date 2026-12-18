@@ -2,14 +2,14 @@ use std::io::{IsTerminal, Write};
 use std::time::{Duration, Instant};
 
 use bt_api::{Device, Event, PairOperationId, PinPromptKind, PinRequestId, ScanOptions};
-use bt_core::{AssistantState, BtErrorKind, DeviceId};
+use bt_core::{AssistantState, BtError, BtErrorKind, DeviceId};
 use crossbeam_channel::{RecvTimeoutError, TryRecvError};
 use serde::Serialize;
 
 use crate::backend::{find_device, Context};
 use crate::cli::{AliasArgs, DetectArgs, FavoriteArgs, ListArgs, PairArgs, ScanArgs, SortArg};
 use crate::error::{CliError, EXIT_FAILED, EXIT_NOT_FOUND, EXIT_OK};
-use crate::input::{LineStatus, SharedInput};
+use crate::input::{LineStatus, PromptInputLease, SharedInput};
 use crate::output::{emit_event, emit_result, event_to_json, Table};
 use crate::signal;
 
@@ -162,6 +162,29 @@ pub fn scan(ctx: &Context, args: &ScanArgs) -> Result<u8, CliError> {
 struct PendingCliInput {
     request: PinRequestId,
     pin_prompt: bool,
+    lease: PromptInputLease,
+}
+
+struct ScrubText(String);
+
+impl ScrubText {
+    fn new(text: String) -> Self {
+        Self(text)
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn char_count(&self) -> usize {
+        self.0.chars().count()
+    }
+}
+
+impl Drop for ScrubText {
+    fn drop(&mut self) {
+        crate::input::scrub_secret(&mut self.0);
+    }
 }
 
 pub fn pair(ctx: &Context, args: &PairArgs) -> Result<u8, CliError> {
@@ -175,6 +198,29 @@ pub fn pair(ctx: &Context, args: &PairArgs) -> Result<u8, CliError> {
     )
 }
 
+fn discard_stale_pair_prompts(ctx: &Context) {
+    while let Ok(event) = ctx.events.try_recv() {
+        if let Event::PairPrompt { request, .. } = event {
+            let _ = ctx.backend.answer_prompt(request.id, false);
+        }
+    }
+}
+
+fn prompt_gone(error: &BtError) -> bool {
+    matches!(error.kind(), BtErrorKind::NotFound | BtErrorKind::Canceled)
+}
+
+fn reject_current_prompt(
+    ctx: &Context,
+    active_request: &Option<PinRequestId>,
+    pending_input: &mut Option<PendingCliInput>,
+) {
+    let request = pending_input.take().map(|pending| pending.request).or(*active_request);
+    if let Some(request) = request {
+        let _ = ctx.backend.answer_prompt(request, false);
+    }
+}
+
 fn pair_with_io(
     ctx: &Context,
     args: &PairArgs,
@@ -183,7 +229,7 @@ fn pair_with_io(
     timeout: Duration,
 ) -> Result<u8, CliError> {
     let id = parse_device(&args.address)?;
-    ctx.drain_events();
+    discard_stale_pair_prompts(ctx);
     let operation = ctx
         .backend
         .pair(&id)
@@ -193,9 +239,7 @@ fn pair_with_io(
     let mut pending_input: Option<PendingCliInput> = None;
     loop {
         if signal::canceled() {
-            if let Some(request) = active_request {
-                let _ = ctx.backend.answer_prompt(request, false);
-            }
+            reject_current_prompt(ctx, &active_request, &mut pending_input);
             return Err(CliError::canceled("配对被取消"));
         }
         if let Some(result) = drain_pair_events(
@@ -204,6 +248,7 @@ fn pair_with_io(
             id,
             operation,
             interactive,
+            &input,
             &mut active_request,
             &mut pending_input,
             deadline,
@@ -211,46 +256,46 @@ fn pair_with_io(
             return result;
         }
         if Instant::now() >= deadline {
-            return pair_timeout(ctx, &mut pending_input);
+            return pair_timeout(ctx, &active_request, &mut pending_input);
         }
-        if let Some((request, pin_prompt)) = pending_input
-            .as_ref()
-            .map(|pending| (pending.request, pending.pin_prompt))
-        {
-            match input.try_next_line() {
+        if pending_input.is_some() {
+            let status = match pending_input.as_ref() {
+                Some(pending) => pending.lease.try_next_line(),
+                None => LineStatus::Empty,
+            };
+            match status {
                 LineStatus::Line(Ok(line)) => {
+                    let Some(pending) = pending_input.take() else {
+                        continue;
+                    };
+                    let request = pending.request;
+                    let pin_prompt = pending.pin_prompt;
+                    drop(pending);
                     if let Some(result) = drain_pair_events(
                         ctx,
                         args,
                         id,
                         operation,
                         interactive,
+                        &input,
                         &mut active_request,
                         &mut pending_input,
                         deadline,
                     ) {
-                        input.push_back(Ok(line));
                         return result;
                     }
                     if signal::canceled() {
-                        input.push_back(Ok(line));
-                        if let Some(pending) = pending_input.take() {
-                            let _ = ctx.backend.answer_prompt(pending.request, false);
-                        }
+                        let _ = ctx.backend.answer_prompt(request, false);
                         return Err(CliError::canceled("配对被取消"));
                     }
                     if Instant::now() >= deadline {
-                        input.push_back(Ok(line));
-                        return pair_timeout(ctx, &mut pending_input);
+                        let _ = ctx.backend.answer_prompt(request, false);
+                        return Err(pair_timeout_error());
                     }
-                    let current = pending_input.take().unwrap_or(PendingCliInput { request, pin_prompt });
-                    let reply = match parse_prompt_reply(&line, current.pin_prompt) {
+                    let reply = match parse_prompt_reply(&line.text, pin_prompt) {
                         Ok(reply) => reply,
                         Err(error) => {
-                            let _ = ctx.backend.answer_prompt(current.request, false);
-                            if ctx.repl {
-                                input.push_back(Ok(line));
-                            }
+                            let _ = ctx.backend.answer_prompt(request, false);
                             return Err(error);
                         }
                     };
@@ -260,66 +305,79 @@ fn pair_with_io(
                         id,
                         operation,
                         interactive,
+                        &input,
                         &mut active_request,
                         &mut pending_input,
                         deadline,
-                        current.request,
+                        request,
                     ) {
-                        input.push_back(Ok(line));
                         return result;
                     }
-                    let (raw, failure_message) = match reply {
-                        PairReply::Accept => (
-                            ctx.backend.answer_prompt(current.request, true),
-                            "确认配对失败，请在系统蓝牙设置中检查配对状态",
-                        ),
-                        PairReply::Pin(pin) => {
-                            if ctx.mode.is_human() {
-                                eprintln!("已提交 PIN，长度 {} 位", pin.chars().count());
-                            }
-                            (
-                                ctx.backend.answer_pin(current.request, &pin),
-                                "提交 PIN 失败，请重试或改用系统蓝牙设置完成配对",
-                            )
-                        }
-                        PairReply::Reject => {
-                            let _ = ctx.backend.answer_prompt(current.request, false);
-                            return Err(CliError::failed("配对请求被拒绝"));
-                        }
-                    };
-                    match raw {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == BtErrorKind::NotFound => {
-                            let terminal = drain_pair_events(
+                    match reply {
+                        PairReply::Accept => {
+                            let result = ctx.backend.answer_prompt(request, true);
+                            if let Some(terminal) = handle_prompt_answer(
                                 ctx,
                                 args,
                                 id,
                                 operation,
                                 interactive,
+                                &input,
                                 &mut active_request,
                                 &mut pending_input,
                                 deadline,
-                            );
-                            input.push_back(Ok(line));
-                            if let Some(result) = terminal {
-                                return result;
+                                result,
+                                "确认配对失败，请在系统蓝牙设置中检查配对状态",
+                            ) {
+                                return terminal;
                             }
-                            return Err(CliError::canceled("配对请求已取消或超时"));
                         }
-                        Err(_) => return Err(CliError::failed(failure_message)),
+                        PairReply::Pin(pin) => {
+                            let pin = ScrubText::new(pin);
+                            let result = ctx.backend.answer_pin(request, pin.as_str());
+                            let submitted = result.is_ok();
+                            if let Some(terminal) = handle_prompt_answer(
+                                ctx,
+                                args,
+                                id,
+                                operation,
+                                interactive,
+                                &input,
+                                &mut active_request,
+                                &mut pending_input,
+                                deadline,
+                                result,
+                                "提交 PIN 失败，请重试或改用系统蓝牙设置完成配对",
+                            ) {
+                                return terminal;
+                            }
+                            if submitted && ctx.mode.is_human() {
+                                eprintln!("已提交 PIN，长度 {} 位", pin.char_count());
+                            }
+                        }
+                        PairReply::Reject => {
+                            return handle_reject_answer(
+                                ctx,
+                                args,
+                                id,
+                                operation,
+                                interactive,
+                                &input,
+                                &mut active_request,
+                                &mut pending_input,
+                                deadline,
+                                request,
+                            );
+                        }
                     }
                     continue;
                 }
                 LineStatus::Line(Err(error)) => {
-                    if let Some(pending) = pending_input.take() {
-                        let _ = ctx.backend.answer_prompt(pending.request, false);
-                    }
+                    reject_current_prompt(ctx, &active_request, &mut pending_input);
                     return Err(CliError::from(error));
                 }
                 LineStatus::Closed => {
-                    if let Some(pending) = pending_input.take() {
-                        let _ = ctx.backend.answer_prompt(pending.request, false);
-                    }
+                    reject_current_prompt(ctx, &active_request, &mut pending_input);
                     return Err(CliError::failed("读取配对输入失败"));
                 }
                 LineStatus::Empty => {}
@@ -327,7 +385,7 @@ fn pair_with_io(
         }
         let now = Instant::now();
         if now >= deadline {
-            return pair_timeout(ctx, &mut pending_input);
+            return pair_timeout(ctx, &active_request, &mut pending_input);
         }
         let wait = (deadline - now).min(Duration::from_millis(20));
         match ctx.events.recv_timeout(wait) {
@@ -338,6 +396,7 @@ fn pair_with_io(
                     id,
                     operation,
                     interactive,
+                    &input,
                     &mut active_request,
                     &mut pending_input,
                     event,
@@ -354,10 +413,12 @@ fn pair_with_io(
     }
 }
 
-fn pair_timeout(ctx: &Context, pending_input: &mut Option<PendingCliInput>) -> Result<u8, CliError> {
-    if let Some(pending) = pending_input.take() {
-        let _ = ctx.backend.answer_prompt(pending.request, false);
-    }
+fn pair_timeout(
+    ctx: &Context,
+    active_request: &Option<PinRequestId>,
+    pending_input: &mut Option<PendingCliInput>,
+) -> Result<u8, CliError> {
+    reject_current_prompt(ctx, active_request, pending_input);
     Err(pair_timeout_error())
 }
 
@@ -373,6 +434,7 @@ fn final_pair_check(
     id: DeviceId,
     operation: PairOperationId,
     interactive: bool,
+    input: &SharedInput,
     active_request: &mut Option<PinRequestId>,
     pending_input: &mut Option<PendingCliInput>,
     deadline: Instant,
@@ -380,6 +442,7 @@ fn final_pair_check(
 ) -> Option<Result<u8, CliError>> {
     if signal::canceled() {
         let _ = ctx.backend.answer_prompt(request, false);
+        pending_input.take();
         return Some(Err(CliError::canceled("配对被取消")));
     }
     if let Some(result) = drain_pair_events(
@@ -388,6 +451,7 @@ fn final_pair_check(
         id,
         operation,
         interactive,
+        input,
         active_request,
         pending_input,
         deadline,
@@ -396,12 +460,92 @@ fn final_pair_check(
     }
     if Instant::now() >= deadline {
         let _ = ctx.backend.answer_prompt(request, false);
-        if let Some(pending) = pending_input.take() {
-            let _ = ctx.backend.answer_prompt(pending.request, false);
-        }
+        pending_input.take();
         return Some(Err(pair_timeout_error()));
     }
     None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_prompt_answer(
+    ctx: &Context,
+    args: &PairArgs,
+    id: DeviceId,
+    operation: PairOperationId,
+    interactive: bool,
+    input: &SharedInput,
+    active_request: &mut Option<PinRequestId>,
+    pending_input: &mut Option<PendingCliInput>,
+    deadline: Instant,
+    result: Result<(), BtError>,
+    failure_message: &str,
+) -> Option<Result<u8, CliError>> {
+    match result {
+        Ok(()) => None,
+        Err(error) if prompt_gone(&error) => {
+            pending_input.take();
+            if let Some(result) = drain_pair_events(
+                ctx,
+                args,
+                id,
+                operation,
+                interactive,
+                input,
+                active_request,
+                pending_input,
+                deadline,
+            ) {
+                return Some(result);
+            }
+            Some(Err(CliError::canceled("配对请求已取消或超时")))
+        }
+        Err(_) => {
+            pending_input.take();
+            Some(Err(CliError::failed(failure_message)))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_reject_answer(
+    ctx: &Context,
+    args: &PairArgs,
+    id: DeviceId,
+    operation: PairOperationId,
+    interactive: bool,
+    input: &SharedInput,
+    active_request: &mut Option<PinRequestId>,
+    pending_input: &mut Option<PendingCliInput>,
+    deadline: Instant,
+    request: PinRequestId,
+) -> Result<u8, CliError> {
+    match ctx.backend.answer_prompt(request, false) {
+        Ok(()) => {
+            pending_input.take();
+            Err(CliError::failed("配对请求被拒绝"))
+        }
+        Err(error) if prompt_gone(&error) => {
+            pending_input.take();
+            if let Some(result) = drain_pair_events(
+                ctx,
+                args,
+                id,
+                operation,
+                interactive,
+                input,
+                active_request,
+                pending_input,
+                deadline,
+            ) {
+                return result;
+            }
+            Err(CliError::canceled("配对请求已取消或超时"))
+        }
+        Err(_) => {
+            pending_input.take();
+            Err(CliError::failed("配对请求被拒绝"))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -411,6 +555,7 @@ fn drain_pair_events(
     id: DeviceId,
     operation: PairOperationId,
     interactive: bool,
+    input: &SharedInput,
     active_request: &mut Option<PinRequestId>,
     pending_input: &mut Option<PendingCliInput>,
     deadline: Instant,
@@ -424,6 +569,7 @@ fn drain_pair_events(
                     id,
                     operation,
                     interactive,
+                    input,
                     active_request,
                     pending_input,
                     event,
@@ -447,6 +593,7 @@ fn handle_pair_event(
     id: DeviceId,
     operation: PairOperationId,
     interactive: bool,
+    input: &SharedInput,
     active_request: &mut Option<PinRequestId>,
     pending_input: &mut Option<PendingCliInput>,
     event: Event,
@@ -472,6 +619,7 @@ fn handle_pair_event(
             return None;
         }
         Event::PairPromptClosed { request } if Some(*request) == *active_request => {
+            pending_input.take();
             emit_event(ctx.mode, event_to_json(&event));
             return Some(Err(CliError::canceled("配对请求已取消或超时")));
         }
@@ -490,6 +638,7 @@ fn handle_pair_event(
             kind,
             operation: _,
         } => {
+            pending_input.take();
             *active_request = Some(request.id);
             if ctx.mode.is_human() {
                 eprintln!("配对请求：{}（{}）", device.label(), prompt_label(&kind));
@@ -509,6 +658,7 @@ fn handle_pair_event(
                         id,
                         operation,
                         interactive,
+                        input,
                         active_request,
                         pending_input,
                         deadline,
@@ -517,72 +667,80 @@ fn handle_pair_event(
                         return Some(result);
                     }
                     match reply {
-                        PairReply::Accept => match ctx.backend.answer_prompt(request.id, true) {
-                            Ok(()) => {}
-                            Err(error) if error.kind() == BtErrorKind::NotFound => {
-                                if let Some(result) = drain_pair_events(
-                                    ctx,
-                                    args,
-                                    id,
-                                    operation,
-                                    interactive,
-                                    active_request,
-                                    pending_input,
-                                    deadline,
-                                ) {
-                                    return Some(result);
-                                }
-                                return Some(Err(CliError::canceled("配对请求已取消或超时")));
+                        PairReply::Accept => {
+                            let result = ctx.backend.answer_prompt(request.id, true);
+                            if let Some(terminal) = handle_prompt_answer(
+                                ctx,
+                                args,
+                                id,
+                                operation,
+                                interactive,
+                                input,
+                                active_request,
+                                pending_input,
+                                deadline,
+                                result,
+                                "确认配对失败，请在系统蓝牙设置中检查配对状态",
+                            ) {
+                                return Some(terminal);
                             }
-                            Err(_) => {
-                                return Some(Err(CliError::failed("确认配对失败，请在系统蓝牙设置中检查配对状态")));
-                            }
-                        },
+                        }
                         PairReply::Pin(pin) => {
-                            if ctx.mode.is_human() {
-                                eprintln!("已提交 PIN，长度 {} 位", pin.chars().count());
+                            let pin = ScrubText::new(pin);
+                            let result = ctx.backend.answer_pin(request.id, pin.as_str());
+                            let submitted = result.is_ok();
+                            if let Some(terminal) = handle_prompt_answer(
+                                ctx,
+                                args,
+                                id,
+                                operation,
+                                interactive,
+                                input,
+                                active_request,
+                                pending_input,
+                                deadline,
+                                result,
+                                "提交 PIN 失败，请重试或改用系统蓝牙设置完成配对",
+                            ) {
+                                return Some(terminal);
                             }
-                            match ctx.backend.answer_pin(request.id, &pin) {
-                                Ok(()) => {}
-                                Err(error) if error.kind() == BtErrorKind::NotFound => {
-                                    if let Some(result) = drain_pair_events(
-                                        ctx,
-                                        args,
-                                        id,
-                                        operation,
-                                        interactive,
-                                        active_request,
-                                        pending_input,
-                                        deadline,
-                                    ) {
-                                        return Some(result);
-                                    }
-                                    return Some(Err(CliError::canceled("配对请求已取消或超时")));
-                                }
-                                Err(_) => {
-                                    return Some(Err(CliError::failed(
-                                        "提交 PIN 失败，请重试或改用系统蓝牙设置完成配对",
-                                    )));
-                                }
+                            if submitted && ctx.mode.is_human() {
+                                eprintln!("已提交 PIN，长度 {} 位", pin.char_count());
                             }
                         }
                         PairReply::Reject => {
-                            let _ = ctx.backend.answer_prompt(request.id, false);
-                            return Some(Err(CliError::failed("配对请求被拒绝")));
+                            return Some(handle_reject_answer(
+                                ctx,
+                                args,
+                                id,
+                                operation,
+                                interactive,
+                                input,
+                                active_request,
+                                pending_input,
+                                deadline,
+                                request.id,
+                            ));
                         }
                     }
                 }
                 PromptPlan::ReadInput { prompt, pin_prompt } => {
+                    let mut lease = input.begin_prompt();
+                    if pin_prompt {
+                        lease.suppress_echo();
+                    }
                     eprint!("{prompt}");
                     let _ = std::io::stderr().flush();
                     *pending_input = Some(PendingCliInput {
                         request: request.id,
                         pin_prompt,
+                        lease,
                     });
                 }
             }
         }
         Event::PairResult { ok, .. } => {
+            pending_input.take();
             if !ok {
                 return Some(Err(CliError::failed("配对失败，请检查设备状态或系统蓝牙设置后重试")));
             }
@@ -800,9 +958,6 @@ fn decide_pair(kind: &PinPromptKind, pin: Option<&str>, interactive: bool) -> Re
 fn parse_prompt_reply(line: &str, pin_prompt: bool) -> Result<PairReply, CliError> {
     let answer = line.trim();
     if pin_prompt {
-        if answer.is_empty() {
-            return Ok(PairReply::Reject);
-        }
         return Ok(PairReply::Pin(validate_pin(answer)?));
     }
     let accepted = answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes");
@@ -824,10 +979,10 @@ fn prompt_and_read(prompt: &str, pin_prompt: bool) -> Result<PairReply, CliError
 fn validate_pin(pin: &str) -> Result<String, CliError> {
     let pin = pin.trim();
     if pin.is_empty() {
-        return Err(CliError::usage("--pin 不能为空"));
+        return Err(CliError::usage("PIN 不能为空"));
     }
     if pin.chars().count() > 16 {
-        return Err(CliError::usage("--pin 最多 16 个字符"));
+        return Err(CliError::usage("PIN 最多 16 个字符"));
     }
     Ok(pin.to_string())
 }
@@ -964,6 +1119,7 @@ mod tests {
             assert!(error.message().contains("--pin"));
         }
     }
+
     fn cli_context() -> (tempfile::TempDir, Arc<bt_api::MockBackend>, Context) {
         let root = tempfile::tempdir().expect("临时目录");
         let paths = bt_app::AppPaths::under(root.path());
@@ -976,7 +1132,7 @@ mod tests {
             events,
             paths,
             mode: crate::output::OutputMode::Json,
-            repl: false,
+            repl: true,
             input: None,
         };
         (root, mock, ctx)
@@ -1013,14 +1169,58 @@ mod tests {
         )
     }
 
+    fn pair_args() -> PairArgs {
+        PairArgs {
+            address: "AA:BB:CC:00:00:01".to_string(),
+            pin: None,
+        }
+    }
+
+    fn wait_until(mut condition: impl FnMut() -> bool, label: &str) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !condition() {
+            assert!(Instant::now() < deadline, "{label}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn preload_preprompt_line(tx: &crossbeam_channel::Sender<String>, input: &SharedInput, line: &str) {
+        assert!(matches!(input.try_next_line(), LineStatus::Empty));
+        tx.send(format!("{line}\n")).unwrap();
+        wait_until(|| input.lines_issued() >= 1, "输入线程未读取预输入行");
+    }
+
+    fn injected_prompt(id: DeviceId) -> Event {
+        Event::PairPrompt {
+            request: bt_api::PinRequest {
+                id: PinRequestId(1),
+                device: id,
+                kind: PinPromptKind::Confirm,
+            },
+            device: Device::new(id, "peer"),
+            kind: PinPromptKind::Confirm,
+            operation: Some(PairOperationId(1)),
+        }
+    }
+
+    fn injected_pin_prompt(id: DeviceId) -> Event {
+        Event::PairPrompt {
+            request: bt_api::PinRequest {
+                id: PinRequestId(1),
+                device: id,
+                kind: PinPromptKind::Pin,
+            },
+            device: Device::new(id, "peer"),
+            kind: PinPromptKind::Pin,
+            operation: Some(PairOperationId(1)),
+        }
+    }
+
     #[test]
     fn pair_input_wait_returns_immediately_on_prompt_closed() {
         let (_root, mock, ctx) = cli_context();
         mock.set_pair_prompt(PinPromptKind::Confirm);
-        let args = PairArgs {
-            address: "AA:BB:CC:00:00:01".to_string(),
-            pin: None,
-        };
+        let args = pair_args();
         let (_tx, input) = scripted_input();
         let mock_clone = mock.clone();
         let started = Instant::now();
@@ -1043,10 +1243,7 @@ mod tests {
     fn pair_input_wait_returns_immediately_on_timeout() {
         let (_root, mock, ctx) = cli_context();
         mock.set_pair_prompt(PinPromptKind::Confirm);
-        let args = PairArgs {
-            address: "AA:BB:CC:00:00:01".to_string(),
-            pin: None,
-        };
+        let args = pair_args();
         let (_tx, input) = scripted_input();
         let started = Instant::now();
         let error = pair_with_io(&ctx, &args, true, input, Duration::from_millis(80)).unwrap_err();
@@ -1058,18 +1255,18 @@ mod tests {
     }
 
     #[test]
-    fn overlong_pin_input_rejects_pending_and_returns_usage_error() {
+    fn overlong_pin_input_rejects_pending_and_discards_line_without_leak() {
         let (_root, mock, ctx) = cli_context();
         mock.set_pair_prompt(PinPromptKind::Pin);
-        let args = PairArgs {
-            address: "AA:BB:CC:00:00:01".to_string(),
-            pin: None,
-        };
+        let args = pair_args();
         let (tx, input) = scripted_input();
-        tx.send("12345678901234567\n".into()).unwrap();
-        let error = pair_with_io(&ctx, &args, true, input, Duration::from_secs(2)).unwrap_err();
+        let secret = "12345678901234567";
+        tx.send(format!("{secret}\n")).unwrap();
+        drop(tx);
+        let error = pair_with_io(&ctx, &args, true, input.clone(), Duration::from_secs(2)).unwrap_err();
         assert_eq!(error.exit_code(), EXIT_USAGE);
         assert!(error.message().contains("最多 16"));
+        assert!(!error.message().contains(secret), "错误不得回显 PIN 原文");
         let calls = mock.take_calls();
         assert!(
             calls
@@ -1078,37 +1275,121 @@ mod tests {
             "超长 PIN 校验失败必须显式拒绝挂起请求"
         );
         assert!(mock.cancel_pair_prompt().is_none(), "拒绝后不得残留悬挂配对请求");
+        assert!(
+            input.next_line().is_none(),
+            "已作为提示消费的超长 PIN 行不得回流输入系统"
+        );
     }
 
     #[test]
-    fn repl_invalid_pin_line_is_preserved_after_usage_error() {
-        let (_root, mock, mut ctx) = cli_context();
-        ctx.repl = true;
+    fn empty_pin_input_rejects_pending_with_fixed_error() {
+        let (_root, mock, ctx) = cli_context();
         mock.set_pair_prompt(PinPromptKind::Pin);
-        let args = PairArgs {
-            address: "AA:BB:CC:00:00:01".to_string(),
-            pin: None,
-        };
+        let args = pair_args();
         let (tx, input) = scripted_input();
-        tx.send("12345678901234567\n".into()).unwrap();
+        tx.send("\n".into()).unwrap();
+        drop(tx);
         let error = pair_with_io(&ctx, &args, true, input.clone(), Duration::from_secs(2)).unwrap_err();
         assert_eq!(error.exit_code(), EXIT_USAGE);
+        assert!(error.message().contains("不能为空"));
+        assert!(mock
+            .take_calls()
+            .iter()
+            .any(|call| call.method() == "answer_prompt" && call.detail().contains("accept=false")));
+        assert!(input.next_line().is_none(), "空 PIN 提示行同样必须永久丢弃");
+    }
+
+    #[test]
+    fn invalid_pin_line_is_never_returned_to_repl() {
+        let (_root, mock, ctx) = cli_context();
+        mock.set_pair_prompt(PinPromptKind::Pin);
+        let args = pair_args();
+        let (tx, input) = scripted_input();
+        let secret = "12345678901234567";
+        tx.send(format!("{secret}\n")).unwrap();
+        drop(tx);
+        let error = pair_with_io(&ctx, &args, true, input.clone(), Duration::from_secs(2)).unwrap_err();
+        assert_eq!(error.exit_code(), EXIT_USAGE);
+        assert!(!error.message().contains(secret));
         assert!(mock.cancel_pair_prompt().is_none());
-        assert_eq!(
-            input.next_line().unwrap().unwrap().trim(),
-            "12345678901234567",
-            "校验失败未生效的输入行必须归还 REPL"
+        assert!(input.next_line().is_none(), "校验失败的提示输入行绝不得归还 REPL");
+    }
+
+    #[test]
+    fn pretyped_commands_are_preserved_and_never_submitted_as_pin() {
+        for command in ["devices list --sort name", "devices list"] {
+            let (_root, mock, ctx) = cli_context();
+            mock.set_pair_prompt(PinPromptKind::Pin);
+            let args = pair_args();
+            let (tx, input) = scripted_input();
+            preload_preprompt_line(&tx, &input, command);
+            let pair_input = input.clone();
+            let mock_clone = mock.clone();
+            let handle =
+                std::thread::spawn(move || pair_with_io(&ctx, &args, true, pair_input, Duration::from_secs(5)));
+            wait_until(|| mock_clone.has_call("pair"), "未发起配对");
+            wait_until(|| input.prompts_started() >= 1, "配对提示未激活");
+            tx.send("4321\n".into()).unwrap();
+            wait_until(|| input.lines_issued() >= 2, "输入线程未读取 PIN 行");
+            assert_eq!(handle.join().unwrap().unwrap(), 0);
+            let calls = mock.take_calls();
+            assert!(!calls
+                .iter()
+                .any(|call| call.method() == "answer_prompt" && call.detail().contains("accept=false")));
+            assert!(
+                calls
+                    .iter()
+                    .any(|call| call.method() == "answer_pin" && call.detail().contains("len=4")),
+                "提示激活后的新行应作为 PIN 提交"
+            );
+            assert!(
+                calls.iter().all(|call| !call.detail().contains(command)),
+                "预输入命令绝不得作为 PIN 提交：{calls:?}"
+            );
+            assert_eq!(
+                input.next_line().unwrap().unwrap().text.trim(),
+                command,
+                "预输入命令必须原位保留给 REPL"
+            );
+        }
+    }
+
+    #[test]
+    fn pretyped_command_is_preserved_when_prompt_times_out() {
+        let (_root, mock, ctx) = cli_context();
+        mock.set_pair_prompt(PinPromptKind::Pin);
+        let args = pair_args();
+        let (tx, input) = scripted_input();
+        let command = "devices list --sort name";
+        preload_preprompt_line(&tx, &input, command);
+        let pair_input = input.clone();
+        let mock_clone = mock.clone();
+        let handle =
+            std::thread::spawn(move || pair_with_io(&ctx, &args, true, pair_input, Duration::from_millis(120)));
+        wait_until(|| input.prompts_started() >= 1, "配对提示未激活");
+        let error = handle.join().unwrap().unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Timeout);
+        let calls = mock.take_calls();
+        assert!(!calls.iter().any(|call| call.method() == "answer_pin"));
+        assert!(
+            !calls
+                .iter()
+                .any(|call| call.method() == "answer_prompt" && call.detail().contains("accept=true")),
+            "超时的提示绝不得批准"
         );
+        assert_eq!(
+            input.next_line().unwrap().unwrap().text.trim(),
+            command,
+            "预输入命令不得被超时的配对提示消费"
+        );
+        let _ = mock_clone;
     }
 
     #[test]
     fn noninteractive_and_pin_paths_do_not_start_input_reader() {
         let (_root, mock, ctx) = cli_context();
         mock.set_pair_prompt(PinPromptKind::Confirm);
-        let args = PairArgs {
-            address: "AA:BB:CC:00:00:01".to_string(),
-            pin: None,
-        };
+        let args = pair_args();
         let (_tx, input) = scripted_input();
         let error = pair_with_io(&ctx, &args, false, input.clone(), Duration::from_secs(2)).unwrap_err();
         assert_eq!(error.exit_code(), EXIT_USAGE);
@@ -1127,105 +1408,67 @@ mod tests {
     }
 
     #[test]
-    fn repl_shared_input_answers_pair_and_preserves_next_line_after_interrupt() {
-        let (_root, mock, mut ctx) = cli_context();
-        ctx.repl = true;
+    fn shared_input_answers_pair_and_preserves_next_line_after_interrupt() {
+        let (_root, mock, ctx) = cli_context();
         mock.set_pair_prompt(PinPromptKind::Confirm);
-        let args = PairArgs {
-            address: "AA:BB:CC:00:00:01".to_string(),
-            pin: None,
-        };
+        let args = pair_args();
         let (tx, input) = scripted_input();
-        ctx.input = Some(input.clone());
         tx.send("y\n".into()).unwrap();
         let code = pair_with_io(&ctx, &args, true, input.clone(), Duration::from_secs(2)).unwrap();
         assert_eq!(code, 0);
         tx.send("records list\n".into()).unwrap();
         assert_eq!(
-            input.next_line().unwrap().unwrap().trim(),
+            input.next_line().unwrap().unwrap().text.trim(),
             "records list",
             "配对成功后 REPL 必须继续读取下一行"
         );
 
-        let (_root2, mock2, mut ctx2) = cli_context();
-        ctx2.repl = true;
+        let (_root2, mock2, ctx2) = cli_context();
         mock2.set_pair_prompt(PinPromptKind::Confirm);
-        let args2 = PairArgs {
-            address: "AA:BB:CC:00:00:01".to_string(),
-            pin: None,
-        };
+        let args2 = pair_args();
         let (tx2, input2) = scripted_input();
-        ctx2.input = Some(input2.clone());
         let pair_input2 = input2.clone();
         let handle = std::thread::spawn(move || pair_with_io(&ctx2, &args2, true, pair_input2, Duration::from_secs(5)));
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !mock2.has_call("pair") {
-            assert!(Instant::now() < deadline, "未发起配对");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_until(|| mock2.has_call("pair"), "未发起配对");
+        wait_until(|| input2.prompts_started() >= 1, "配对提示未激活");
         mock2.cancel_pair_prompt();
         assert!(handle.join().unwrap().is_err());
         tx2.send("next command\n".into()).unwrap();
         assert_eq!(
-            input2.next_line().unwrap().unwrap().trim(),
+            input2.next_line().unwrap().unwrap().text.trim(),
             "next command",
             "PairPromptClosed 打断后 REPL 必须读到下一行"
         );
 
-        let (_root3, mock3, mut ctx3) = cli_context();
-        ctx3.repl = true;
+        let (_root3, mock3, ctx3) = cli_context();
         mock3.set_pair_prompt(PinPromptKind::Confirm);
-        let args3 = PairArgs {
-            address: "AA:BB:CC:00:00:01".to_string(),
-            pin: None,
-        };
+        let args3 = pair_args();
         let (tx3, input3) = scripted_input();
-        ctx3.input = Some(input3.clone());
         let error = pair_with_io(&ctx3, &args3, true, input3.clone(), Duration::from_millis(80)).unwrap_err();
         assert_eq!(error.kind(), BtErrorKind::Timeout);
         tx3.send("after timeout\n".into()).unwrap();
         assert_eq!(
-            input3.next_line().unwrap().unwrap().trim(),
+            input3.next_line().unwrap().unwrap().text.trim(),
             "after timeout",
             "超时打断后 REPL 必须读到下一行"
         );
     }
 
-    fn injected_prompt(id: DeviceId) -> Event {
-        Event::PairPrompt {
-            request: bt_api::PinRequest {
-                id: PinRequestId(1),
-                device: id,
-                kind: PinPromptKind::Confirm,
-            },
-            device: Device::new(id, "peer"),
-            kind: PinPromptKind::Confirm,
-            operation: Some(PairOperationId(1)),
-        }
-    }
-
     #[test]
-    fn pair_prompt_closed_wins_over_ready_input_and_preserves_repl_line() {
-        let (_root, mock, mut ctx) = cli_context();
-        ctx.repl = true;
+    fn pair_prompt_closed_wins_over_ready_input_and_never_reads_it() {
+        let (_root, mock, ctx) = cli_context();
         mock.set_pair_prompt(PinPromptKind::Confirm);
-        let args = PairArgs {
-            address: "AA:BB:CC:00:00:01".to_string(),
-            pin: None,
-        };
+        let args = pair_args();
         let id = DeviceId::parse(&args.address).unwrap();
         let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        let mut ctx = ctx;
         ctx.events = event_rx;
         let (line_tx, input) = scripted_input();
         line_tx.send("y\n".into()).unwrap();
         let pair_input = input.clone();
         let mock_clone = mock.clone();
         let handle = std::thread::spawn(move || pair_with_io(&ctx, &args, true, pair_input, Duration::from_secs(2)));
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !mock_clone.has_call("pair") {
-            assert!(Instant::now() < deadline, "未发起配对");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_until(|| mock_clone.has_call("pair"), "未发起配对");
         event_tx.send(injected_prompt(id)).unwrap();
         event_tx
             .send(Event::PairPromptClosed {
@@ -1239,11 +1482,11 @@ mod tests {
             !calls.iter().any(|call| call.method() == "answer_prompt"),
             "已关闭的提示绝不能批准或应答"
         );
-        assert!(!input.is_started(), "事件优先时不得先读取 stdin");
+        assert!(!input.is_started(), "事件优先且提示关闭时不得读取 stdin");
         assert_eq!(
-            input.next_line().unwrap().unwrap().trim(),
+            input.next_line().unwrap().unwrap().text.trim(),
             "y",
-            "REPL 后续输入行不得被误吞"
+            "未被提示消费的 REPL 输入行必须保留"
         );
     }
 
@@ -1255,13 +1498,13 @@ mod tests {
 
     impl std::io::Read for ClosedOnRead {
         fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-            if !self.sent {
-                self.sent = true;
-                let _ = self.events.send(Event::PairPromptClosed {
-                    request: PinRequestId(1),
-                });
-            }
             if self.line.is_empty() {
+                if !self.sent {
+                    self.sent = true;
+                    let _ = self.events.send(Event::PairPromptClosed {
+                        request: PinRequestId(1),
+                    });
+                }
                 return Ok(0);
             }
             let count = buffer.len().min(self.line.len());
@@ -1272,16 +1515,13 @@ mod tests {
     }
 
     #[test]
-    fn pair_prompt_closed_arriving_with_input_never_approves_and_preserves_repl_line() {
-        let (_root, mock, mut ctx) = cli_context();
-        ctx.repl = true;
+    fn pair_prompt_closed_arriving_with_consumed_input_never_approves_or_returns_line() {
+        let (_root, mock, ctx) = cli_context();
         mock.set_pair_prompt(PinPromptKind::Confirm);
-        let args = PairArgs {
-            address: "AA:BB:CC:00:00:01".to_string(),
-            pin: None,
-        };
+        let args = pair_args();
         let id = DeviceId::parse(&args.address).unwrap();
         let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        let mut ctx = ctx;
         ctx.events = event_rx;
         let input = SharedInput::from_reader(ClosedOnRead {
             line: b"y\n".to_vec(),
@@ -1291,11 +1531,7 @@ mod tests {
         let pair_input = input.clone();
         let mock_clone = mock.clone();
         let handle = std::thread::spawn(move || pair_with_io(&ctx, &args, true, pair_input, Duration::from_secs(2)));
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !mock_clone.has_call("pair") {
-            assert!(Instant::now() < deadline, "未发起配对");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_until(|| mock_clone.has_call("pair"), "未发起配对");
         event_tx.send(injected_prompt(id)).unwrap();
         let error = handle.join().unwrap().unwrap_err();
         assert_eq!(error.kind(), BtErrorKind::Canceled);
@@ -1303,10 +1539,9 @@ mod tests {
             !mock.take_calls().iter().any(|call| call.method() == "answer_prompt"),
             "读入输入后到达的关闭事件必须优先且不得批准"
         );
-        assert_eq!(
-            input.next_line().unwrap().unwrap().trim(),
-            "y",
-            "关闭事件抢先时 REPL 输入行必须归还"
+        assert!(
+            input.next_line().is_none(),
+            "关闭事件抢先时已消费的提示输入行必须永久丢弃，不得归还 REPL"
         );
     }
 
@@ -1330,7 +1565,7 @@ mod tests {
 
     #[test]
     fn pin_flag_prompt_closed_before_submit_rejects_without_answer_pin() {
-        let (_root, mock, mut ctx) = cli_context();
+        let (_root, mock, ctx) = cli_context();
         mock.set_pair_prompt(PinPromptKind::Pin);
         let args = PairArgs {
             address: "AA:BB:CC:00:00:01".to_string(),
@@ -1338,28 +1573,14 @@ mod tests {
         };
         let id = DeviceId::parse(&args.address).unwrap();
         let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        let mut ctx = ctx;
         ctx.events = event_rx;
         let (_line_tx, input) = scripted_input();
         let pair_input = input.clone();
         let mock_clone = mock.clone();
         let handle = std::thread::spawn(move || pair_with_io(&ctx, &args, true, pair_input, Duration::from_secs(2)));
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !mock_clone.has_call("pair") {
-            assert!(Instant::now() < deadline, "未发起配对");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        event_tx
-            .send(Event::PairPrompt {
-                request: bt_api::PinRequest {
-                    id: PinRequestId(1),
-                    device: id,
-                    kind: PinPromptKind::Pin,
-                },
-                device: Device::new(id, "peer"),
-                kind: PinPromptKind::Pin,
-                operation: Some(PairOperationId(1)),
-            })
-            .unwrap();
+        wait_until(|| mock_clone.has_call("pair"), "未发起配对");
+        event_tx.send(injected_pin_prompt(id)).unwrap();
         event_tx
             .send(Event::PairPromptClosed {
                 request: PinRequestId(1),
@@ -1373,6 +1594,35 @@ mod tests {
             "已关闭提示 --pin 提交前必须复核事件且绝不调用 answer_pin"
         );
         let _ = mock.cancel_pair_prompt();
+    }
+
+    #[test]
+    fn immediate_pin_not_found_maps_to_canceled_without_false_submission() {
+        let (_root, mock, ctx) = cli_context();
+        mock.set_pair_prompt(PinPromptKind::Pin);
+        let args = PairArgs {
+            address: "AA:BB:CC:00:00:01".to_string(),
+            pin: Some("1234".to_string()),
+        };
+        let id = DeviceId::parse(&args.address).unwrap();
+        let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        let mut ctx = ctx;
+        ctx.events = event_rx;
+        let (_line_tx, input) = scripted_input();
+        let pair_input = input.clone();
+        let mock_clone = mock.clone();
+        let handle = std::thread::spawn(move || pair_with_io(&ctx, &args, true, pair_input, Duration::from_secs(2)));
+        wait_until(|| mock_clone.has_call("pair"), "未发起配对");
+        let _ = mock.cancel_pair_prompt();
+        event_tx.send(injected_pin_prompt(id)).unwrap();
+        let error = handle.join().unwrap().unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Canceled);
+        assert!(error.message().contains("已取消或超时"));
+        let calls = mock.take_calls();
+        assert!(!calls.iter().any(|call| call.method() == "answer_pin"));
+        assert!(!calls
+            .iter()
+            .any(|call| call.method() == "answer_prompt" && call.detail().contains("accept=true")));
     }
 
     struct CancelOnRead {
@@ -1397,54 +1647,63 @@ mod tests {
         }
     }
 
-    #[test]
-    fn repl_answer_not_found_returns_line_for_next_read() {
-        let (_root, mock, mut ctx) = cli_context();
-        ctx.repl = true;
+    fn run_cancel_on_read(line: &[u8]) -> (Result<u8, CliError>, Arc<bt_api::MockBackend>, SharedInput) {
+        let (_root, mock, ctx) = cli_context();
         mock.set_pair_prompt(PinPromptKind::Confirm);
-        let args = PairArgs {
-            address: "AA:BB:CC:00:00:01".to_string(),
-            pin: None,
-        };
+        let args = pair_args();
         let id = DeviceId::parse(&args.address).unwrap();
         let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        let mut ctx = ctx;
         ctx.events = event_rx;
         let input = SharedInput::from_reader(CancelOnRead {
-            line: b"y\n".to_vec(),
+            line: line.to_vec(),
             canceled: false,
             mock: mock.clone(),
         });
         let pair_input = input.clone();
         let mock_clone = mock.clone();
         let handle = std::thread::spawn(move || pair_with_io(&ctx, &args, true, pair_input, Duration::from_secs(2)));
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !mock_clone.has_call("pair") {
-            assert!(Instant::now() < deadline, "未发起配对");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_until(|| mock_clone.has_call("pair"), "未发起配对");
         event_tx.send(injected_prompt(id)).unwrap();
-        let error = handle.join().unwrap().unwrap_err();
+        let result = handle.join().unwrap();
+        (result, mock, input)
+    }
+
+    #[test]
+    fn answer_not_found_maps_to_canceled_and_never_returns_consumed_line() {
+        let (result, mock, input) = run_cancel_on_read(b"y\n");
+        let error = result.unwrap_err();
         assert_eq!(error.kind(), BtErrorKind::Canceled);
+        assert!(error.message().contains("已取消或超时"));
         assert!(
             !mock.take_calls().iter().any(|call| call.method() == "answer_prompt"),
             "应答返回 NotFound 时不得认为已提交"
         );
-        assert_eq!(
-            input.next_line().unwrap().unwrap().trim(),
-            "y",
-            "NotFound 时未生效的输入行必须归还 REPL 缓冲"
+        assert!(
+            input.next_line().is_none(),
+            "NotFound 时已消费的提示输入行绝不得归还 REPL 缓冲"
         );
     }
 
     #[test]
-    fn pair_deadline_wins_over_ready_input_and_preserves_repl_line() {
-        let (_root, mock, mut ctx) = cli_context();
-        ctx.repl = true;
+    fn reject_not_found_maps_to_canceled_instead_of_false_rejection() {
+        let (result, mock, input) = run_cancel_on_read(b"n\n");
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Canceled);
+        assert!(error.message().contains("已取消或超时"));
+        assert!(!error.message().contains("被拒绝"));
+        assert!(!mock.take_calls().iter().any(|call| call.method() == "answer_prompt"));
+        assert!(
+            input.next_line().is_none(),
+            "Reject 分支 NotFound 同样不得回流提示输入行"
+        );
+    }
+
+    #[test]
+    fn pair_deadline_wins_over_ready_input_and_preserves_unconsumed_repl_line() {
+        let (_root, mock, ctx) = cli_context();
         mock.set_pair_prompt(PinPromptKind::Confirm);
-        let args = PairArgs {
-            address: "AA:BB:CC:00:00:01".to_string(),
-            pin: None,
-        };
+        let args = pair_args();
         let (line_tx, input) = scripted_input();
         line_tx.send("y\n".into()).unwrap();
         let error = pair_with_io(&ctx, &args, true, input.clone(), Duration::from_millis(0)).unwrap_err();
@@ -1458,9 +1717,27 @@ mod tests {
         );
         assert!(!input.is_started(), "截止优先时不得先读取 stdin");
         assert_eq!(
-            input.next_line().unwrap().unwrap().trim(),
+            input.next_line().unwrap().unwrap().text.trim(),
             "y",
-            "超时打断后 REPL 输入行必须保留"
+            "未被提示消费的 REPL 输入行必须保留"
         );
+    }
+
+    #[test]
+    fn prompt_channel_closed_rejects_pending_with_read_failure() {
+        let (_root, mock, ctx) = cli_context();
+        mock.set_pair_prompt(PinPromptKind::Confirm);
+        let args = pair_args();
+        let input = SharedInput::from_reader(std::io::empty());
+        let error = pair_with_io(&ctx, &args, true, input, Duration::from_secs(2)).unwrap_err();
+        assert!(error.message().contains("读取配对输入失败"));
+        let calls = mock.take_calls();
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.method() == "answer_prompt" && call.detail().contains("accept=false")),
+            "输入通道关闭时必须拒绝挂起请求"
+        );
+        assert!(mock.cancel_pair_prompt().is_none());
     }
 }

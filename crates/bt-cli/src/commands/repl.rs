@@ -1,5 +1,7 @@
 use std::io::{IsTerminal, Write};
+use std::time::Duration;
 
+use bt_api::Event;
 use clap::Parser;
 use serde::Serialize;
 
@@ -7,9 +9,12 @@ use crate::backend::Context;
 use crate::clap_message;
 use crate::cli::{Cli, Command};
 use crate::error::CliError;
-use crate::input::SharedInput;
-use crate::output::{emit_result, OutputMode};
+use crate::input::{LineStatus, SharedInput};
+use crate::output::{emit_event, emit_result, event_to_json, OutputMode};
 use crate::signal;
+
+const EVENT_DRAIN_LIMIT: usize = 128;
+const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(15);
 
 const REPL_COMMANDS: &[&str] = &[
     "devices list|scan|pair|alias|favorite|detect",
@@ -45,19 +50,29 @@ pub fn run(cli: &Cli) -> i32 {
     let input = SharedInput::stdin();
     ctx.input = Some(input.clone());
     loop {
+        drain_idle_events(&ctx);
         if interactive {
             eprint!("bt> ");
             let _ = std::io::stderr().flush();
         }
-        let line = match input.next_line() {
-            Some(Ok(line)) => line,
-            Some(Err(error)) => {
-                eprintln!("读取输入失败：{error}");
-                break;
+        let line = loop {
+            match input.try_next_line() {
+                LineStatus::Line(Ok(line)) => break Some(line.text.trim().to_string()),
+                LineStatus::Line(Err(error)) => {
+                    eprintln!("读取输入失败：{error}");
+                    break None;
+                }
+                LineStatus::Empty => {
+                    drain_idle_events(&ctx);
+                    std::thread::sleep(INPUT_POLL_INTERVAL);
+                }
+                LineStatus::Closed => break None,
             }
-            None => break,
         };
-        let line = line.trim();
+        let Some(line) = line else {
+            break;
+        };
+        let line = line.as_str();
         if line.is_empty() {
             continue;
         }
@@ -131,9 +146,39 @@ pub fn run(cli: &Cli) -> i32 {
         if let Err(error) = crate::commands::dispatch(&command, &ctx) {
             error.report(inner_mode, name);
         }
+        drain_idle_events(&ctx);
     }
     ctx.shutdown();
     0
+}
+
+fn drain_idle_events(ctx: &Context) {
+    for _ in 0..EVENT_DRAIN_LIMIT {
+        let event = match ctx.events.try_recv() {
+            Ok(event) => event,
+            Err(_) => break,
+        };
+        if let Event::PairPrompt {
+            request,
+            device,
+            kind,
+            operation,
+        } = event
+        {
+            let _ = ctx.backend.answer_prompt(request.id, false);
+            if ctx.mode.is_human() {
+                eprintln!("已拒绝未处理的配对请求：{}", device.label());
+            } else if ctx.mode == OutputMode::Events {
+                let emitted = Event::PairPrompt {
+                    request,
+                    device,
+                    kind,
+                    operation,
+                };
+                emit_event(ctx.mode, event_to_json(&emitted));
+            }
+        }
+    }
 }
 
 fn print_help(mode: OutputMode) {
@@ -183,6 +228,9 @@ pub fn split_args(line: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bt_api::{Backend, Device, PinPromptKind, PinRequest, PinRequestId};
+    use bt_core::DeviceId;
+    use std::sync::Arc;
 
     #[test]
     fn split_args_keeps_quoted_spaces() {
@@ -195,5 +243,48 @@ mod tests {
             split_args("config set 'push_text_file_name' 'a b.txt'"),
             vec!["config", "set", "push_text_file_name", "a b.txt"]
         );
+    }
+
+    #[test]
+    fn idle_repl_rejects_passive_pair_prompt_and_unblocks_next_pair() {
+        let root = tempfile::tempdir().expect("临时目录");
+        let paths = bt_app::AppPaths::under(root.path());
+        paths.create_dirs().expect("应用目录");
+        let mock = Arc::new(bt_app::mock_backend(&paths).expect("模拟后端"));
+        let backend: bt_api::SharedBackend = mock.clone();
+        let events = backend.subscribe();
+        let ctx = Context {
+            backend,
+            events,
+            paths,
+            mode: OutputMode::Json,
+            repl: true,
+            input: None,
+        };
+        let device = DeviceId::parse("AA:BB:CC:00:00:01").unwrap();
+        mock.set_pair_prompt(PinPromptKind::Confirm);
+        let first_operation = mock.pair(&device).unwrap();
+        ctx.drain_events();
+        mock.emit(Event::PairPrompt {
+            request: PinRequest {
+                id: PinRequestId(1),
+                device,
+                kind: PinPromptKind::Confirm,
+            },
+            device: Device::new(device, "peer"),
+            kind: PinPromptKind::Confirm,
+            operation: None,
+        });
+        drain_idle_events(&ctx);
+        let calls = mock.take_calls();
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.method() == "answer_prompt" && call.detail().contains("accept=false")),
+            "空闲 REPL 必须显式拒绝被动配对提示，避免遗留 pending"
+        );
+        mock.set_pair_prompt(PinPromptKind::Confirm);
+        let second_operation = mock.pair(&device).expect("被动提示清理后必须允许再次发起配对");
+        assert_ne!(second_operation, first_operation);
     }
 }

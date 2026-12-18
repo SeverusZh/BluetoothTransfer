@@ -28,7 +28,8 @@ use windows::Storage::Streams::{DataReader, DataWriter, InputStreamOptions};
 
 use crate::{
     AcceptHandler, DiscoveredDevice, Discovery, PairAnswer, PairPrompt, PairPromptKind, PairRequestToken, Pairing,
-    PromptHandler, RfcommConnector, RfcommService, ServiceOptions, TransportResult, TransportStream,
+    PromptCancelHandler, PromptHandler, RfcommConnector, RfcommService, ServiceOptions, TransportResult,
+    TransportStream,
 };
 
 use crate::policy::{
@@ -157,6 +158,7 @@ pub struct WinRtTransport {
     devices: Arc<Mutex<Vec<DiscoveredDevice>>>,
     scan: Mutex<Option<ScanSession>>,
     prompt_handler: Arc<Mutex<Option<PromptHandler>>>,
+    prompt_cancel_handler: Arc<Mutex<Option<PromptCancelHandler>>>,
     service: Mutex<Option<ServiceSession>>,
     clipboard: bool,
 }
@@ -181,6 +183,7 @@ impl WinRtTransport {
             devices: Arc::new(Mutex::new(Vec::new())),
             scan: Mutex::new(None),
             prompt_handler: Arc::new(Mutex::new(None)),
+            prompt_cancel_handler: Arc::new(Mutex::new(None)),
             service: Mutex::new(None),
             clipboard,
         })
@@ -403,24 +406,30 @@ impl Pairing for WinRtTransport {
         let pairing = information.Pairing().map_err(winrt_error)?;
         let custom = pairing.Custom().map_err(winrt_error)?;
         let prompt_handler = self.prompt_handler.clone();
+        let prompt_cancel_handler = self.prompt_cancel_handler.clone();
+        let active_request: Arc<Mutex<Option<PairRequestToken>>> = Arc::new(Mutex::new(None));
+        let active_for_event = active_request.clone();
+        let cancel_for_event = prompt_cancel_handler.clone();
+        let cancel_in_event = cancel_for_event.clone();
         let target = *device;
         let requested = custom
             .PairingRequested(&TypedEventHandler::new(
                 move |_sender, args: Ref<DevicePairingRequestedEventArgs>| {
                     if let Some(args) = args.as_ref() {
-                        handle_pairing_request(args, target, &prompt_handler);
+                        handle_pairing_request(args, target, &prompt_handler, &cancel_in_event, &active_for_event);
                     }
                     Ok(())
                 },
             ))
             .map_err(winrt_error)?;
         let kinds = pairing_kinds();
-        let result = custom
-            .PairAsync(kinds)
-            .map_err(winrt_error)?
-            .join()
-            .map_err(winrt_error)?;
+        let outcome = custom.PairAsync(kinds).and_then(|operation| operation.join());
         let _ = custom.RemovePairingRequested(requested);
+        let leftover = active_request.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(token) = leftover {
+            notify_cancel(&cancel_for_event, token);
+        }
+        let result = outcome.map_err(winrt_error)?;
         match result.Status().map_err(winrt_error)? {
             DevicePairingResultStatus::Paired | DevicePairingResultStatus::AlreadyPaired => {
                 if let Ok(mut devices) = self.devices.lock() {
@@ -460,6 +469,12 @@ impl Pairing for WinRtTransport {
             *slot = handler;
         }
     }
+
+    fn set_prompt_cancel_handler(&self, handler: Option<PromptCancelHandler>) {
+        if let Ok(mut slot) = self.prompt_cancel_handler.lock() {
+            *slot = handler;
+        }
+    }
 }
 
 fn pairing_kinds() -> DevicePairingKinds {
@@ -469,11 +484,63 @@ fn pairing_kinds() -> DevicePairingKinds {
         | DevicePairingKinds::ConfirmPinMatch
 }
 
+fn clear_active_request(active: &Arc<Mutex<Option<PairRequestToken>>>, token: &PairRequestToken) {
+    if let Ok(mut slot) = active.lock() {
+        if slot.as_ref().is_some_and(|current| current.id() == token.id()) {
+            *slot = None;
+        }
+    }
+}
+
+fn notify_cancel(cancel_handler: &Arc<Mutex<Option<PromptCancelHandler>>>, token: PairRequestToken) {
+    token.cancel();
+    let handler = cancel_handler.lock().ok().and_then(|slot| slot.clone());
+    if let Some(handler) = handler {
+        handler(token);
+    }
+}
+
+fn reject_pairing_request(
+    active: &Arc<Mutex<Option<PairRequestToken>>>,
+    cancel_handler: &Arc<Mutex<Option<PromptCancelHandler>>>,
+    token: &PairRequestToken,
+) {
+    // WinRT 的 DevicePairingRequestedEventArgs 没有 Reject 方法：回调返回且不调用 Accept 即拒绝，
+    // 同时向取消回调通知该令牌，确保后端不会遗留等待应答的配对提示。
+    clear_active_request(active, token);
+    notify_cancel(cancel_handler, token.clone());
+}
+
+fn accept_pairing_request(
+    args: &DevicePairingRequestedEventArgs,
+    active: &Arc<Mutex<Option<PairRequestToken>>>,
+    cancel_handler: &Arc<Mutex<Option<PromptCancelHandler>>>,
+    token: &PairRequestToken,
+    pin: Option<&str>,
+) {
+    let accepted = match pin {
+        Some(pin) => args.AcceptWithPin(&HSTRING::from(pin)),
+        None => args.Accept(),
+    };
+    match accepted {
+        Ok(()) => clear_active_request(active, token),
+        Err(_) => reject_pairing_request(active, cancel_handler, token),
+    }
+}
+
 fn handle_pairing_request(
     args: &DevicePairingRequestedEventArgs,
     device: DeviceId,
     handler: &Arc<Mutex<Option<PromptHandler>>>,
+    cancel_handler: &Arc<Mutex<Option<PromptCancelHandler>>>,
+    active: &Arc<Mutex<Option<PairRequestToken>>>,
 ) {
+    let token = PairRequestToken::new();
+    if let Ok(mut slot) = active.lock() {
+        if let Some(previous) = slot.replace(token.clone()) {
+            notify_cancel(cancel_handler, previous);
+        }
+    }
     let ask = |kind: PairPromptKind| {
         handler
             .lock()
@@ -484,18 +551,21 @@ fn handle_pairing_request(
                     device,
                     kind,
                     active_pairing: true,
-                    request: PairRequestToken::new(),
+                    request: token.clone(),
                 })
             })
             .unwrap_or(PairAnswer::Reject)
     };
     let Ok(pairing_kind) = args.PairingKind() else {
+        reject_pairing_request(active, cancel_handler, &token);
         return;
     };
     match pairing_kind {
         DevicePairingKinds::ConfirmOnly => {
             if accepts_confirmation(&ask(PairPromptKind::Confirm)) {
-                let _ = args.Accept();
+                accept_pairing_request(args, active, cancel_handler, &token, None);
+            } else {
+                reject_pairing_request(active, cancel_handler, &token);
             }
         }
         DevicePairingKinds::DisplayPin | DevicePairingKinds::ConfirmPinMatch => {
@@ -504,21 +574,26 @@ fn handle_pairing_request(
                 .ok()
                 .and_then(|pin| parse_six_digit_passkey(&pin.to_string()));
             let Some(prompt_kind) = passkey_prompt_kind(passkey) else {
+                reject_pairing_request(active, cancel_handler, &token);
                 return;
             };
             if accepts_confirmation(&ask(prompt_kind)) {
-                let _ = args.Accept();
+                accept_pairing_request(args, active, cancel_handler, &token, None);
+            } else {
+                reject_pairing_request(active, cancel_handler, &token);
             }
         }
         DevicePairingKinds::ProvidePin => match ask(PairPromptKind::Pin) {
             PairAnswer::Pin(pin) if !pin.is_empty() => {
-                let _ = args.AcceptWithPin(&HSTRING::from(pin));
+                accept_pairing_request(args, active, cancel_handler, &token, Some(&pin));
             }
-            _ => {}
+            _ => reject_pairing_request(active, cancel_handler, &token),
         },
         _ => {
             if accepts_confirmation(&ask(PairPromptKind::Confirm)) {
-                let _ = args.Accept();
+                accept_pairing_request(args, active, cancel_handler, &token, None);
+            } else {
+                reject_pairing_request(active, cancel_handler, &token);
             }
         }
     }
