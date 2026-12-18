@@ -37,6 +37,7 @@ struct BtSecurity {
 const RFCOMM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const CLIPBOARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const SDP_TIMEOUT: Duration = Duration::from_secs(5);
+const CLIPBOARD_PAIR_QUERY_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_SDP_RESPONSE: usize = 5 + u16::MAX as usize;
 const AGENT_PATH: &str = "/org/bluetoothtransfer/agent";
 
@@ -177,17 +178,73 @@ impl TransportStream for FdStream {
 struct Agent {
     prompt_handler: Arc<Mutex<Option<PromptHandler>>>,
     cancel_handler: Arc<Mutex<Option<PromptCancelHandler>>>,
+    active_pair_target: Arc<Mutex<Option<DeviceId>>>,
+    active_requests: Mutex<Vec<(u64, async_channel::Sender<()>)>>,
+    next_request: AtomicU64,
 }
 
 impl Agent {
-    fn ask(&self, device: &str, kind: PairPromptKind) -> PairAnswer {
+    async fn ask_async(&self, device: &str, kind: PairPromptKind) -> PairAnswer {
+        let device = device_id_from_path(device);
+        let active_pairing = self
+            .active_pair_target
+            .lock()
+            .ok()
+            .and_then(|target| *target)
+            .is_some_and(|target| target == device);
         let Some(handler) = self.prompt_handler.lock().ok().and_then(|handler| handler.clone()) else {
             return PairAnswer::Reject;
         };
-        handler(PairPrompt {
-            device: device_id_from_path(device),
+        let (result_tx, result_rx) = async_channel::bounded(1);
+        let prompt = PairPrompt {
+            device,
             kind,
-        })
+            active_pairing,
+        };
+        if std::thread::Builder::new()
+            .name("bt-agent-prompt".into())
+            .spawn(move || {
+                let answer = handler(prompt);
+                let _ = result_tx.send_blocking(answer);
+            })
+            .is_err()
+        {
+            return PairAnswer::Reject;
+        }
+        let (cancel_tx, cancel_rx) = async_channel::bounded(1);
+        let token = self.next_request.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut slot) = self.active_requests.lock() {
+            slot.push((token, cancel_tx));
+        }
+        let answer =
+            futures_lite::future::race(async { result_rx.recv().await.unwrap_or(PairAnswer::Reject) }, async {
+                if cancel_rx.recv().await.is_ok() {
+                    PairAnswer::Reject
+                } else {
+                    std::future::pending::<PairAnswer>().await
+                }
+            })
+            .await;
+        if let Ok(mut slot) = self.active_requests.lock() {
+            slot.retain(|(id, _)| *id != token);
+        }
+        answer
+    }
+
+    fn cancel_pending(&self) {
+        let active = self
+            .active_requests
+            .lock()
+            .ok()
+            .map(|mut slot| std::mem::take(&mut *slot))
+            .unwrap_or_default();
+        for (_, sender) in active {
+            let _ = sender.try_send(());
+        }
+        let handler = self.cancel_handler.lock().ok().and_then(|slot| slot.clone());
+        if let Some(handler) = handler {
+            handler();
+        }
     }
 }
 
@@ -195,9 +252,9 @@ impl Agent {
 impl Agent {
     fn release(&self) {}
 
-    fn request_confirmation(&self, device: OwnedObjectPath, passkey: u32) -> zbus::fdo::Result<()> {
+    async fn request_confirmation(&self, device: OwnedObjectPath, passkey: u32) -> zbus::fdo::Result<()> {
         if matches!(
-            self.ask(device.as_str(), PairPromptKind::Passkey(passkey)),
+            self.ask_async(device.as_str(), PairPromptKind::Passkey(passkey)).await,
             PairAnswer::Accept
         ) {
             Ok(())
@@ -206,38 +263,41 @@ impl Agent {
         }
     }
 
-    fn request_authorization(&self, device: OwnedObjectPath) -> zbus::fdo::Result<()> {
-        if matches!(self.ask(device.as_str(), PairPromptKind::Confirm), PairAnswer::Accept) {
+    async fn request_authorization(&self, device: OwnedObjectPath) -> zbus::fdo::Result<()> {
+        if matches!(
+            self.ask_async(device.as_str(), PairPromptKind::Confirm).await,
+            PairAnswer::Accept
+        ) {
             Ok(())
         } else {
             Err(zbus::fdo::Error::AuthFailed("用户拒绝授权".to_string()))
         }
     }
 
-    fn authorize_service(&self, device: OwnedObjectPath, _uuid: String) -> zbus::fdo::Result<()> {
-        if matches!(self.ask(device.as_str(), PairPromptKind::Confirm), PairAnswer::Accept) {
+    async fn authorize_service(&self, device: OwnedObjectPath, _uuid: String) -> zbus::fdo::Result<()> {
+        if matches!(
+            self.ask_async(device.as_str(), PairPromptKind::Confirm).await,
+            PairAnswer::Accept
+        ) {
             Ok(())
         } else {
             Err(zbus::fdo::Error::AuthFailed("用户拒绝服务授权".to_string()))
         }
     }
 
-    fn request_pin_code(&self, device: OwnedObjectPath) -> zbus::fdo::Result<String> {
-        match self.ask(device.as_str(), PairPromptKind::Pin) {
+    async fn request_pin_code(&self, device: OwnedObjectPath) -> zbus::fdo::Result<String> {
+        match self.ask_async(device.as_str(), PairPromptKind::Pin).await {
             PairAnswer::Pin(pin) if !pin.is_empty() => Ok(pin),
             _ => Err(zbus::fdo::Error::AuthFailed("用户拒绝或未提供 PIN".to_string())),
         }
     }
 
-    fn display_passkey(&self, device: OwnedObjectPath, passkey: u32, _entered: u16) {
-        let _ = self.ask(device.as_str(), PairPromptKind::Passkey(passkey));
+    async fn display_passkey(&self, device: OwnedObjectPath, passkey: u32, _entered: u16) {
+        let _ = self.ask_async(device.as_str(), PairPromptKind::Passkey(passkey)).await;
     }
 
     fn cancel(&self) {
-        let handler = self.cancel_handler.lock().ok().and_then(|slot| slot.clone());
-        if let Some(handler) = handler {
-            handler();
-        }
+        self.cancel_pending();
     }
 }
 
@@ -356,6 +416,7 @@ pub struct BlueZTransport {
     scan_generation: Arc<AtomicU64>,
     prompt_handler: Arc<Mutex<Option<PromptHandler>>>,
     prompt_cancel_handler: Arc<Mutex<Option<PromptCancelHandler>>>,
+    active_pair_target: Arc<Mutex<Option<DeviceId>>>,
     profile_handler: Mutex<Option<Arc<Mutex<Option<AcceptHandler>>>>>,
     profile_uuid: Mutex<Option<String>>,
     profile_diagnostics: Mutex<Option<ProfileDiagnostics>>,
@@ -385,12 +446,16 @@ impl BlueZTransport {
         let adapter = find_adapter(&connection)?;
         let prompt_handler: Arc<Mutex<Option<PromptHandler>>> = Arc::new(Mutex::new(None));
         let prompt_cancel_handler: Arc<Mutex<Option<PromptCancelHandler>>> = Arc::new(Mutex::new(None));
+        let active_pair_target: Arc<Mutex<Option<DeviceId>>> = Arc::new(Mutex::new(None));
         if registers_pairing_agent(role) {
             let _ = connection.object_server().at(
                 AGENT_PATH,
                 Agent {
                     prompt_handler: prompt_handler.clone(),
                     cancel_handler: prompt_cancel_handler.clone(),
+                    active_pair_target: active_pair_target.clone(),
+                    active_requests: Mutex::new(Vec::new()),
+                    next_request: AtomicU64::new(1),
                 },
             );
             let manager =
@@ -410,6 +475,7 @@ impl BlueZTransport {
             scan_generation: Arc::new(AtomicU64::new(1)),
             prompt_handler,
             prompt_cancel_handler,
+            active_pair_target,
             profile_handler: Mutex::new(None),
             profile_uuid: Mutex::new(None),
             profile_diagnostics: Mutex::new(None),
@@ -423,6 +489,22 @@ impl BlueZTransport {
             .call::<_, _, ManagedObjects>("GetManagedObjects", &())
             .map_err(dbus_error)?;
         Ok(objects)
+    }
+
+    fn managed_objects_with_timeout(&self, timeout: Duration) -> Result<ManagedObjects, BtError> {
+        let connection = self.connection.inner().clone();
+        bounded_query(
+            async move {
+                let proxy = zbus::Proxy::new(&connection, "org.bluez", "/", "org.freedesktop.DBus.ObjectManager")
+                    .await
+                    .map_err(dbus_error)?;
+                proxy
+                    .call::<_, _, ManagedObjects>("GetManagedObjects", &())
+                    .await
+                    .map_err(dbus_error)
+            },
+            timeout,
+        )
     }
 
     fn device_path(&self, device: &DeviceId) -> Result<String, BtError> {
@@ -543,6 +625,13 @@ impl Discovery for BlueZTransport {
     }
 
     fn query_paired(&self, device: &DeviceId) -> TransportResult<bool> {
+        if self.role.is_clipboard() {
+            let objects = self.managed_objects_with_timeout(CLIPBOARD_PAIR_QUERY_TIMEOUT)?;
+            let Some(path) = device_path_from_objects(&objects, &self.adapter, device) else {
+                return Ok(false);
+            };
+            return device_paired_path_with_timeout(&self.connection, &path, CLIPBOARD_PAIR_QUERY_TIMEOUT);
+        }
         let objects = self.managed_objects()?;
         let Some(path) = device_path_from_objects(&objects, &self.adapter, device) else {
             return Ok(false);
@@ -556,6 +645,7 @@ impl Pairing for BlueZTransport {
         let path = self.device_path(device)?;
         let proxy =
             Proxy::new(&self.connection, "org.bluez", path.as_str(), "org.bluez.Device1").map_err(dbus_error)?;
+        let _guard = ActivePairGuard::set(self.active_pair_target.clone(), *device);
         proxy.call::<_, _, ()>("Pair", &()).map_err(dbus_error)?;
         let _: Result<(), zbus::fdo::Error> = proxy.set_property("Trusted", true);
         Ok(())
@@ -1281,6 +1371,54 @@ fn owned_i16(map: &HashMap<String, OwnedValue>, key: &str) -> Option<i16> {
     map.get(key).and_then(|value| value.downcast_ref::<i16>().ok())
 }
 
+struct ActivePairGuard {
+    slot: Arc<Mutex<Option<DeviceId>>>,
+    device: DeviceId,
+}
+
+impl ActivePairGuard {
+    fn set(slot: Arc<Mutex<Option<DeviceId>>>, device: DeviceId) -> Self {
+        if let Ok(mut active) = slot.lock() {
+            *active = Some(device);
+        }
+        Self { slot, device }
+    }
+}
+
+impl Drop for ActivePairGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.slot.lock() {
+            if *active == Some(self.device) {
+                *active = None;
+            }
+        }
+    }
+}
+
+fn bounded_query<F, T>(future: F, timeout: Duration) -> Result<T, BtError>
+where
+    F: std::future::Future<Output = Result<T, BtError>>,
+{
+    futures_lite::future::block_on(futures_lite::future::or(future, async move {
+        async_io::Timer::after(timeout).await;
+        Err(BtError::new(BtErrorKind::Timeout, "配对状态查询超时"))
+    }))
+}
+
+fn device_paired_path_with_timeout(connection: &Connection, path: &str, timeout: Duration) -> Result<bool, BtError> {
+    let connection = connection.inner().clone();
+    let path = path.to_string();
+    bounded_query(
+        async move {
+            let proxy = zbus::Proxy::new(&connection, "org.bluez", path, "org.bluez.Device1")
+                .await
+                .map_err(dbus_error)?;
+            proxy.get_property::<bool>("Paired").await.map_err(dbus_error)
+        },
+        timeout,
+    )
+}
+
 fn dbus_error(error: zbus::Error) -> BtError {
     BtError::new(BtErrorKind::Io, format!("BlueZ D-Bus 调用失败：{error}"))
 }
@@ -1319,21 +1457,30 @@ mod tests {
         let slot = seen.clone();
         let agent = Agent {
             prompt_handler: Arc::new(Mutex::new(Some(Arc::new(move |prompt: PairPrompt| {
-                slot.lock().unwrap().push(prompt.kind);
+                slot.lock().unwrap().push((prompt.kind, prompt.active_pairing));
                 PairAnswer::Accept
             })))),
             cancel_handler: Arc::new(Mutex::new(None)),
+            active_pair_target: Arc::new(Mutex::new(None)),
+            active_requests: Mutex::new(Vec::new()),
+            next_request: AtomicU64::new(1),
         };
         let device = OwnedObjectPath::try_from("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01").unwrap();
-        assert!(agent.request_confirmation(device, 123456).is_ok());
-        assert_eq!(seen.lock().unwrap().as_slice(), &[PairPromptKind::Passkey(123456)]);
+        assert!(futures_lite::future::block_on(agent.request_confirmation(device, 123456)).is_ok());
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[(PairPromptKind::Passkey(123456), false)]
+        );
 
         let agent = Agent {
             prompt_handler: Arc::new(Mutex::new(Some(Arc::new(|_prompt: PairPrompt| PairAnswer::Reject)))),
             cancel_handler: Arc::new(Mutex::new(None)),
+            active_pair_target: Arc::new(Mutex::new(None)),
+            active_requests: Mutex::new(Vec::new()),
+            next_request: AtomicU64::new(1),
         };
         let device = OwnedObjectPath::try_from("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01").unwrap();
-        assert!(agent.request_confirmation(device, 123456).is_err());
+        assert!(futures_lite::future::block_on(agent.request_confirmation(device, 123456)).is_err());
     }
 
     #[test]
@@ -1345,10 +1492,62 @@ mod tests {
             cancel_handler: Arc::new(Mutex::new(Some(Arc::new(move || {
                 *flag.lock().unwrap() += 1;
             })))),
+            active_pair_target: Arc::new(Mutex::new(None)),
+            active_requests: Mutex::new(Vec::new()),
+            next_request: AtomicU64::new(1),
         };
-        agent.cancel();
-        agent.cancel();
+        agent.cancel_pending();
+        agent.cancel_pending();
         assert_eq!(*canceled.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn agent_async_request_yields_and_cancel_unblocks_while_handler_waits() {
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let agent = Arc::new(Agent {
+            prompt_handler: Arc::new(Mutex::new(Some(Arc::new(move |_prompt: PairPrompt| {
+                let _ = entered_tx.send_blocking(());
+                if let Ok(receiver) = release_rx.lock() {
+                    let _ = receiver.recv();
+                }
+                PairAnswer::Reject
+            })))),
+            cancel_handler: Arc::new(Mutex::new(Some(Arc::new(move || {
+                let _ = release_tx.send(());
+            })))),
+            active_pair_target: Arc::new(Mutex::new(None)),
+            active_requests: Mutex::new(Vec::new()),
+            next_request: AtomicU64::new(1),
+        });
+        let device = OwnedObjectPath::try_from("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01").unwrap();
+        let cancel_agent = agent.clone();
+        let started = Instant::now();
+        let canceled = futures_lite::future::block_on(async move {
+            let request = agent.request_confirmation(device, 123456);
+            let cancel = async move {
+                let _ = entered_rx.recv().await;
+                cancel_agent.cancel_pending();
+            };
+            let (result, ()) = futures_lite::future::zip(request, cancel).await;
+            result
+        });
+        assert!(canceled.is_err(), "Cancel 应解除 Agent 异步等待");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "Cancel 必须在不阻塞 zbus 执行器的情况下立即分派"
+        );
+    }
+
+    #[test]
+    fn clipboard_dbus_query_timeout_is_bounded() {
+        assert!(CLIPBOARD_PAIR_QUERY_TIMEOUT <= Duration::from_secs(3));
+        let started = Instant::now();
+        let error =
+            bounded_query(std::future::pending::<Result<(), BtError>>(), Duration::from_millis(40)).unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Timeout);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

@@ -24,9 +24,7 @@ impl Clipboard for SystemClipboard {
     }
 
     fn snapshot(&self) -> Result<Snapshot, BtError> {
-        Ok(snapshot_from_platform(
-            &bt_platform::clipboard::SystemClipboard.snapshot(),
-        ))
+        map_platform_snapshot_result(bt_platform::clipboard::SystemClipboard.snapshot())
     }
 
     fn prepare_write(&self, content: Content) -> Result<Box<dyn PreparedWrite + '_>, BtError> {
@@ -69,6 +67,10 @@ impl PreparedWrite for PreparedSystemClipboard {
             check(&mapped)
         })
     }
+}
+
+fn map_platform_snapshot_result(result: Result<ClipboardSnapshot, BtError>) -> Result<Snapshot, BtError> {
+    result.map(|snapshot| snapshot_from_platform(&snapshot))
 }
 
 fn snapshot_from_platform(snapshot: &ClipboardSnapshot) -> Snapshot {
@@ -258,6 +260,15 @@ mod tests {
         };
         assert!(paths[0].is_absolute(), "GUI 适配层准备阶段必须解析绝对路径");
         assert!(paths[0].ends_with("Cargo.toml"));
+    }
+
+    #[test]
+    fn platform_snapshot_read_failure_propagates_error() {
+        let error = map_platform_snapshot_result(Err(BtError::new(bt_core::BtErrorKind::Io, "读取失败")))
+            .expect_err("读取失败不得折叠为空或 Other");
+        assert_eq!(error.kind(), bt_core::BtErrorKind::Io);
+        let mapped = map_platform_snapshot_result(Ok(ClipboardSnapshot::Other)).unwrap();
+        assert!(matches!(mapped, Snapshot::Other));
     }
 
     #[test]

@@ -479,7 +479,13 @@ fn handle_pairing_request(
             .lock()
             .ok()
             .and_then(|handler| handler.clone())
-            .map(|handler| handler(PairPrompt { device, kind }))
+            .map(|handler| {
+                handler(PairPrompt {
+                    device,
+                    kind,
+                    active_pairing: true,
+                })
+            })
             .unwrap_or(PairAnswer::Reject)
     };
     let Ok(pairing_kind) = args.PairingKind() else {

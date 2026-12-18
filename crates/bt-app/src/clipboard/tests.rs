@@ -423,6 +423,41 @@ fn expired_cache_preserves_current_selection_and_unrelated_directories() {
 }
 
 #[test]
+fn relative_cache_root_preserves_current_batch_against_absolute_clipboard_paths() {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let relative_root = PathBuf::from(format!(
+        "bt-relative-cache-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::SeqCst)
+    ));
+    let cache = relative_root.join("clipboard");
+    let expired = cache.join("clip-1765812345678-1-1");
+    let current = cache.join("clip-1765812345679-1-2");
+    for dir in [&expired, &current] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("a.txt"), b"keep").unwrap();
+    }
+    let absolute_current = std::fs::canonicalize(current.join("a.txt")).unwrap();
+    let board = Desktop::default();
+    board.copy(Content::Files(vec![absolute_current]));
+    assert!(
+        !cache.is_absolute() || relative_root.is_relative(),
+        "测试应覆盖相对缓存根路径"
+    );
+    cache::prune_at(
+        &cache,
+        &board,
+        std::time::SystemTime::now() + Duration::from_secs(90000),
+    );
+    assert!(!expired.exists(), "过期批次应被清理");
+    assert!(
+        current.join("a.txt").exists(),
+        "绝对化后的在用批次不得因相对根路径比较不一致被误删"
+    );
+    let _ = fs::remove_dir_all(&relative_root);
+}
+
+#[test]
 fn listener_ignores_others_and_rebaselines_on_the_next_connection() {
     let root = Scratch::new();
     let board = Arc::new(Desktop::default());
@@ -769,14 +804,11 @@ fn pre_online_identity_pairing_and_baseline_failures_are_sanitized() {
         BtErrorKind::Io,
         "读取失败 AA:BB:CC:DD:EE:FF /secret/clip.txt 0x80070490",
     ));
-    let (worker, share) = endpoint(B, Arc::new(NoRevision(plain)), &root);
-    worker.handle(
-        &transport(B),
-        Box::new(MockStream::new(Some(B), b"BTCLIP\x01!".to_vec())),
-        true,
+    let watch = super::session::Watch::baseline(Arc::new(NoRevision(plain))).unwrap();
+    assert!(
+        watch.baseline_snapshot.is_none(),
+        "初读失败不得设成 Other 基线或把旧内容当作新复制"
     );
-    let issue = expect_issue(&share, &["主动连接：", "建立剪贴板基线失败", "无法读取剪贴板"]);
-    assert!(!issue.contains("AA:BB") && !issue.contains("secret") && !issue.contains("0x80070490"));
 }
 
 #[test]
@@ -1429,6 +1461,7 @@ struct TestClipboard {
     value: Mutex<Option<Content>>,
     read_gate: Mutex<Option<Arc<bt_transport::mock::ConnectGate>>>,
     snapshot_override: Mutex<Option<bt_api::clipboard::Snapshot>>,
+    snapshot_error: Mutex<Option<BtError>>,
     mode: Mutex<TestWriteMode>,
     writes: AtomicUsize,
     revision_enabled: AtomicBool,
@@ -1441,6 +1474,7 @@ impl TestClipboard {
             value: Mutex::new(None),
             read_gate: Mutex::new(None),
             snapshot_override: Mutex::new(None),
+            snapshot_error: Mutex::new(None),
             mode: Mutex::new(TestWriteMode::Normal),
             writes: AtomicUsize::new(0),
             revision_enabled: AtomicBool::new(false),
@@ -1458,6 +1492,10 @@ impl TestClipboard {
 
     fn set_snapshot_override(&self, snapshot: Option<bt_api::clipboard::Snapshot>) {
         *self.snapshot_override.lock().unwrap() = snapshot;
+    }
+
+    fn set_snapshot_error(&self, error: Option<BtError>) {
+        *self.snapshot_error.lock().unwrap() = error;
     }
 
     fn external_copy(&self, content: Content) {
@@ -1484,6 +1522,9 @@ impl Clipboard for TestClipboard {
     }
 
     fn snapshot(&self) -> Result<bt_api::clipboard::Snapshot, BtError> {
+        if let Some(error) = self.snapshot_error.lock().unwrap().clone() {
+            return Err(error);
+        }
         if let Some(snapshot) = self.snapshot_override.lock().unwrap().clone() {
             return Ok(snapshot);
         }
@@ -1878,6 +1919,79 @@ fn verify_failure_and_unpublished_failure_file_paths_through_session() {
             assert!(board.value.lock().unwrap().is_none());
         }
     }
+}
+
+#[test]
+fn unnumbered_initial_snapshot_failure_only_builds_baseline_on_recovery() {
+    let root = Scratch::new();
+    let board = Arc::new(TestClipboard::new());
+    board.external_copy(Content::Text("离线旧内容".into()));
+    board.set_snapshot_error(Some(BtError::new(BtErrorKind::Io, "读取失败")));
+    let (worker, share) = endpoint(A, board.clone(), &root);
+    let radio = transport(A);
+    let (mut peer, stream) = pipe_pair();
+    peer.set_timeouts(Some(Duration::from_secs(2)), None).unwrap();
+    thread::scope(|scope| {
+        scope.spawn(|| worker.handle(&radio, Box::new(Link(stream, A)), false));
+        peer.write_all(b"BTCLIP\x01?").unwrap();
+        let mut ack = [0u8; 8];
+        peer.read_exact(&mut ack).unwrap();
+        wait(&share, |event| *event == ShareEvent::Connected);
+        peer.write_all(&frame(1, &[])).unwrap();
+        let (kind, _) = read_wire_frame(&mut peer);
+        assert_eq!(kind, 1, "初读失败轮次不得 Offer：{kind}");
+        board.set_snapshot_error(None);
+        peer.write_all(&frame(1, &[])).unwrap();
+        let (kind, _) = read_wire_frame(&mut peer);
+        assert_eq!(kind, 1, "首次恢复只建立基线，绝不补发离线旧内容：{kind}");
+        board.external_copy(Content::Text("新复制".into()));
+        peer.write_all(&frame(1, &[])).unwrap();
+        let (kind, payload) = read_wire_frame(&mut peer);
+        assert_eq!(kind, 2, "建立基线后的新复制才正常 Offer");
+        assert_eq!(payload[0], 0);
+        assert_eq!(
+            u64::from_le_bytes(payload[1..9].try_into().unwrap()),
+            "新复制".len() as u64
+        );
+        drop(share);
+    });
+}
+
+#[test]
+fn unnumbered_temporary_snapshot_failure_preserves_baseline_and_suppression() {
+    let root = Scratch::new();
+    let board = Arc::new(TestClipboard::new());
+    board.external_copy(Content::Text("旧内容".into()));
+    let (worker, share) = endpoint(A, board.clone(), &root);
+    let radio = transport(A);
+    let (mut peer, stream) = pipe_pair();
+    peer.set_timeouts(Some(Duration::from_secs(2)), None).unwrap();
+    thread::scope(|scope| {
+        scope.spawn(|| worker.handle(&radio, Box::new(Link(stream, A)), false));
+        peer.write_all(b"BTCLIP\x01?").unwrap();
+        let mut ack = [0u8; 8];
+        peer.read_exact(&mut ack).unwrap();
+        wait(&share, |event| *event == ShareEvent::Connected);
+        board.set_snapshot_error(Some(BtError::new(BtErrorKind::Io, "临时读取失败")));
+        peer.write_all(&frame(1, &[])).unwrap();
+        let (kind, _) = read_wire_frame(&mut peer);
+        assert_eq!(kind, 1, "临时读取失败不得 Offer");
+        board.set_snapshot_error(None);
+        peer.write_all(&frame(1, &[])).unwrap();
+        let (kind, _) = read_wire_frame(&mut peer);
+        assert_eq!(kind, 1, "恢复原可信基线一致时不得反向 Offer 旧内容");
+        board.external_copy(Content::Text("新内容".into()));
+        peer.write_all(&frame(1, &[])).unwrap();
+        let (kind, payload) = read_wire_frame(&mut peer);
+        assert_eq!(kind, 2, "用户复制新内容后正常 Offer");
+        assert_eq!(payload[0], 0);
+        assert_eq!(
+            u64::from_le_bytes(payload[1..9].try_into().unwrap()),
+            "新内容".len() as u64
+        );
+        assert_eq!(board.writes.load(Ordering::SeqCst), 0);
+        drop(share);
+    });
 }
 
 #[test]

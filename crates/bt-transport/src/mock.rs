@@ -391,7 +391,13 @@ impl MockTransport {
         kind: PairPromptKind,
     ) -> Option<std::thread::JoinHandle<PairAnswer>> {
         let handler = self.pair_handler.lock().ok().and_then(|slot| slot.clone())?;
-        Some(std::thread::spawn(move || handler(PairPrompt { device, kind })))
+        Some(std::thread::spawn(move || {
+            handler(PairPrompt {
+                device,
+                kind,
+                active_pairing: false,
+            })
+        }))
     }
 
     /// 让新建的连接只保持打开、不返回任何入站数据。
@@ -566,7 +572,11 @@ impl Pairing for MockTransport {
                 .lock()
                 .map(|kind| *kind)
                 .unwrap_or(PairPromptKind::Confirm);
-            let answer = handler(PairPrompt { device: *device, kind });
+            let answer = handler(PairPrompt {
+                device: *device,
+                kind,
+                active_pairing: true,
+            });
             if let Ok(mut last) = self.last_pair_answer.lock() {
                 *last = Some(answer.clone());
             }

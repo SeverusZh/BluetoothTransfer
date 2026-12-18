@@ -34,6 +34,8 @@ pub enum PairPromptKind {
 pub struct PairPrompt {
     pub device: DeviceId,
     pub kind: PairPromptKind,
+    /// 是否由主动 `pair()` 操作触发；被动入站请求为 `false`。
+    pub active_pairing: bool,
 }
 
 /// 配对交互应答：确认接受、拒绝，或携带用户输入的 PIN。

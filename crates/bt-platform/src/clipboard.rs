@@ -119,35 +119,39 @@ impl SystemClipboard {
         } else {
             None
         };
+        #[cfg(target_os = "linux")]
+        let linux_files = match &content {
+            ClipboardContent::Paths(paths) => Some(encode_linux_file_payload(paths)),
+            _ => None,
+        };
         #[cfg(windows)]
-        let prepared = PreparedClipboardWrite { content, windows };
-        #[cfg(not(windows))]
+        let prepared = PreparedClipboardWrite {
+            content,
+            #[cfg(target_os = "linux")]
+            linux_files,
+            windows,
+        };
+        #[cfg(not(any(windows, target_os = "linux")))]
         let prepared = PreparedClipboardWrite { content };
+        #[cfg(all(not(windows), target_os = "linux"))]
+        let prepared = PreparedClipboardWrite { content, linux_files };
         Ok(prepared)
     }
 
-    /// 读取严格快照；仅确实没有任何格式时返回 `Empty`，读取失败或其他格式返回 `Other`。
-    pub fn snapshot(&self) -> ClipboardSnapshot {
+    /// 读取严格快照；仅确认真实无任何格式时返回 `Empty`，读取失败返回 `Err`，其他格式返回 `Other`。
+    pub fn snapshot(&self) -> Result<ClipboardSnapshot, BtError> {
         #[cfg(windows)]
         {
-            let Ok(owner) = ClipboardOwnerWindow::create() else {
-                return ClipboardSnapshot::Other;
-            };
-            let Ok(lock) = open_clipboard_locked(&owner) else {
-                return ClipboardSnapshot::Other;
-            };
-            let snapshot = read_windows_snapshot();
+            let owner = ClipboardOwnerWindow::create().map_err(|_| clipboard_read_error("剪贴板读取失败"))?;
+            let lock = open_clipboard_locked(&owner).map_err(|_| clipboard_read_error("剪贴板读取失败"))?;
+            let snapshot = read_windows_snapshot()?;
             drop(lock);
-            snapshot
+            Ok(snapshot)
         }
         #[cfg(not(windows))]
         {
-            let Ok(clipboard) = shared() else {
-                return ClipboardSnapshot::Other;
-            };
-            let Ok(mut clipboard) = clipboard.lock() else {
-                return ClipboardSnapshot::Other;
-            };
+            let clipboard = shared()?;
+            let mut clipboard = clipboard.lock().map_err(|_| BtError::internal("剪贴板锁被投毒"))?;
             read_locked_snapshot(&mut clipboard)
         }
     }
@@ -166,8 +170,17 @@ impl SystemClipboard {
 
 pub struct PreparedClipboardWrite {
     content: ClipboardContent,
+    #[cfg(target_os = "linux")]
+    linux_files: Option<LinuxFilePayload>,
     #[cfg(windows)]
     windows: Option<WindowsPrepared>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LinuxFilePayload {
+    pub(crate) uri_list: Vec<u8>,
+    pub(crate) gnome: Vec<u8>,
 }
 
 impl PreparedClipboardWrite {
@@ -210,7 +223,7 @@ impl PreparedClipboardWrite {
             let mut clipboard = clipboard.lock().map_err(|_| BtError::internal("剪贴板锁被投毒"))?;
             let lock = open_clipboard_locked(&windows.owner).map_err(|error| clipboard_error("写入", error))?;
             let snapshot = if snapshot_needed {
-                Some(read_windows_snapshot())
+                Some(read_windows_snapshot()?)
             } else {
                 None
             };
@@ -254,40 +267,183 @@ impl PreparedClipboardWrite {
         let clipboard = shared()?;
         let mut clipboard = clipboard.lock().map_err(|_| BtError::internal("剪贴板锁被投毒"))?;
         let snapshot = if snapshot_needed {
-            Some(read_locked_snapshot(&mut clipboard))
+            Some(read_locked_snapshot(&mut clipboard)?)
         } else {
             None
         };
+        #[cfg(target_os = "linux")]
+        if let Some(payload) = self.linux_files.as_ref() {
+            return commit_linux_file_payload(snapshot.as_ref(), check, payload, |uri_list, gnome| {
+                x11::set_file_list(uri_list, gnome).map_err(|_| clipboard_read_error("剪贴板文件列表写入失败"))
+            });
+        }
         check(snapshot.as_ref())?;
         set_platform(&mut clipboard, &self.content).map_err(|error| clipboard_error("写入", error))?;
         verify_platform(&mut clipboard, &self.content).map_err(clipboard_verify_error)
     }
 }
 
-fn read_locked_snapshot(clipboard: &mut arboard::Clipboard) -> ClipboardSnapshot {
+fn read_locked_snapshot(clipboard: &mut arboard::Clipboard) -> Result<ClipboardSnapshot, BtError> {
     use arboard::Error::ContentNotAvailable;
     match clipboard.get().file_list() {
-        Ok(paths) if !paths.is_empty() => return ClipboardSnapshot::Paths(paths),
-        Ok(_) => return ClipboardSnapshot::Other,
+        Ok(paths) if !paths.is_empty() => return Ok(ClipboardSnapshot::Paths(paths)),
+        Ok(_) => return Ok(ClipboardSnapshot::Other),
         Err(ContentNotAvailable) => {}
-        Err(_) => return ClipboardSnapshot::Other,
+        Err(error) => return Err(clipboard_error("读取", error)),
     }
     match clipboard.get().text() {
-        Ok(text) => return ClipboardSnapshot::Text(text),
+        Ok(text) => return Ok(ClipboardSnapshot::Text(text)),
         Err(ContentNotAvailable) => {}
-        Err(_) => return ClipboardSnapshot::Other,
+        Err(error) => return Err(clipboard_error("读取", error)),
     }
     match clipboard.get().image() {
-        Ok(_) => return ClipboardSnapshot::Other,
+        Ok(_) => return Ok(ClipboardSnapshot::Other),
         Err(ContentNotAvailable) => {}
-        Err(_) => return ClipboardSnapshot::Other,
+        Err(error) => return Err(clipboard_error("读取", error)),
     }
     match clipboard.get().html() {
-        Ok(_) => return ClipboardSnapshot::Other,
+        Ok(_) => return Ok(ClipboardSnapshot::Other),
         Err(ContentNotAvailable) => {}
-        Err(_) => return ClipboardSnapshot::Other,
+        Err(error) => return Err(clipboard_error("读取", error)),
     }
-    ClipboardSnapshot::Empty
+    #[cfg(target_os = "linux")]
+    {
+        snapshot_from_x11_targets(x11::clipboard_targets())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(ClipboardSnapshot::Empty)
+    }
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn snapshot_from_x11_targets(result: Result<Vec<String>, ()>) -> Result<ClipboardSnapshot, BtError> {
+    let targets = result.map_err(|_| clipboard_read_error("剪贴板读取失败"))?;
+    classify_x11_targets(&targets).map_err(|_| clipboard_read_error("剪贴板读取失败"))
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn classify_x11_targets(targets: &[String]) -> Result<ClipboardSnapshot, ()> {
+    let mut has_real = false;
+    let mut has_unknown = false;
+    for target in targets {
+        if is_x11_meta_target(target) {
+            continue;
+        }
+        has_real = true;
+        if !is_x11_known_content_target(target) {
+            has_unknown = true;
+        }
+    }
+    if !has_real {
+        Ok(ClipboardSnapshot::Empty)
+    } else if has_unknown {
+        Ok(ClipboardSnapshot::Other)
+    } else {
+        Err(())
+    }
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn is_x11_meta_target(target: &str) -> bool {
+    matches!(
+        target,
+        "TARGETS"
+            | "TIMESTAMP"
+            | "MULTIPLE"
+            | "DELETE"
+            | "INSERT_PROPERTY"
+            | "INSERT_SELECTION"
+            | "SAVE_TARGETS"
+            | "ATOM_PAIR"
+    )
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn is_x11_known_content_target(target: &str) -> bool {
+    matches!(
+        target,
+        "UTF8_STRING"
+            | "STRING"
+            | "TEXT"
+            | "COMPOUND_TEXT"
+            | "text/plain"
+            | "text/plain;charset=utf-8"
+            | "text/plain;charset=UTF-8"
+            | "text/uri-list"
+            | "x-special/gnome-copied-files"
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn commit_linux_file_payload(
+    snapshot: Option<&ClipboardSnapshot>,
+    check: &dyn Fn(Option<&ClipboardSnapshot>) -> Result<(), BtError>,
+    payload: &LinuxFilePayload,
+    publish: impl FnOnce(Vec<u8>, Vec<u8>) -> Result<(), BtError>,
+) -> Result<(), BtError> {
+    check(snapshot)?;
+    publish(payload.uri_list.clone(), payload.gnome.clone())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn encode_linux_file_payload(paths: &[PathBuf]) -> LinuxFilePayload {
+    let uris: Vec<String> = paths.iter().map(|path| file_uri(path)).collect();
+    let uri_list = uris.join("\r\n").into_bytes();
+    let mut gnome = String::from("copy\n");
+    for uri in &uris {
+        gnome.push_str(uri);
+        gnome.push('\n');
+    }
+    LinuxFilePayload {
+        uri_list,
+        gnome: gnome.into_bytes(),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn file_uri(path: &Path) -> String {
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(not(unix))]
+    let bytes = path.to_string_lossy().as_bytes().to_vec();
+    let mut encoded = String::from("file://");
+    for byte in bytes {
+        let unsafe_byte = byte <= 0x1f
+            || byte >= 0x80
+            || byte == 0x7f
+            || matches!(
+                byte,
+                b'#' | b';'
+                    | b'?'
+                    | b'['
+                    | b']'
+                    | b' '
+                    | b'"'
+                    | b'%'
+                    | b'<'
+                    | b'>'
+                    | b'\\'
+                    | b'^'
+                    | b'`'
+                    | b'{'
+                    | b'|'
+                    | b'}'
+            );
+        if unsafe_byte {
+            encoded.push_str(&format!("%{byte:02X}"));
+        } else {
+            encoded.push(char::from(byte));
+        }
+    }
+    encoded
+}
+
+fn clipboard_read_error(message: &'static str) -> BtError {
+    BtError::new(bt_core::BtErrorKind::Io, message)
 }
 
 fn validate_content(content: &ClipboardContent) -> Result<(), BtError> {
@@ -417,13 +573,11 @@ where
 fn set_platform(clipboard: &mut arboard::Clipboard, content: &ClipboardContent) -> Result<(), arboard::Error> {
     match content {
         ClipboardContent::Text(text) => clipboard.set().text(text.clone()),
-        ClipboardContent::Paths(paths) => {
-            if paths.is_empty() {
-                return Err(arboard::Error::Unknown {
-                    description: "待复制文件列表为空".to_string(),
-                });
-            }
-            clipboard.set().file_list(paths)
+        ClipboardContent::Paths(_) => {
+            // 文件列表在准备阶段已规范化并预编码，提交阶段由平台专用写入路径处理，禁止 arboard 二次 canonicalize。
+            Err(arboard::Error::Unknown {
+                description: "文件列表需通过预编码载荷写入".to_string(),
+            })
         }
         ClipboardContent::Image(image) => {
             if image.width == 0 || image.height == 0 || image.rgba.len() != image.width * image.height * 4 {
@@ -703,24 +857,32 @@ impl Drop for WindowsPayload {
 }
 
 #[cfg(windows)]
-fn read_windows_snapshot() -> ClipboardSnapshot {
+fn read_windows_snapshot() -> Result<ClipboardSnapshot, BtError> {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
     use windows_sys::Win32::System::DataExchange::{
         CountClipboardFormats, GetClipboardData, IsClipboardFormatAvailable,
     };
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     use windows_sys::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
+    // 安全性：SetLastError 仅设置当前线程错误码；CountClipboardFormats 不接收指针。
+    unsafe {
+        SetLastError(0);
+    }
     let format_count = unsafe { CountClipboardFormats() };
-    if format_count == 0 {
-        return ClipboardSnapshot::Empty;
+    let last_error = unsafe { GetLastError() };
+    let has_formats =
+        classify_windows_format_count(format_count, last_error).map_err(|_| clipboard_read_error("剪贴板读取失败"))?;
+    if !has_formats {
+        return Ok(ClipboardSnapshot::Empty);
     }
     if unsafe { IsClipboardFormatAvailable(u32::from(CF_HDROP)) } != 0 {
         let handle = unsafe { GetClipboardData(u32::from(CF_HDROP)) };
         if handle.is_null() {
-            return windows_snapshot_from_parts(format_count, Some(Err(())), None);
+            return Err(clipboard_read_error("剪贴板读取失败"));
         }
         let pointer = unsafe { GlobalLock(handle) } as *const u8;
         if pointer.is_null() {
-            return windows_snapshot_from_parts(format_count, Some(Err(())), None);
+            return Err(clipboard_read_error("剪贴板读取失败"));
         }
         let size = unsafe { GlobalSize(handle) };
         // 安全性：GlobalLock 保证指针在 GlobalUnlock 前指向 size 字节的只读剪贴板数据。
@@ -734,16 +896,16 @@ fn read_windows_snapshot() -> ClipboardSnapshot {
         unsafe {
             GlobalUnlock(handle);
         }
-        return windows_snapshot_from_parts(format_count, Some(parsed), None);
+        return Ok(windows_snapshot_from_parts(format_count, Some(parsed), None));
     }
     if unsafe { IsClipboardFormatAvailable(u32::from(CF_UNICODETEXT)) } != 0 {
         let handle = unsafe { GetClipboardData(u32::from(CF_UNICODETEXT)) };
         if handle.is_null() {
-            return windows_snapshot_from_parts(format_count, None, Some(Err(())));
+            return Err(clipboard_read_error("剪贴板读取失败"));
         }
         let pointer = unsafe { GlobalLock(handle) } as *const u8;
         if pointer.is_null() {
-            return windows_snapshot_from_parts(format_count, None, Some(Err(())));
+            return Err(clipboard_read_error("剪贴板读取失败"));
         }
         let size = unsafe { GlobalSize(handle) } as usize;
         // 安全性：GlobalLock 保证 size 字节可读缓冲；读取后立即解锁。
@@ -757,9 +919,24 @@ fn read_windows_snapshot() -> ClipboardSnapshot {
         unsafe {
             GlobalUnlock(handle);
         }
-        return windows_snapshot_from_parts(format_count, None, Some(parsed));
+        return Ok(windows_snapshot_from_parts(format_count, None, Some(parsed)));
     }
-    windows_snapshot_from_parts(format_count, None, None)
+    Ok(windows_snapshot_from_parts(format_count, None, None))
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn classify_windows_format_count(format_count: i32, last_error: u32) -> Result<bool, ()> {
+    if format_count == 0 {
+        if last_error == 0 {
+            Ok(false)
+        } else {
+            Err(())
+        }
+    } else if format_count > 0 {
+        Ok(true)
+    } else {
+        Err(())
+    }
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -996,6 +1173,150 @@ mod tests {
         assert!(wide.windows(2).any(|pair| pair == [0, 0]));
         #[cfg(windows)]
         assert!(WindowsPayload::new(&ClipboardContent::Text("x".to_string())).is_ok());
+    }
+
+    #[test]
+    fn windows_format_count_distinguishes_empty_and_api_failure() {
+        assert_eq!(classify_windows_format_count(0, 0), Ok(false));
+        assert_eq!(
+            classify_windows_format_count(0, 5),
+            Err(()),
+            "CountClipboardFormats 返回 0 且 GetLastError 非 0 必须判读取失败"
+        );
+        assert_eq!(classify_windows_format_count(3, 0), Ok(true));
+        assert_eq!(classify_windows_format_count(3, 5), Ok(true));
+        assert_eq!(classify_windows_format_count(-1, 0), Err(()));
+    }
+
+    #[test]
+    fn x11_targets_classify_unknown_formats_and_read_failures() {
+        assert_eq!(
+            classify_x11_targets(&[]),
+            Ok(ClipboardSnapshot::Empty),
+            "无真实格式时才是 Empty"
+        );
+        assert_eq!(
+            classify_x11_targets(&["TARGETS".into(), "TIMESTAMP".into()]),
+            Ok(ClipboardSnapshot::Empty),
+            "只有元 target 时确认无内容"
+        );
+        assert!(matches!(
+            classify_x11_targets(&["TARGETS".into(), "image/png".into()]),
+            Ok(ClipboardSnapshot::Other)
+        ));
+        assert!(matches!(
+            classify_x11_targets(&["text/html".into()]),
+            Ok(ClipboardSnapshot::Other)
+        ));
+        assert!(matches!(
+            classify_x11_targets(&["application/x-custom".into()]),
+            Ok(ClipboardSnapshot::Other)
+        ));
+        assert!(
+            classify_x11_targets(&["UTF8_STRING".into()]).is_err(),
+            "存在已知文本 target 但 arboard 未能读取时必须返回读取失败"
+        );
+        assert!(snapshot_from_x11_targets(Err(())).is_err(), "X11 查询失败必须返回 Err");
+        assert!(matches!(
+            snapshot_from_x11_targets(Ok(vec!["TARGETS".into(), "image/png".into()])),
+            Ok(ClipboardSnapshot::Other)
+        ));
+    }
+
+    #[test]
+    fn linux_file_list_payload_encodes_all_files_and_rejects_missing_paths() {
+        let payload = encode_linux_file_payload(&[PathBuf::from("/tmp/空 格/a.txt"), PathBuf::from("/tmp/b#c.txt")]);
+        assert_eq!(
+            String::from_utf8(payload.uri_list.clone()).unwrap(),
+            "file:///tmp/%E7%A9%BA%20%E6%A0%BC/a.txt\r\nfile:///tmp/b%23c.txt"
+        );
+        assert_eq!(
+            String::from_utf8(payload.gnome.clone()).unwrap(),
+            "copy\nfile:///tmp/%E7%A9%BA%20%E6%A0%BC/a.txt\nfile:///tmp/b%23c.txt\n"
+        );
+
+        let root = std::env::temp_dir().join(format!("bt-platform-linux-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let first = root.join("第一 个.txt");
+        let second = root.join("second.txt");
+        std::fs::write(&first, b"one").unwrap();
+        std::fs::write(&second, b"two").unwrap();
+        let prepared = SystemClipboard
+            .prepare_write(ClipboardContent::Paths(vec![first.clone(), second.clone()]))
+            .unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let encoded = prepared.linux_files.as_ref().expect("Linux 应在准备阶段预编码载荷");
+            let uri_text = String::from_utf8(encoded.uri_list.clone()).unwrap();
+            assert_eq!(uri_text.lines().count(), 2, "所有文件必须全部编码，不得静默跳过");
+            assert!(uri_text.contains("%E7%AC%AC%E4%B8%80%20%E4%B8%AA.txt"));
+            assert!(uri_text.contains("second.txt"));
+            assert_eq!(encoded.gnome.iter().filter(|byte| **byte == b'\n').count(), 3);
+            let before = encoded.clone();
+            std::fs::remove_file(&first).unwrap();
+            std::fs::remove_file(&second).unwrap();
+            assert_eq!(
+                prepared.linux_files.as_ref().unwrap(),
+                &before,
+                "提交前载荷已固定，删除源文件不影响已有字节载荷"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = prepared;
+        std::fs::write(&first, b"one").unwrap();
+        let error = match SystemClipboard
+            .prepare_write(ClipboardContent::Paths(vec![first.clone(), root.join("缺失 文件.txt")]))
+        {
+            Ok(_) => panic!("缺失路径必须在准备阶段失败"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), bt_core::BtErrorKind::InvalidArgument);
+        assert!(!error.maybe_applied(), "准备阶段缺失路径失败不得标记可能已提交");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_file_commit_checks_before_publishing_preencoded_bytes_only() {
+        let payload = encode_linux_file_payload(&[PathBuf::from("/tmp/a b.txt"), PathBuf::from("/tmp/文件.txt")]);
+        let order = std::cell::RefCell::new(Vec::new());
+        let published = std::cell::RefCell::new(None);
+        commit_linux_file_payload(
+            Some(&ClipboardSnapshot::Empty),
+            &|snapshot| {
+                assert!(snapshot.is_some());
+                order.borrow_mut().push("check");
+                Ok(())
+            },
+            &payload,
+            |uri_list, gnome| {
+                order.borrow_mut().push("publish");
+                *published.borrow_mut() = Some((uri_list, gnome));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(*order.borrow(), vec!["check", "publish"]);
+        let published = published.borrow();
+        let (uri_list, gnome) = published.as_ref().unwrap();
+        assert_eq!(uri_list, &payload.uri_list);
+        assert_eq!(gnome, &payload.gnome);
+        assert_eq!(String::from_utf8(uri_list.clone()).unwrap().lines().count(), 2);
+
+        let blocked = std::cell::Cell::new(false);
+        let error = commit_linux_file_payload(
+            Some(&ClipboardSnapshot::Other),
+            &|_| Err(BtError::busy("剪贴板更新冲突")),
+            &payload,
+            |_, _| {
+                blocked.set(true);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), bt_core::BtErrorKind::Busy);
+        assert!(!blocked.get(), "最终核对失败后不得发布载荷");
     }
 
     #[test]

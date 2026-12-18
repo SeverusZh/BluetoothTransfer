@@ -824,17 +824,23 @@ impl UiState {
                 kind,
                 operation,
             } => {
+                let active = self.pairing_target.is_some() || self.pairing_operation.is_some();
+                if active && operation.is_none() {
+                    let _ = self.backend.answer_prompt(request.id, false);
+                    self.warn("主动配对期间拒绝同设备被动配对请求");
+                    return;
+                }
+                if let Some(current_operation) = self.pairing_operation {
+                    if operation != Some(current_operation) {
+                        let _ = self.backend.answer_prompt(request.id, false);
+                        self.warn("收到旧配对操作的请求，已拒绝");
+                        return;
+                    }
+                }
                 if let Some(target) = self.pairing_target {
                     if request.device != target || device.id != target {
                         let _ = self.backend.answer_prompt(request.id, false);
                         self.warn("收到非目标设备的配对请求，已拒绝");
-                        return;
-                    }
-                }
-                if let Some(current_operation) = self.pairing_operation {
-                    if operation.is_some_and(|operation| operation != current_operation) {
-                        let _ = self.backend.answer_prompt(request.id, false);
-                        self.warn("收到旧配对操作的请求，已拒绝");
                         return;
                     }
                 }
@@ -1334,6 +1340,45 @@ mod tests {
         state.poll();
         assert!(state.pairing.is_none());
         assert_eq!(state.pairing_target, None, "PairResult 完成后应清理目标");
+    }
+
+    #[test]
+    fn passive_same_device_and_old_operation_prompts_do_not_override_active_pairing() {
+        let first = DeviceId::parse("AA:BB:CC:00:00:01").unwrap();
+        let backend = Arc::new(MockBackend::new(vec![Device::new(first, "设备一")]));
+        let config = backend.config();
+        let mut state = UiState::new(backend.clone(), None, None, config, bt_platform::SendRequest::default());
+        backend.set_pair_prompt(bt_api::PinPromptKind::Confirm);
+        state.pair(&first);
+        state.poll();
+        let active_request = state.pairing.as_ref().expect("主动提示应弹出").request.id;
+        let operation = state.pairing_operation.expect("主动操作标识");
+        assert_eq!(state.pairing_target, Some(first));
+
+        for (request_id, prompt_operation) in [(99, None), (100, Some(bt_api::PairOperationId(999)))] {
+            state.apply_event(Event::PairPrompt {
+                request: bt_api::PinRequest {
+                    id: bt_api::PinRequestId(request_id),
+                    device: first,
+                    kind: bt_api::PinPromptKind::Confirm,
+                },
+                device: Device::new(first, "设备一"),
+                kind: bt_api::PinPromptKind::Confirm,
+                operation: prompt_operation,
+            });
+            assert_eq!(
+                state.pairing.as_ref().map(|pairing| pairing.request.id),
+                Some(active_request),
+                "被动或旧操作提示不得覆盖主动弹窗"
+            );
+            assert_eq!(state.pairing_target, Some(first), "主动目标不得被破坏");
+            assert_eq!(state.pairing_operation, Some(operation));
+        }
+        state.answer_pairing(false);
+        state.poll();
+        assert!(state.pairing.is_none());
+        assert_eq!(state.pairing_target, None);
+        assert!(state.pairing_operation.is_none());
     }
 
     #[test]

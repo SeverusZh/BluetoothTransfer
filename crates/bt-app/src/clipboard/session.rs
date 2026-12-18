@@ -333,6 +333,23 @@ impl PairMonitor {
     }
 }
 
+fn record_pair_result(logger: Option<&Arc<ClipboardLog>>, result: &Result<bool, BtError>, started: Instant) {
+    let Some(logger) = logger else {
+        return;
+    };
+    match result {
+        Ok(true) => logger.record("service", "pairing", "paired", 0, duration_ms(started)),
+        Ok(false) => logger.record("service", "pairing", "unpaired", 0, duration_ms(started)),
+        Err(error) => logger.record(
+            "service",
+            "pairing",
+            "unknown_pairing",
+            numeric_code(error),
+            duration_ms(started),
+        ),
+    }
+}
+
 fn monitor_loop(shared: Arc<PairMonitorShared>, transport: &dyn BluetoothTransport, peer: DeviceId) {
     loop {
         let target = {
@@ -399,27 +416,16 @@ fn monitor_loop(shared: Arc<PairMonitorShared>, transport: &dyn BluetoothTranspo
             shared.cv.notify_all();
             previous != state.status
         };
-        if changed || unpaired {
-            if let Some(logger) = shared.logger.as_ref() {
-                match &result {
-                    Ok(true) => logger.record("service", "pairing", "paired", 0, duration_ms(started)),
-                    Ok(false) => logger.record("service", "pairing", "unpaired", 0, duration_ms(started)),
-                    Err(error) => logger.record(
-                        "service",
-                        "pairing",
-                        "unknown_pairing",
-                        numeric_code(error),
-                        duration_ms(started),
-                    ),
-                }
-            }
-        }
         if unpaired {
             let interrupt = shared.interrupt.lock().ok().and_then(|slot| slot.clone());
             if let Some(interrupt) = interrupt {
                 interrupt();
             }
+            record_pair_result(shared.logger.as_ref(), &result, started);
             return;
+        }
+        if changed {
+            record_pair_result(shared.logger.as_ref(), &result, started);
         }
     }
 }
@@ -811,22 +817,24 @@ fn handshake_until(
 }
 
 /// 没有系统变更序号时保留严格快照基线，断开后立即释放。
-struct Watch {
+pub(super) struct Watch {
     clipboard: Arc<dyn Clipboard>,
     revision: Option<u64>,
     value: Option<Content>,
-    baseline_snapshot: Option<Snapshot>,
+    pub(super) baseline_snapshot: Option<Snapshot>,
     echo: Option<(Content, Instant)>,
     suppressed: Option<Content>,
 }
 
 impl Watch {
-    fn baseline(clipboard: Arc<dyn Clipboard>) -> Result<Self, BtError> {
+    pub(super) fn baseline(clipboard: Arc<dyn Clipboard>) -> Result<Self, BtError> {
         let _guard = PUBLICATION.lock().map_err(|_| BtError::internal("更新剪贴板失败"))?;
         let revision = clipboard.revision();
         let (value, baseline_snapshot) = if revision.is_none() {
-            let snapshot = clipboard.snapshot()?;
-            (content_from_snapshot(&snapshot), Some(snapshot))
+            match clipboard.snapshot() {
+                Ok(snapshot) => (content_from_snapshot(&snapshot), Some(snapshot)),
+                Err(_) => (None, None),
+            }
         } else {
             (None, None)
         };
@@ -841,15 +849,9 @@ impl Watch {
     }
 
     fn next(&mut self) -> Result<Option<Content>, BtError> {
-        if self
-            .echo
-            .as_ref()
-            .is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(1))
-        {
-            self.echo = None;
-        }
         let revision = self.clipboard.revision();
         if revision.is_some() && revision == self.revision {
+            self.expire_echo();
             return Ok(None);
         }
         if revision.is_some() != self.revision.is_some() {
@@ -857,8 +859,17 @@ impl Watch {
             return Ok(None);
         }
         let content = if revision.is_none() {
-            let snapshot = self.clipboard.snapshot()?;
-            if self.baseline_snapshot.as_ref() == Some(&snapshot) {
+            let snapshot = match self.clipboard.snapshot() {
+                Ok(snapshot) => snapshot,
+                Err(_) => return Ok(None),
+            };
+            if self.baseline_snapshot.is_none() {
+                self.baseline_snapshot = Some(snapshot.clone());
+                self.value = content_from_snapshot(&snapshot);
+                return Ok(None);
+            }
+            if poll_snapshot_unchanged(self.baseline_snapshot.as_ref(), &snapshot) {
+                self.expire_echo();
                 return Ok(None);
             }
             self.baseline_snapshot = Some(snapshot.clone());
@@ -873,6 +884,7 @@ impl Watch {
             self.revision = revision;
             content
         };
+        self.expire_echo();
         if let Some(suppressed) = self.suppressed.as_ref() {
             if Some(suppressed) == content.as_ref() {
                 self.suppressed = None;
@@ -889,6 +901,16 @@ impl Watch {
             return Ok(None);
         }
         Ok(content)
+    }
+
+    fn expire_echo(&mut self) {
+        if self
+            .echo
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(1))
+        {
+            self.echo = None;
+        }
     }
 
     fn apply(
@@ -962,6 +984,16 @@ fn content_from_snapshot(snapshot: &Snapshot) -> Option<Content> {
         Snapshot::Text(text) => Some(Content::Text(text.clone())),
         Snapshot::Files(paths) => Some(Content::Files(paths.clone())),
         Snapshot::Empty | Snapshot::Other => None,
+    }
+}
+
+fn poll_snapshot_unchanged(baseline: Option<&Snapshot>, snapshot: &Snapshot) -> bool {
+    match (baseline, snapshot) {
+        (Some(Snapshot::Empty), Snapshot::Empty) => true,
+        (Some(Snapshot::Text(left)), Snapshot::Text(right)) => left == right,
+        (Some(Snapshot::Files(left)), Snapshot::Files(right)) => left == right,
+        (Some(Snapshot::Other), Snapshot::Other) => true,
+        _ => false,
     }
 }
 
@@ -1621,6 +1653,95 @@ mod tests {
         }
     }
 
+    struct SnapshotFailBoard {
+        snapshot: Mutex<Result<Snapshot, BtError>>,
+        writes: AtomicUsize,
+    }
+
+    impl SnapshotFailBoard {
+        fn new(snapshot: Snapshot) -> Self {
+            Self {
+                snapshot: Mutex::new(Ok(snapshot)),
+                writes: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Clipboard for SnapshotFailBoard {
+        fn read(&self) -> Result<Option<Content>, BtError> {
+            match &*self.snapshot.lock().unwrap() {
+                Ok(snapshot) => Ok(content_from_snapshot(snapshot)),
+                Err(error) => Err(error.clone()),
+            }
+        }
+
+        fn snapshot(&self) -> Result<Snapshot, BtError> {
+            self.snapshot.lock().unwrap().clone()
+        }
+
+        fn write(&self, _content: Content) -> Result<(), BtError> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Err(BtError::busy("剪贴板占用复核失败").with_maybe_applied())
+        }
+
+        fn prepare_write(&self, content: Content) -> Result<Box<dyn bt_api::clipboard::PreparedWrite + '_>, BtError> {
+            Ok(bt_api::clipboard::legacy_prepared(self, content))
+        }
+    }
+
+    #[test]
+    fn temporary_snapshot_failure_preserves_baseline_echo_and_suppression() {
+        let board = Arc::new(SnapshotFailBoard::new(Snapshot::Text("旧内容".into())));
+        let mut watch = Watch::baseline(board.clone()).unwrap();
+        let error = watch
+            .apply(Content::Text("远端".into()), &|| Ok(()), &|| Ok(()))
+            .unwrap_err();
+        assert!(error.maybe_applied());
+        assert_eq!(board.writes.load(Ordering::SeqCst), 1);
+        assert_eq!(watch.suppressed, Some(Content::Text("远端".into())));
+        assert!(watch.echo.is_some());
+
+        *board.snapshot.lock().unwrap() = Err(BtError::new(BtErrorKind::Io, "读取失败"));
+        assert_eq!(watch.next().unwrap(), None, "读取失败当轮不得 Offer");
+        assert_eq!(watch.baseline_snapshot, Some(Snapshot::Text("旧内容".into())));
+        assert_eq!(watch.suppressed, Some(Content::Text("远端".into())));
+        assert!(watch.echo.is_some(), "读取失败不得清掉 echo 抑制状态");
+
+        *board.snapshot.lock().unwrap() = Ok(Snapshot::Text("旧内容".into()));
+        assert_eq!(watch.next().unwrap(), None, "恢复可信基线一致时不得反向 Offer");
+        assert_eq!(watch.baseline_snapshot, Some(Snapshot::Text("旧内容".into())));
+        assert_eq!(watch.suppressed, Some(Content::Text("远端".into())));
+
+        *board.snapshot.lock().unwrap() = Ok(Snapshot::Text("新内容".into()));
+        assert_eq!(watch.next().unwrap(), Some(Content::Text("新内容".into())));
+        assert!(watch.suppressed.is_none());
+        assert!(watch.echo.is_none());
+
+        *board.snapshot.lock().unwrap() = Err(BtError::new(BtErrorKind::Io, "读取失败"));
+        let error = watch
+            .apply(Content::Text("远端二".into()), &|| Ok(()), &|| Ok(()))
+            .unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Io);
+        assert_eq!(board.writes.load(Ordering::SeqCst), 1, "写回时读取快照失败必须拒写");
+        assert_eq!(watch.baseline_snapshot, Some(Snapshot::Text("新内容".into())));
+    }
+
+    #[test]
+    fn initial_snapshot_failure_builds_baseline_on_first_recovery_only() {
+        let board = Arc::new(SnapshotFailBoard::new(Snapshot::Text("旧内容".into())));
+        *board.snapshot.lock().unwrap() = Err(BtError::new(BtErrorKind::Io, "读取失败"));
+        let mut watch = Watch::baseline(board.clone()).unwrap();
+        assert!(watch.baseline_snapshot.is_none(), "初读失败不得设置可信基线");
+        assert_eq!(watch.next().unwrap(), None);
+        assert!(watch.baseline_snapshot.is_none());
+        *board.snapshot.lock().unwrap() = Ok(Snapshot::Text("旧内容".into()));
+        assert_eq!(watch.next().unwrap(), None, "首次恢复只建立基线，不 Offer 旧内容");
+        assert_eq!(watch.baseline_snapshot, Some(Snapshot::Text("旧内容".into())));
+        assert_eq!(watch.next().unwrap(), None);
+        *board.snapshot.lock().unwrap() = Ok(Snapshot::Text("新内容".into()));
+        assert_eq!(watch.next().unwrap(), Some(Content::Text("新内容".into())));
+    }
+
     #[test]
     fn snapshot_matching_rejects_unknown_other_and_different_content() {
         assert_ne!(Snapshot::Other, Snapshot::Other);
@@ -1842,6 +1963,62 @@ mod tests {
             active.store(false, Ordering::Release);
         });
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn revocation_interrupts_active_stream_before_pairing_log_write() {
+        let dir = std::env::temp_dir().join(format!(
+            "bt-session-revoke-log-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let logger = Arc::new(ClipboardLog::open(&dir));
+        let peer = DeviceId::from_bytes([2; 6]);
+        let transport = bt_transport::mock::MockTransport::new(vec![bt_transport::DiscoveredDevice {
+            id: peer,
+            name: "peer".into(),
+            rssi: None,
+            paired: false,
+            connected: false,
+            channels: vec![],
+        }]);
+        let active = Arc::new(AtomicBool::new(true));
+        let interrupt_slot = Arc::new(Mutex::new(None));
+        let observed = Arc::new(Mutex::new(None));
+        let log_dir = dir.clone();
+        let observed_in_interrupt = observed.clone();
+        let interrupt: InterruptFn = Arc::new(move || {
+            let text = crate::clipboard::log::read_text(&log_dir).unwrap_or_default();
+            *observed_in_interrupt.lock().unwrap() = Some(text.contains("reason=unpaired"));
+        });
+        *interrupt_slot.lock().unwrap() = Some(interrupt);
+        std::thread::scope(|scope| {
+            let monitor = PairMonitor::spawn(scope, &transport, peer, active.clone(), Some(logger), interrupt_slot);
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while observed.lock().unwrap().is_none() {
+                assert!(Instant::now() < deadline, "撤权应触发中断");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                *observed.lock().unwrap(),
+                Some(false),
+                "中断必须在写 unpaired 诊断日志之前执行"
+            );
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                let text = crate::clipboard::log::read_text(&dir).unwrap_or_default();
+                if text.contains("reason=unpaired") {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "撤权日志最终应写入");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            monitor.stop();
+            active.store(false, Ordering::Release);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

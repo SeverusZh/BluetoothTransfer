@@ -58,9 +58,14 @@ struct PendingPrompt {
 #[derive(Default)]
 struct PromptState {
     next: AtomicU64,
-    pending: Mutex<Option<PendingPrompt>>,
     next_pair_operation: AtomicU64,
-    active_pair: Mutex<Option<(PairOperationId, DeviceId)>>,
+    lifecycle: Mutex<PromptLifecycle>,
+}
+
+#[derive(Default)]
+struct PromptLifecycle {
+    pending: Option<PendingPrompt>,
+    active_pair: Option<(PairOperationId, DeviceId)>,
 }
 
 pub struct RealBackend {
@@ -269,14 +274,6 @@ impl Inner {
             PairPromptKind::Confirm => PinPromptKind::Confirm,
             PairPromptKind::Passkey(passkey) => PinPromptKind::Passkey(passkey),
         };
-        let operation = self
-            .prompt
-            .active_pair
-            .lock()
-            .ok()
-            .and_then(|active| *active)
-            .filter(|(_, target)| *target == prompt.device)
-            .map(|(operation, _)| operation);
         let request = PinRequest {
             id: PinRequestId(id),
             device: prompt.device,
@@ -284,33 +281,45 @@ impl Inner {
         };
         let (sender, receiver) = std::sync::mpsc::channel();
         {
-            let Ok(mut pending) = self.prompt.pending.lock() else {
+            let Ok(mut lifecycle) = self.prompt.lifecycle.lock() else {
                 return PairAnswer::Reject;
             };
-            if pending.is_some() {
+            let operation = match lifecycle.active_pair {
+                Some((operation, target)) => {
+                    if !prompt.active_pairing || target != prompt.device {
+                        return PairAnswer::Reject;
+                    }
+                    Some(operation)
+                }
+                None => {
+                    if prompt.active_pairing {
+                        return PairAnswer::Reject;
+                    }
+                    None
+                }
+            };
+            if lifecycle.pending.is_some() {
                 return PairAnswer::Reject;
             }
-            *pending = Some(PendingPrompt { id, kind, sender });
+            lifecycle.pending = Some(PendingPrompt { id, kind, sender });
+            self.bus.emit(Event::PairPrompt {
+                request,
+                device,
+                kind,
+                operation,
+            });
         }
-        self.bus.emit(Event::PairPrompt {
-            request,
-            device,
-            kind,
-            operation,
-        });
         let reply = receiver.recv_timeout(PAIR_PROMPT_TIMEOUT);
         let timed_out = matches!(reply, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
-        let removed_pending = match self.prompt.pending.lock() {
-            Ok(mut pending) if pending.as_ref().is_some_and(|pending| pending.id == id) => {
-                *pending = None;
-                true
+        if let Ok(mut lifecycle) = self.prompt.lifecycle.lock() {
+            if lifecycle.pending.as_ref().is_some_and(|pending| pending.id == id) {
+                lifecycle.pending = None;
+                if timed_out {
+                    self.bus.emit(Event::PairPromptClosed {
+                        request: PinRequestId(id),
+                    });
+                }
             }
-            _ => false,
-        };
-        if removed_pending && timed_out {
-            self.bus.emit(Event::PairPromptClosed {
-                request: PinRequestId(id),
-            });
         }
         match reply {
             Ok(PromptReply::Accept) => PairAnswer::Accept,
@@ -320,16 +329,19 @@ impl Inner {
     }
 
     fn handle_prompt_cancel(&self) {
-        let pending = match self.prompt.pending.lock() {
-            Ok(mut pending) => pending.take(),
-            Err(_) => None,
-        };
-        if let Some(pending) = pending {
+        let pending = {
+            let Ok(mut lifecycle) = self.prompt.lifecycle.lock() else {
+                return;
+            };
+            let Some(pending) = lifecycle.pending.take() else {
+                return;
+            };
             self.bus.emit(Event::PairPromptClosed {
                 request: PinRequestId(pending.id),
             });
-            let _ = pending.sender.send(PromptReply::Canceled);
-        }
+            pending
+        };
+        let _ = pending.sender.send(PromptReply::Canceled);
     }
 
     fn log(&self, level: LogLevel, message: impl Into<String>) {
@@ -581,22 +593,25 @@ impl Inner {
         let target = *device;
         let operation = PairOperationId(self.prompt.next_pair_operation.fetch_add(1, Ordering::SeqCst) + 1);
         {
-            let mut active = self
+            let mut lifecycle = self
                 .prompt
-                .active_pair
+                .lifecycle
                 .lock()
                 .map_err(|_| BtError::internal("配对状态被投毒"))?;
-            if let Some((current, _)) = *active {
+            if let Some((current, _)) = lifecycle.active_pair {
                 return Err(BtError::busy(format!("已有配对操作进行中（{}）", current.0)));
             }
-            *active = Some((operation, target));
+            if lifecycle.pending.is_some() {
+                return Err(BtError::busy("已有待应答的配对请求"));
+            }
+            lifecycle.active_pair = Some((operation, target));
         }
         let inner = self.clone();
         if let Err(error) = std::thread::Builder::new().name("bt-pair".to_string()).spawn(move || {
             let result = transport.pair(&target);
-            if let Ok(mut active) = inner.prompt.active_pair.lock() {
-                if active.is_some_and(|(current, _)| current == operation) {
-                    *active = None;
+            if let Ok(mut lifecycle) = inner.prompt.lifecycle.lock() {
+                if lifecycle.active_pair.is_some_and(|(current, _)| current == operation) {
+                    lifecycle.active_pair = None;
                 }
             }
             match result {
@@ -624,9 +639,9 @@ impl Inner {
                 }
             }
         }) {
-            if let Ok(mut active) = self.prompt.active_pair.lock() {
-                if active.is_some_and(|(current, _)| current == operation) {
-                    *active = None;
+            if let Ok(mut lifecycle) = self.prompt.lifecycle.lock() {
+                if lifecycle.active_pair.is_some_and(|(current, _)| current == operation) {
+                    lifecycle.active_pair = None;
                 }
             }
             return Err(BtError::internal(format!("配对线程创建失败：{error}")));
@@ -635,22 +650,25 @@ impl Inner {
     }
 
     fn answer_prompt(&self, request: PinRequestId, accept: bool) -> Result<(), BtError> {
-        let mut pending = self
-            .prompt
-            .pending
-            .lock()
-            .map_err(|_| BtError::internal("配对应答被投毒"))?;
-        let Some(current) = pending.as_ref() else {
-            return Err(BtError::not_found("没有待应答的配对请求"));
-        };
-        if current.id != request.0 {
-            return Err(BtError::not_found("配对请求编号不匹配"));
-        }
-        if current.kind == PinPromptKind::Pin && accept {
-            return Err(BtError::invalid("PIN 配对请使用 answer_pin"));
-        }
-        let Some(pending) = pending.take() else {
-            return Err(BtError::not_found("没有待应答的配对请求"));
+        let pending = {
+            let mut lifecycle = self
+                .prompt
+                .lifecycle
+                .lock()
+                .map_err(|_| BtError::internal("配对应答被投毒"))?;
+            let Some(current) = lifecycle.pending.as_ref() else {
+                return Err(BtError::not_found("没有待应答的配对请求"));
+            };
+            if current.id != request.0 {
+                return Err(BtError::not_found("配对请求编号不匹配"));
+            }
+            if current.kind == PinPromptKind::Pin && accept {
+                return Err(BtError::invalid("PIN 配对请使用 answer_pin"));
+            }
+            lifecycle
+                .pending
+                .take()
+                .ok_or_else(|| BtError::not_found("没有待应答的配对请求"))?
         };
         let reply = if accept {
             PromptReply::Accept
@@ -669,22 +687,25 @@ impl Inner {
         if pin.chars().count() > 16 {
             return Err(BtError::invalid("PIN 最多 16 个字符"));
         }
-        let mut pending = self
-            .prompt
-            .pending
-            .lock()
-            .map_err(|_| BtError::internal("配对应答被投毒"))?;
-        let Some(current) = pending.as_ref() else {
-            return Err(BtError::not_found("没有待应答的配对请求"));
-        };
-        if current.id != request.0 {
-            return Err(BtError::not_found("配对请求编号不匹配"));
-        }
-        if current.kind != PinPromptKind::Pin {
-            return Err(BtError::invalid("该配对请求不需要 PIN"));
-        }
-        let Some(pending) = pending.take() else {
-            return Err(BtError::not_found("没有待应答的配对请求"));
+        let pending = {
+            let mut lifecycle = self
+                .prompt
+                .lifecycle
+                .lock()
+                .map_err(|_| BtError::internal("配对应答被投毒"))?;
+            let Some(current) = lifecycle.pending.as_ref() else {
+                return Err(BtError::not_found("没有待应答的配对请求"));
+            };
+            if current.id != request.0 {
+                return Err(BtError::not_found("配对请求编号不匹配"));
+            }
+            if current.kind != PinPromptKind::Pin {
+                return Err(BtError::invalid("该配对请求不需要 PIN"));
+            }
+            lifecycle
+                .pending
+                .take()
+                .ok_or_else(|| BtError::not_found("没有待应答的配对请求"))?
         };
         let _ = pending.sender.send(PromptReply::Pin(pin.to_string()));
         Ok(())
@@ -1701,5 +1722,93 @@ mod tests {
         };
         backend.answer_prompt(next_request.id, false).unwrap();
         assert_eq!(second.join().unwrap(), PairAnswer::Reject);
+    }
+    #[test]
+    fn passive_prompt_during_active_pairing_is_rejected_without_affecting_active() {
+        let dir = TestDir::new("same-device-passive");
+        let transport = Arc::new(MockTransport::new(Vec::new()));
+        transport.set_pair_prompt(PairPromptKind::Confirm);
+        let backend = RealBackend::open_with_transport(AppPaths::under(&dir.0), Some(transport.clone())).unwrap();
+        let events = backend.subscribe();
+        let target = peer();
+        let operation = backend.pair(&target).unwrap();
+        let Some(Event::PairPrompt {
+            request: active_request,
+            operation: Some(prompt_operation),
+            ..
+        }) = wait_event(&events, |event| matches!(event, Event::PairPrompt { .. }))
+        else {
+            panic!("未收到主动配对提示");
+        };
+        assert_eq!(prompt_operation, operation);
+
+        let passive = transport
+            .run_inbound_pair_prompt(target, PairPromptKind::Confirm)
+            .expect("已安装配对回调");
+        assert_eq!(
+            passive.join().unwrap(),
+            PairAnswer::Reject,
+            "活动主动配对期间到达的同设备被动请求必须直接拒绝"
+        );
+        assert!(
+            events.recv_timeout(Duration::from_millis(80)).is_err(),
+            "被拒绝的被动请求不得发布事件或干扰主动弹窗"
+        );
+        backend.answer_prompt(active_request.id, false).unwrap();
+        let result = wait_event(
+            &events,
+            |event| matches!(event, Event::PairResult { operation: op, ok: false, .. } if *op == operation),
+        );
+        assert!(result.is_some(), "原主动配对应正常结束");
+    }
+
+    #[test]
+    fn cancel_and_prompt_creation_race_never_publishes_closed_before_prompt() {
+        let dir = TestDir::new("prompt-order");
+        let transport = Arc::new(MockTransport::new(Vec::new()));
+        let backend = RealBackend::open_with_transport(AppPaths::under(&dir.0), Some(transport)).unwrap();
+        for iteration in 0..8 {
+            let events = backend.subscribe();
+            let inner = backend.inner.clone();
+            let prompt_thread = std::thread::spawn(move || {
+                inner.handle_pair_prompt(PairPrompt {
+                    device: peer(),
+                    kind: PairPromptKind::Confirm,
+                    active_pairing: false,
+                })
+            });
+            if iteration % 2 == 0 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_micros(40));
+            }
+            backend.inner.handle_prompt_cancel();
+            assert_eq!(prompt_thread.join().unwrap(), PairAnswer::Reject);
+
+            let mut order = Vec::new();
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            while std::time::Instant::now() < deadline {
+                match events.recv_timeout(Duration::from_millis(20)) {
+                    Ok(Event::PairPrompt { .. }) => order.push("prompt"),
+                    Ok(Event::PairPromptClosed { .. }) => {
+                        order.push("closed");
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            assert_eq!(
+                order.first(),
+                Some(&"prompt"),
+                "事件流第一项必须是 PairPrompt：{order:?}"
+            );
+            assert_eq!(
+                order,
+                vec!["prompt", "closed"],
+                "PairPromptClosed 不得先于 PairPrompt：{order:?}"
+            );
+        }
     }
 }

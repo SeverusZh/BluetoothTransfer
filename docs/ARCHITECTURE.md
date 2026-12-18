@@ -65,13 +65,13 @@
 
 事件集合：
 
-Log、ScanStarted、ScanFinished、DeviceList、DeviceUpdated、PairPrompt、PairResult、AssistantStateChanged、JobAdded、JobProgress、JobStateChanged、QueueIdle、ReceiveListeningChanged、ReceiveProgress、ReceiveAsk、ReceiveDone、ConfigChanged、RecordsChanged。
+Log、ScanStarted、ScanFinished、DeviceList、DeviceUpdated、PairPrompt、PairPromptClosed、PairResult、AssistantStateChanged、JobAdded、JobProgress、JobStateChanged、QueueIdle、ReceiveListeningChanged、ReceiveProgress、ReceiveAsk、ReceiveDone、ConfigChanged、RecordsChanged。
 
 错误模型：统一 BtError，带 BtErrorKind 分类，便于上层按类分支而不解析文本。
 
 密码边界：配置共 15 项设置语义，Config 承载其中 14 项；第 15 项 OPP 认证密码不进入 Config 与配置文件，只经 set_auth_password 落到系统私密存储或权限 0600 的独立文件。
 
-配对应答：confirm 类请求走 answer_prompt，PIN 类请求走 answer_pin；传输层的 PromptHandler 返回 Accept、Reject 或携带 PIN 的应答，PIN 只用于本次配对，不进入日志、记录与 JSON。GUI 发起配对时绑定主动目标设备，错设备请求（包括先于目标到达的请求）直接拒绝；后端 pending 应答在锁内先校验再消费，避免非法或错编号应答覆盖并发新请求。
+配对应答：confirm 类请求走 answer_prompt，PIN 类请求走 answer_pin；传输层的 PromptHandler 返回 Accept、Reject 或携带 PIN 的应答，PIN 只用于本次配对，不进入日志、记录与 JSON。Linux BlueZ Agent 的异步接口把阻塞 PromptHandler 放到工作线程并把等待注册为异步通道，zbus 执行线程不阻塞，Agent::Cancel 可立即分派并解除等待；后端把 pending 登记、PairPrompt 发布以及取消/超时清理、PairPromptClosed 发布放在同一生命周期锁下，保证不会出现 Closed 先于 Prompt。主动配对带回单调 PairOperationId 且串行执行，主动操作期间到达的同设备被动请求或旧操作请求直接拒绝；GUI 绑定主动目标与操作 ID，错设备/旧操作/被动请求不覆盖主动弹窗，过期应答返回不存在时清理状态；CLI 核对 operation 与 request_id 并在独立输入线程上并行等待事件、取消与超时，不被 stdin 阻塞。
 
 配置项与默认值：
 
@@ -107,9 +107,9 @@ MockBackend 提供内存实现：可预置设备、事件脚本与配对交互�
 - `bt-core::ClipboardSettings` 由 `bt-store` 写入配置目录的 `clipboard.toml`。配置缺失时关闭共享，地址与普通发送目标独立。旧配置、数据库与 CLI 契约不变。
 - `bt-api::clipboard` 定义剪贴板读写接口、内容和专用事件。`bt-app::clipboard` 只在图形助手启用共享时启动后台会话。切换或停用共享会撤销旧会话、唤醒并中断阻塞流，调用线程不阻塞；后台按数据路径代际串行化，旧代完成中断、注销与退出后才启动最新一代，等待期间被更新的代次折叠跳过。共享事件使用有界非阻塞队列（容量 64），发送路径从不等待界面消费：仅合并相邻且同方向同类型的进度系列（跨轮与不同方向进度保留边界）以及等待/连接问题等非终态事件；队满时先淘汰最旧非终态事件，若全为关键/终态事件则淘汰最旧事件并保留最新关键/终态槽位，确保内存严格有界，协议线程在界面停止消费时仍能继续发送 Empty、失败 Complete 并推进下一轮，正常或慢消费下最新终态事件可送达。所有退出路径（正常退出、启动或运行失败、主动停机、被新代折叠跳过的等待代）都通过 RAII 关闭事件队列，任何旧接收端立即感知结束而非永久等待；新代诊断日志只在取得代际租约后打开。
 - `bt-transport` 提供连接身份、本机地址、配对状态查询（返回 `Result<bool>` 三态）和独立服务。`bt-engine::clipboard` 负责分片、双方限额、文件清单和按批次暂存。线格式见 `PROTOCOL.md`。
-- `bt-app::clipboard` 为每代会话启动单线程配对刷新（空闲约 5s、传输约 1s），查询失败视为未知并限时重试；已配对缓存有 2s 新鲜度上限，超时未获新确认自动退化为未知并迫使敏感操作重新查询或暂停，不无限沿用陈旧缓存；明确未配对在观测当下即锁存撤权并立即中断活动流，后续查询不得覆盖，握手、Offer、Allow/ManifestOk、数据块边界与写回前强制重新查询；发送文件/文本在完成可能阻塞的 `plan_source` 后、发出 `Offer` 前再次执行强制授权刷新而不是只读缓存，握手多步共享同一个累计截止时间。固定剪贴板观察线程持 `Watch` 并合并严格快照基线；写回先在锁外完成慢授权与全部慢准备（拒绝内嵌 NUL、文件规范化并 canonicalize 为绝对路径、Windows 负载与 HGLOBAL/所有者窗口预分配），进入写锁后先核对本机未变更（有序号核对序号，无序号重读严格快照并比对基线；`Snapshot::Other` 永不与任何快照判等并直接拒写），再执行非阻塞快路径授权，随后立即写入，检查后不再执行慢文件准备。写回等待真实写入回执后才发送完成；写前确定未发布的失败批次清理，写入已提交但复核失败或状态不确定时保留已可能公布的批次；复核失败时对相同内容记录抑制，避免下一轮反向回传，同时不同新复制仍正常发送。Windows 写入后单独复核且只对剪贴板被占用类失败重试写入，复核失败不重走写入并回报失败原因。
+- `bt-app::clipboard` 为每代会话启动单线程配对刷新（空闲约 5s、传输约 1s），查询失败视为未知并限时重试；已配对缓存有 2s 新鲜度上限，超时未获新确认自动退化为未知并迫使敏感操作重新查询或暂停，不无限沿用陈旧缓存；明确未配对在观测当下先中断活动流、再记录诊断日志并锁存撤权，后续查询不得覆盖，握手、Offer、Allow/ManifestOk、数据块边界与写回前强制重新查询；发送文件/文本在完成可能阻塞的 `plan_source` 后、发出 `Offer` 前再次执行强制授权刷新而不是只读缓存，握手多步共享同一个累计截止时间。剪贴板专用 Linux D-Bus 配对查询（内部属性查询）有 1.5s 底层超时，挂起时返回错误进入 Unknown，不无限拖住旧代退出；普通 OTA/OPP 操作的 D-Bus 契约不变。固定剪贴板观察线程持 `Watch` 并把无序号严格快照作为可信基线：初读失败不建立基线，首次成功恢复只建立基线不发送 Offer；已有可信基线时临时读取失败返回错误并原样保留基线、echo 与 suppressed 抑制状态，当轮不 Offer，恢复后与基线一致也不反向 Offer；写回时快照读取失败直接拒写。写回先在锁外完成慢授权与全部慢准备（拒绝内嵌 NUL、文件规范化并 canonicalize 为绝对路径、Windows 负载与 HGLOBAL/所有者窗口预分配、Linux 预编码完整 `text/uri-list` 与 `x-special/gnome-copied-files` 字节载荷，任一文件失败即整体拒绝），进入写锁后先核对本机未变更（有序号核对序号，无序号重读严格快照并比对基线；`Snapshot::Other` 永不与任何快照判等并直接拒写），再执行非阻塞快路径授权，随后立即写入，检查后不再执行慢文件准备或二次 canonicalize；Linux 文件列表提交直接把预编码字节设置到 X11 CLIPBOARD 并服务目标格式，不再调用 arboard file_list。写回等待真实写入回执后才发送完成；写前确定未发布的失败批次清理，写入已提交但复核失败或状态不确定时保留已可能公布的批次；复核失败时对相同内容记录抑制，避免下一轮反向回传，同时不同新复制仍正常发送。Windows 写入后单独复核且只对剪贴板被占用类失败重试写入，复核失败不重走写入并回报失败原因。批清理比较前统一规范化缓存根与剪贴板批次路径，即使 `BT_HOME` 为相对路径也不误删在用批次。
 - `bt-transport` Windows 入站身份优先使用套接字系统地址，严格整串地址只在明确 Bluetooth 类型下接受，经典复合 ID 校验本机段后兜底；应用内配对支持 `ConfirmPinMatch` 并只接受明确同意，剪贴板双向使用认证加密。Linux `DisplayYesNo` Agent 的 `request_confirmation` 传递 passkey，剪贴板不注册配对 Agent，拨号保持 `BT_SECURITY_HIGH`；Profile1 拒绝路径输出固定阶段与原因码诊断。
-- `bt-platform` 复用常驻系统剪贴板，Windows 使用系统序号并复核写入，Linux 使用 XFixes 观察 CLIPBOARD 选区。Windows 文本与文件在写锁外预分配全局内存、校验 NUL 并创建消息专用隐藏所有者窗口；持系统剪贴板锁后先读取严格快照并执行本机核对/快路径授权，再 EmptyClipboard/SetClipboardData，失败路径释放 HGLOBAL 与窗口；普通 `set` 与共享写回共用该预准备/提交路径，文件路径统一写为绝对路径。严格快照仅在系统确实无任何格式时为 `Empty`；存在图片、富文本或其他格式、读取失败、DROPFILES 偏移越界/ANSI/奇数长度/缺少双 NUL 或畸形 UTF-16 时一律为 `Other`，Linux/arboard 同样把图片、HTML 与读取失败映射为 `Other`，不确定快照直接拒绝覆写。Windows 普通扫描在已配对列表整体枚举失败时降级为空集合继续发现设备，而共享剪贴板精确配对查询遇到整体枚举失败或无法判断目标的解析异常仍返回错误进入未知策略。无法取得变更序号时按严格快照变化判断，此时连续复制相同内容无法区分。`bt-gui` 只把共享事件送到专页和超限弹窗，不向普通事件总线转发；共享诊断日志独立写入 `clipboard-logs/`，单文件约 1 MiB、轮转三代，仅含固定字段与数值码，读取与导出有界且在达到上限时按完整 UTF-8 行截断；拼接多个轮转文件时若前一文件缺少尾换行会在文件边界补换行并计入上限，禁止跨文件粘连，可由专页查看并导出。
+- `bt-platform` 复用常驻系统剪贴板，Windows 使用系统序号并复核写入，Linux 使用 XFixes 观察 CLIPBOARD 选区。Windows 文本与文件在写锁外预分配全局内存、校验 NUL 并创建消息专用隐藏所有者窗口；持系统剪贴板锁后先读取严格快照并执行本机核对/快路径授权，再 EmptyClipboard/SetClipboardData，失败路径释放 HGLOBAL 与窗口；普通 `set` 与共享写回共用该预准备/提交路径，文件路径统一写为绝对路径。严格快照把读取失败作为 `Err` 返回而不是折叠为 `Empty`/`Other`：Windows 调用 `CountClipboardFormats` 前清错误码且仅在返回 0 且 `GetLastError()==0` 时为 `Empty`，非 0 错误码返回读取失败；有格式但非文本/文件或 DROPFILES 偏移越界/ANSI/奇数长度/缺少双 NUL/畸形 UTF-16 为 `Other`；读锁或 API 失败返回 `Err`。Linux arboard 对图片、HTML 返回 `Other`，读取错误返回 `Err`；arboard 未命中时直接查询 X11 CLIPBOARD TARGETS，仅无真实非元 target 时为 `Empty`，存在图片/富文本/自定义 MIME 等未知格式为 `Other`，X11 查询失败或已知内容不可读返回 `Err`；GUI 适配层原样传播读取失败。无法取得变更序号时按严格快照变化判断，`Other` 永不与任何快照判等并直接拒写，此时连续复制相同内容无法区分。Windows 普通扫描在已配对列表整体枚举失败时降级为空集合继续发现设备，而共享剪贴板精确配对查询遇到整体枚举失败或无法判断目标的解析异常仍返回错误进入未知策略。`bt-gui` 只把共享事件送到专页和超限弹窗，不向普通事件总线转发；共享诊断日志独立写入 `clipboard-logs/`，单文件约 1 MiB、轮转三代，仅含固定字段与数值码，读取与导出有界且在达到上限时按完整 UTF-8 行截断；拼接多个轮转文件时若前一文件缺少尾换行会在文件边界补换行并计入上限，禁止跨文件粘连，可由专页查看并导出。
 
 ## 结果文件轻量化指标
 
@@ -197,7 +197,7 @@ Windows：
 - 预发布产物文件名保留完整 SemVer；Windows 文件资源数值版本为 `x.y.z.0`，Linux `.deb` 包内版本使用 `~` 形式，例如 `x.y.z-alpha.N` 对应 `x.y.z~alpha.N`。
 - CLI 的 --version、GUI 标题版本、安装器脚本与 CI 版本校验都读取同一份 workspace.package.version；变更记录写入 CHANGELOG.md。CLI 配对禁止非交互或用 `--pin` 自动核码，确认类请求必须交互确认；配对事件 JSON 中 `request.kind` 与顶层 `kind` 两处均对匹配口令脱敏。
 - 契约版本记在 bt-api 的 CONTRACT_VERSION，当前为 5；经 bt-api 暴露的公开结构新增或删除字段属于不兼容变更，必须同时递增版本并在本节记录。
-- 版本 5：Backend::pair 返回 PairOperationId，Event::PairPrompt 新增 operation，Event::PairResult 新增 operation，新增 Event::PairPromptClosed；配对超时/取消与旧操作结果按请求/操作 ID 关联，GUI 对过期应答进行清理。
+- 版本 5：Backend::pair 返回 PairOperationId，Event::PairPrompt 新增 operation，Event::PairResult 新增 operation，新增 Event::PairPromptClosed；配对超时/取消与旧操作结果按请求/操作 ID 关联，GUI 对过期应答进行清理。本轮保持契约版本 5，不新增 bt-api 字段或事件类型。
 - 版本 4：ShareEvent 新增 ConnectionIssue(String)，未进入联机状态（握手完成前）的连接失败单独诊断，不发送 Connected 或 Disconnected；相同原因重复出现合并为一条，恢复联机后清除；只有真正建立连接后的中断才发送 Disconnected。公开枚举的穷尽匹配需要补充分支；原协议 v1 与共享授权条件不变。
 - 版本 3：Config 与 ConfigPatch 新增 notify_enabled、close_to_tray；Config 旧配置文件缺键时取默认 true，ConfigPatch 缺键时保持原值。
 - 版本 2：SendItem 新增 produced、recovered，SelftestCheck 新增 skipped。
