@@ -335,6 +335,8 @@ pub struct PairingState {
     pub request: PinRequest,
     pub device: Device,
     pub kind: PinPromptKind,
+    operation: Option<bt_api::PairOperationId>,
+    target: Option<DeviceId>,
 }
 
 pub type Task = Box<dyn FnOnce(&mut UiState) + Send>;
@@ -425,8 +427,34 @@ impl UiState {
             );
         }
         // Linux 平台在缺少 X11 DISPLAY 时会在 warmup 返回 Unsupported，必须透传到共享页面而不是吞掉。
-        if let Err(error) = bt_platform::clipboard::warmup() {
-            if error.kind() == BtErrorKind::Unsupported {
+        Self::new_after_warmup(
+            backend,
+            data_dir,
+            app_paths,
+            default_config,
+            own_request,
+            bt_platform::clipboard::warmup(),
+        )
+    }
+
+    fn new_after_warmup(
+        backend: SharedBackend,
+        data_dir: Option<PathBuf>,
+        app_paths: Option<bt_app::AppPaths>,
+        default_config: Config,
+        own_request: bt_platform::SendRequest,
+        warmup: Result<(), BtError>,
+    ) -> Self {
+        match warmup {
+            Ok(()) => Self::new_with_clipboard(
+                backend,
+                data_dir,
+                app_paths,
+                default_config,
+                own_request,
+                crate::clipboard::system_clipboard(),
+            ),
+            Err(error) if error.kind() == BtErrorKind::Unsupported => {
                 let message = error.message().to_string();
                 let mut state = Self::build(
                     backend,
@@ -441,17 +469,26 @@ impl UiState {
                     state.share.error = Some(message.clone());
                     state.share.log.push(share::ShareLogLevel::Error, message);
                 }
-                return state;
+                state
+            }
+            Err(error) => {
+                let message = format!("剪贴板预热失败：{}", error.message());
+                let mut state = Self::build(
+                    backend,
+                    data_dir,
+                    app_paths,
+                    default_config,
+                    own_request,
+                    crate::clipboard::system_clipboard(),
+                    Self::default_share_starter(),
+                );
+                state.share.log.push(share::ShareLogLevel::Error, message.clone());
+                if state.share.error.is_none() {
+                    state.share.error = Some(message);
+                }
+                state
             }
         }
-        Self::new_with_clipboard(
-            backend,
-            data_dir,
-            app_paths,
-            default_config,
-            own_request,
-            crate::clipboard::system_clipboard(),
-        )
     }
 
     pub fn new_with_clipboard(
@@ -843,6 +880,11 @@ impl UiState {
                 kind,
                 operation,
             } => {
+                if request.device != device.id {
+                    let _ = self.backend.answer_prompt(request.id, false);
+                    self.warn("收到绑定不一致的配对请求，已拒绝");
+                    return;
+                }
                 let active = self.pairing_target.is_some() || self.pairing_operation.is_some();
                 if active && operation.is_none() {
                     let _ = self.backend.answer_prompt(request.id, false);
@@ -865,6 +907,14 @@ impl UiState {
                 }
                 if let Some(current) = &self.pairing {
                     if current.request.id == request.id {
+                        if current.request.device == request.device
+                            && current.operation == operation
+                            && current.target == self.pairing_target
+                        {
+                            return;
+                        }
+                        let _ = self.backend.answer_prompt(request.id, false);
+                        self.warn("收到绑定不一致的重复配对请求，已拒绝");
                         return;
                     }
                     let _ = self.backend.answer_prompt(request.id, false);
@@ -875,21 +925,34 @@ impl UiState {
                     self.pairing_operation = Some(operation);
                 }
                 self.pin_input.clear();
-                self.pairing = Some(PairingState { request, device, kind });
+                self.pairing = Some(PairingState {
+                    request,
+                    device,
+                    kind,
+                    operation: self.pairing_operation,
+                    target: self.pairing_target,
+                });
                 self.focus_requested = true;
                 self.status = "等待配对确认".to_string();
             }
             Event::PairPromptClosed { request } => {
-                let Some(current) = self.pairing.as_ref() else {
+                let Some((request_id, operation, target)) = self
+                    .pairing
+                    .as_ref()
+                    .map(|current| (current.request.id, current.operation, current.target))
+                else {
+                    self.pin_input.clear();
                     return;
                 };
-                if current.request.id != request {
+                if request_id != request {
                     return;
                 }
                 self.pairing = None;
                 self.pin_input.clear();
-                self.pairing_target = None;
-                self.pairing_operation = None;
+                if operation == self.pairing_operation && target == self.pairing_target {
+                    self.pairing_target = None;
+                    self.pairing_operation = None;
+                }
                 self.warn("配对请求已取消或超时，请重新发起配对");
             }
             Event::PairResult {
@@ -898,27 +961,27 @@ impl UiState {
                 ok,
                 error,
             } => {
-                if let Some(current) = self.pairing_operation {
-                    if current != operation {
-                        return;
-                    }
-                    if self.pairing_target.is_some_and(|target| target != device_id) {
-                        return;
-                    }
-                    self.pairing_target = None;
-                    self.pairing_operation = None;
-                    if self
-                        .pairing
-                        .as_ref()
-                        .is_some_and(|pairing| pairing.device.id == device_id)
-                    {
-                        self.pairing = None;
-                        self.pin_input.clear();
-                    }
+                if self.pairing_operation != Some(operation) {
+                    return;
+                }
+                if self.pairing_target.is_some_and(|target| target != device_id) {
+                    return;
+                }
+                let prompt_matches = self.pairing.as_ref().is_some_and(|pairing| {
+                    pairing.request.device == device_id
+                        && pairing.device.id == device_id
+                        && pairing.operation == Some(operation)
+                        && pairing.target == Some(device_id)
+                });
+                self.pairing_target = None;
+                self.pairing_operation = None;
+                if prompt_matches {
+                    self.pairing = None;
+                    self.pin_input.clear();
                 }
                 match (ok, error) {
                     (true, _) => self.succeed(format!("设备 {device_id} 配对成功")),
-                    (false, Some(error)) => self.warn(format!("设备 {device_id} 配对失败：{error}")),
+                    (false, Some(_)) => self.warn(format!("设备 {device_id} 配对失败，请确认两端提示后重试")),
                     (false, None) => self.warn(format!("设备 {device_id} 配对失败")),
                 }
             }
@@ -1855,5 +1918,221 @@ mod tests {
         assert_eq!(state.status_snapshot().logs.tone, StatusTone::Danger);
         assert_eq!(state.status_snapshot().logs.label, "日志");
         assert!(state.status_snapshot().logs.tooltip.contains("磁盘只读"));
+    }
+
+    #[test]
+    fn pairing_prompt_termination_paths_clear_pin_input() {
+        let first = DeviceId::parse("AA:BB:CC:00:00:21").unwrap();
+        let backend = Arc::new(MockBackend::new(vec![Device::new(first, "目标设备")]));
+        let config = backend.config();
+        let mut state = UiState::new(backend.clone(), None, None, config, bt_platform::SendRequest::default());
+
+        backend.set_pair_prompt(PinPromptKind::Pin);
+        state.pair(&first);
+        state.poll();
+        assert!(state.pairing.is_some());
+        state.pin_input = "123456".to_string();
+        backend.cancel_pair_prompt();
+        state.poll();
+        assert!(state.pairing.is_none(), "PairPromptClosed 必须关闭弹窗");
+        assert!(state.pin_input.is_empty(), "PairPromptClosed 必须清空 PIN");
+        assert_eq!(state.pairing_target, None);
+        assert!(state.pairing_operation.is_none());
+
+        backend.set_pair_prompt(PinPromptKind::Pin);
+        state.pair(&first);
+        state.poll();
+        state.pin_input = "654321".to_string();
+        state.answer_pairing(false);
+        assert!(state.pairing.is_none(), "拒绝必须关闭弹窗");
+        assert!(state.pin_input.is_empty(), "拒绝必须清空 PIN");
+        assert_eq!(state.pairing_target, None);
+        assert!(state.pairing_operation.is_none());
+        state.poll();
+
+        backend.set_pair_prompt(PinPromptKind::Pin);
+        state.pair(&first);
+        state.poll();
+        state.pin_input = "777777".to_string();
+        state.answer_pairing(true);
+        assert!(state.pairing.is_none(), "接受必须关闭弹窗");
+        assert!(state.pin_input.is_empty(), "接受必须清空 PIN");
+        state.poll();
+        assert_eq!(state.pairing_target, None, "PairResult 必须清理目标");
+        assert!(state.pin_input.is_empty());
+
+        backend.set_pair_prompt(PinPromptKind::Pin);
+        state.pair(&first);
+        state.poll();
+        state.pin_input = "888888".to_string();
+        backend.cancel_pair_prompt();
+        state.answer_pairing(false);
+        assert!(state.pairing.is_none(), "NotFound 必须关闭弹窗");
+        assert!(state.pin_input.is_empty(), "NotFound 必须清空 PIN");
+        assert_eq!(state.pairing_target, None);
+        assert!(state.pairing_operation.is_none());
+        state.poll();
+
+        backend.set_pair_prompt(PinPromptKind::Pin);
+        state.pair(&first);
+        state.poll();
+        let operation = state.pairing_operation.expect("主动配对操作标识");
+        state.pin_input = "999999".to_string();
+        state.apply_event(Event::PairResult {
+            operation,
+            device_id: first,
+            ok: true,
+            error: None,
+        });
+        assert!(state.pairing.is_none(), "匹配的 PairResult 必须关闭弹窗");
+        assert!(state.pin_input.is_empty(), "PairResult 必须清空 PIN");
+        assert_eq!(state.pairing_target, None);
+        assert!(state.pairing_operation.is_none());
+    }
+
+    #[test]
+    fn pairing_prompt_is_bound_to_request_operation_and_target() {
+        let first = DeviceId::parse("AA:BB:CC:00:00:22").unwrap();
+        let second = DeviceId::parse("AA:BB:CC:00:00:23").unwrap();
+        let backend = Arc::new(MockBackend::new(vec![
+            Device::new(first, "目标设备"),
+            Device::new(second, "其他设备"),
+        ]));
+        let config = backend.config();
+        let mut state = UiState::new(backend.clone(), None, None, config, bt_platform::SendRequest::default());
+        backend.set_pair_prompt(PinPromptKind::Pin);
+        state.pair(&first);
+        state.poll();
+        let request_id = state.pairing.as_ref().expect("配对弹窗").request.id;
+        let operation = state.pairing_operation.expect("配对操作");
+        state.pin_input = "246810".to_string();
+
+        state.apply_event(Event::PairPromptClosed {
+            request: bt_api::PinRequestId(request_id.0 + 100),
+        });
+        assert!(state.pairing.is_some(), "其他请求的关闭事件不得关闭弹窗");
+        assert_eq!(state.pin_input, "246810");
+
+        state.apply_event(Event::PairResult {
+            operation: bt_api::PairOperationId(operation.0 + 100),
+            device_id: first,
+            ok: false,
+            error: Some("其他操作失败".into()),
+        });
+        assert!(state.pairing.is_some(), "其他操作的配对结果不得关闭弹窗");
+        assert_eq!(state.pin_input, "246810");
+        assert_eq!(state.pairing_operation, Some(operation));
+
+        state.apply_event(Event::PairResult {
+            operation,
+            device_id: second,
+            ok: false,
+            error: None,
+        });
+        assert!(state.pairing.is_some(), "其他设备的配对结果不得关闭弹窗");
+        assert_eq!(state.pin_input, "246810");
+        assert_eq!(state.pairing_target, Some(first));
+
+        state.apply_event(Event::PairPrompt {
+            request: PinRequest {
+                id: bt_api::PinRequestId(999),
+                device: second,
+                kind: PinPromptKind::Confirm,
+            },
+            device: Device::new(first, "目标设备"),
+            kind: PinPromptKind::Confirm,
+            operation: Some(operation),
+        });
+        assert_eq!(
+            state.pairing.as_ref().map(|pairing| pairing.request.id),
+            Some(request_id),
+            "请求设备与事件设备不一致的配对请求必须拒绝"
+        );
+        assert_eq!(state.pin_input, "246810");
+
+        backend.cancel_pair_prompt();
+        state.poll();
+        assert!(state.pairing.is_none());
+        assert!(state.pin_input.is_empty());
+    }
+
+    #[test]
+    fn pairing_failure_notice_never_embeds_raw_backend_error() {
+        let first = DeviceId::parse("AA:BB:CC:00:00:24").unwrap();
+        let backend = Arc::new(MockBackend::new(vec![Device::new(first, "目标设备")]));
+        let config = backend.config();
+        let mut state = UiState::new(backend.clone(), None, None, config, bt_platform::SendRequest::default());
+        backend.set_pair_prompt(PinPromptKind::Confirm);
+        state.pair(&first);
+        state.poll();
+        let operation = state.pairing_operation.expect("配对操作");
+        state.pin_input = "135790".to_string();
+        let raw = "后端原始错误 AA:BB:CC:DD:EE:FF /secret/path password=1234";
+        state.apply_event(Event::PairResult {
+            operation,
+            device_id: first,
+            ok: false,
+            error: Some(raw.to_string()),
+        });
+        assert!(state.pairing.is_none());
+        assert!(state.pin_input.is_empty());
+        let notice = state.notice.as_ref().expect("配对失败通知");
+        assert!(
+            !notice.text.contains("AA:BB:CC:DD:EE:FF"),
+            "通知不得包含后端原始地址：{}",
+            notice.text
+        );
+        assert!(!notice.text.contains("/secret"), "通知不得包含路径：{}", notice.text);
+        assert!(
+            !notice.text.contains("password"),
+            "通知不得包含原始错误：{}",
+            notice.text
+        );
+        assert!(state
+            .logs
+            .entries()
+            .all(|entry| !entry.message.contains("AA:BB:CC:DD:EE:FF") && !entry.message.contains("/secret")));
+    }
+
+    #[test]
+    fn warmup_non_unsupported_error_is_recorded_and_displayed() {
+        let backend = Arc::new(MockBackend::default());
+        let config = backend.config();
+        let state = UiState::new_after_warmup(
+            backend,
+            None,
+            None,
+            config,
+            bt_platform::SendRequest::default(),
+            Err(BtError::internal("预热失败细节")),
+        );
+        let error = state.share.error.clone().expect("预热失败必须显式展示");
+        assert!(
+            error.contains("剪贴板预热失败") && error.contains("预热失败细节"),
+            "{error}"
+        );
+        assert!(state
+            .share
+            .log
+            .entries()
+            .any(|entry| entry.level == ShareLogLevel::Error && entry.message.contains("预热失败细节")));
+
+        let backend = Arc::new(MockBackend::default());
+        let config = backend.config();
+        let state = UiState::new_after_warmup(
+            backend,
+            None,
+            None,
+            config,
+            bt_platform::SendRequest::default(),
+            Err(BtError::unsupported(
+                "Linux 剪贴板当前需要 X11/XWayland（未检测到 DISPLAY）",
+            )),
+        );
+        assert_eq!(
+            state.share.error.as_deref(),
+            Some("Linux 剪贴板当前需要 X11/XWayland（未检测到 DISPLAY）")
+        );
+        assert!(!state.share.sharing_active());
     }
 }

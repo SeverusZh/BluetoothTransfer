@@ -766,3 +766,75 @@ fn stream_read_enforces_idle_budget_without_blocking_for_read_timeout() {
         "每次读超时应收紧到剩余空闲预算"
     );
 }
+
+#[test]
+fn local_issue_round_rechecks_authorization_after_plan_source_before_empty() {
+    let dir = TestDir::new("local-issue-auth");
+    let cache = dir.cache();
+    let st = settings(1, 1);
+    let checks = Arc::new(AtomicUsize::new(0));
+    let authorized = {
+        let checks = checks.clone();
+        move || checks.fetch_add(1, Ordering::SeqCst) == 0
+    };
+    let mut stream = MockStream::new(None, Vec::new());
+    let watcher = stream.clone();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let events_sink = events.clone();
+    let emit = move |event: ShareEvent| {
+        events_sink.lock().unwrap().push(event);
+    };
+    let active = || true;
+    let transfer = Transfer {
+        settings: &st,
+        cache: &cache,
+        active: &active,
+        emit: &emit,
+    };
+    let item = Content::Files(Vec::new());
+    let error = transfer
+        .send_with_boundary(&mut stream, Some(&item), &authorized, &authorized)
+        .unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Canceled);
+    assert_eq!(
+        checks.load(Ordering::SeqCst),
+        2,
+        "plan_source 前后必须各检查一次授权，错误分支同样适用"
+    );
+    let kinds: Vec<WireKind> = parse_frames(&watcher.written())
+        .into_iter()
+        .map(|frame| frame.kind)
+        .collect();
+    assert_eq!(kinds, vec![WireKind::Abort], "未授权时不得发送 Empty：{kinds:?}");
+    assert!(events.lock().unwrap().is_empty(), "未授权时不得发布本地错误事件");
+}
+
+#[test]
+fn apply_unsupported_returns_error_without_generic_write_error() {
+    let dir = TestDir::new("apply-unsupported");
+    let cache = dir.cache();
+    let st = settings(1, 1);
+    let inbound = encode_all(&[
+        (WireKind::Offer, offer_payload(0, 0, 0)),
+        (WireKind::End, 0u64.to_le_bytes().to_vec()),
+    ]);
+    let run = run_receive_with(&st, &cache, inbound, |_| {
+        Err(BtError::unsupported(
+            "Linux 剪贴板当前需要 X11/XWayland（未检测到 DISPLAY）",
+        ))
+    });
+    let error = run.result.unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Unsupported);
+    assert!(
+        run.events.is_empty(),
+        "Unsupported 不得发出通用写入失败 Error：{:?}",
+        run.events
+    );
+    let complete: Vec<_> = run
+        .outbound
+        .iter()
+        .filter(|frame| frame.kind == WireKind::Complete)
+        .collect();
+    assert_eq!(complete.len(), 1, "{:?}", run.outbound);
+    assert_eq!(complete[0].payload, vec![1, 1], "应尽力发送 Complete(failed, apply)");
+}

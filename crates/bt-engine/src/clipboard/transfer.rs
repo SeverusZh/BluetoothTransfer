@@ -57,6 +57,8 @@ impl<'a> Transfer<'a> {
         let plan = match plan_source(item, self.settings) {
             Ok(plan) => plan,
             Err(issue) => {
+                // plan_source 可能耗时；错误分支发送空轮次前同样刷新授权。
+                self.ensure_authorized(stream, authorized)?;
                 match issue {
                     LocalIssue::TooManyFiles { count, limit } => {
                         self.emit(ShareEvent::TooManyFiles { count, limit });
@@ -601,6 +603,11 @@ impl<'a> Transfer<'a> {
         if error.kind() == BtErrorKind::Canceled {
             let _ = write_frame_raw(stream, WireKind::Abort, &[ABORT_CANCELED]);
             return Err(BtError::canceled("共享已停止"));
+        }
+        if error.kind() == BtErrorKind::Unsupported {
+            // 平台不支持属于会话终态：尽力完成对端协议收尾，但不发通用写入失败错误。
+            let _ = write_frame_raw(stream, WireKind::Complete, &[COMPLETE_FAILED, COMPLETE_REASON_APPLY]);
+            return Err(error);
         }
         write_frame_raw(stream, WireKind::Complete, &[COMPLETE_FAILED, COMPLETE_REASON_APPLY])?;
         self.emit_error(apply_failure_message(&error));

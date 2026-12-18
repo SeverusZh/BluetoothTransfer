@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use bt_api::clipboard::{Clipboard, Kind, ShareEvent};
+use bt_api::clipboard::{Clipboard, Kind, ShareEvent, PLATFORM_UNSUPPORTED_PREFIX};
 use bt_core::{BtError, BtErrorKind, ClipboardSettings, DeviceId, ProtectionLevel};
 use bt_store::config_file::{load_clipboard, save_clipboard};
 use bt_transport::{AcceptHandler, BluetoothTransport, ServiceOptions, TransportStream, CLIPBOARD_UUID};
@@ -461,15 +461,11 @@ pub(crate) fn start_with_factory(
     factory: TransportFactory,
 ) -> Result<Sharing, BtError> {
     settings.validate()?;
-    if let Err(error) = clipboard.snapshot() {
-        if error.kind() == BtErrorKind::Unsupported {
-            return Err(error);
-        }
-    }
     let peer = settings
         .peer
         .filter(|_| settings.enabled)
         .ok_or_else(|| BtError::invalid("未启用共享剪贴板"))?;
+    clipboard.capability()?;
     let (events, events_rx, event_queue) = event_channel();
     let (wake, stop) = bounded(1);
     let active = Arc::new(AtomicBool::new(true));
@@ -482,7 +478,6 @@ pub(crate) fn start_with_factory(
         events: event_queue.store.clone(),
     });
     let gate = generation_gate(&paths.data_dir);
-    let generation = gate.register();
     let worker = Worker {
         settings,
         peer,
@@ -498,9 +493,15 @@ pub(crate) fn start_with_factory(
         actor: OnceLock::new(),
     };
     let thread_store = event_queue.store.clone();
+    let thread_gate = gate.clone();
+    let (ready_tx, ready_rx) = bounded::<u64>(1);
     let handle = std::thread::Builder::new().name("bt-clipboard".into()).spawn(move || {
         let _queue_guard = EventQueueGuard { store: thread_store };
-        let Some(lease) = gate.acquire(generation, control) else {
+        let generation = match ready_rx.recv() {
+            Ok(generation) => generation,
+            Err(_) => return,
+        };
+        let Some(lease) = thread_gate.acquire(generation, control) else {
             return;
         };
         let mut worker = worker;
@@ -509,6 +510,11 @@ pub(crate) fn start_with_factory(
         drop(worker);
         drop(lease);
     })?;
+    // 新线程创建成功后才取消旧代并注册新代，避免启动失败留下无活动代的真空状态。
+    let generation = gate.register();
+    if ready_tx.send(generation).is_err() {
+        return Err(BtError::internal("共享剪贴板线程提前退出"));
+    }
     Ok(Sharing {
         events: events_rx,
         active,
@@ -556,7 +562,11 @@ impl Worker {
         );
         self.events.emit(event);
         if received_files {
-            cache::prune(&self.cache, &*self.clipboard);
+            let current = match self.clipboard_actor() {
+                Ok(actor) => cache::CurrentClipboard::from_read(actor.current()),
+                Err(_) => cache::CurrentClipboard::Unavailable,
+            };
+            cache::prune_paths(&self.cache, &current);
         }
     }
 
@@ -847,31 +857,26 @@ impl Worker {
         initiator: bool,
         monitor: &PairMonitor,
     ) {
-        let started = std::time::Instant::now();
         let result = self.session_monitored(transport, &mut *stream, initiator, monitor);
         let _ = stream.close_stream();
-        if !self.active() {
-            return;
-        }
-        let role = if initiator { Role::Initiator } else { Role::Listener };
         match result {
             Ok(()) => {}
             Err(SessionFailure::BeforeOnline(reason)) => {
-                self.log(role.log_label(), "session", "before_online", 0, duration_ms(started));
-                self.emit(ShareEvent::ConnectionIssue(reason));
+                if self.active() {
+                    self.emit(ShareEvent::ConnectionIssue(reason));
+                }
             }
             Err(SessionFailure::Unsupported(error)) => {
-                self.log(
-                    role.log_label(),
-                    "session",
-                    "unsupported",
-                    numeric_code(&error),
-                    duration_ms(started),
-                );
                 self.active.store(false, Ordering::Release);
-                self.emit(ShareEvent::Error(format!("平台不支持：{}", error.message())));
+                self.emit(ShareEvent::Error(format!(
+                    "{PLATFORM_UNSUPPORTED_PREFIX}{}",
+                    error.message()
+                )));
             }
             Err(SessionFailure::Online(error)) => {
+                if !self.active() {
+                    return;
+                }
                 if !matches!(error.kind(), BtErrorKind::Io | BtErrorKind::Timeout) {
                     self.emit(ShareEvent::Error(error.message().to_owned()));
                 }

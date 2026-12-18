@@ -8,7 +8,7 @@ use bt_api::clipboard::{Clipboard, Content, ShareEvent, Snapshot, WriteCancelChe
 use bt_core::{BtError, BtErrorKind, DeviceId};
 use bt_engine::clipboard::Transfer;
 use bt_transport::{BluetoothTransport, TransportStream};
-use crossbeam_channel::{unbounded, Receiver, Sender};
+use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendError};
 
 use super::log::{duration_ms, error_reason, numeric_code, ClipboardLog};
 use super::Worker;
@@ -43,6 +43,26 @@ pub(super) static PUBLICATION: Mutex<()> = Mutex::new(());
 const POLL_INTERVAL: Duration = Duration::from_millis(400);
 #[cfg(test)]
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
+#[cfg(not(test))]
+pub(super) const ACTOR_RESET_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+pub(super) const ACTOR_RESET_TIMEOUT: Duration = Duration::from_millis(500);
+#[cfg(not(test))]
+pub(super) const ACTOR_NEXT_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+pub(super) const ACTOR_NEXT_TIMEOUT: Duration = Duration::from_millis(500);
+#[cfg(not(test))]
+pub(super) const ACTOR_APPLY_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+pub(super) const ACTOR_APPLY_TIMEOUT: Duration = Duration::from_millis(500);
+#[cfg(not(test))]
+pub(super) const ACTOR_CURRENT_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+pub(super) const ACTOR_CURRENT_TIMEOUT: Duration = Duration::from_millis(500);
+#[cfg(not(test))]
+const ACTOR_DROP_GRACE: Duration = Duration::from_millis(250);
+#[cfg(test)]
+const ACTOR_DROP_GRACE: Duration = Duration::from_millis(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Role {
@@ -144,6 +164,19 @@ fn classify(error: &BtError) -> String {
 }
 
 pub(super) fn prepare_issue(error: &BtError) -> String {
+    if matches!(error.kind(), BtErrorKind::Unsupported | BtErrorKind::NotImplemented) {
+        let text = error.message();
+        let hint = if text.contains("D-Bus") || text.contains("BlueZ 服务") {
+            "请确认 BlueZ 服务已启动"
+        } else if text.contains("适配器") {
+            "请确认蓝牙适配器已启用"
+        } else if text.contains("RFCOMM") || text.contains("传输实现") {
+            "请确认系统蓝牙支持蓝牙剪贴板传输"
+        } else {
+            "请确认系统蓝牙服务已启用"
+        };
+        return format!("无法开始共享：蓝牙传输不可用（{hint}）");
+    }
     format!("无法开始共享：蓝牙传输不可用（{}）", classify(error))
 }
 
@@ -829,6 +862,7 @@ pub(super) struct Watch {
 
 impl Watch {
     pub(super) fn baseline(clipboard: Arc<dyn Clipboard>) -> Result<Self, BtError> {
+        clipboard.capability()?;
         let _guard = PUBLICATION.lock().map_err(|_| BtError::internal("更新剪贴板失败"))?;
         let revision = clipboard.revision();
         let (value, baseline_snapshot) = if revision.is_none() {
@@ -882,6 +916,7 @@ impl Watch {
         } else {
             let content = self.clipboard.read()?;
             if revision != self.clipboard.revision() {
+                self.expire_echo();
                 return Ok(None);
             }
             self.revision = revision;
@@ -1030,6 +1065,8 @@ fn snapshot_matches(baseline: Option<&Snapshot>, snapshot: &Snapshot) -> bool {
 pub(super) struct ClipboardActor {
     tx: Option<Sender<ClipCommand>>,
     handle: Arc<Mutex<Option<JoinHandle<()>>>>,
+    faulted: AtomicBool,
+    logger: Option<Arc<ClipboardLog>>,
 }
 
 enum ClipCommand {
@@ -1045,58 +1082,110 @@ enum ClipCommand {
         role: &'static str,
         reply: Sender<Result<(), BtError>>,
     },
+    Current {
+        reply: Sender<Result<Option<Content>, BtError>>,
+    },
 }
 
 impl ClipboardActor {
     pub(super) fn start(clipboard: Arc<dyn Clipboard>, logger: Option<Arc<ClipboardLog>>) -> Result<Self, BtError> {
-        let (tx, rx) = unbounded();
+        let (tx, rx) = bounded(1);
+        let loop_logger = logger.clone();
         let handle = std::thread::Builder::new()
             .name("bt-clipboard-copy".into())
-            .spawn(move || clipboard_actor_loop(clipboard, logger, rx))?;
+            .spawn(move || clipboard_actor_loop(clipboard, loop_logger, rx))?;
         Ok(Self {
             tx: Some(tx),
             handle: Arc::new(Mutex::new(Some(handle))),
+            faulted: AtomicBool::new(false),
+            logger,
         })
     }
 
     fn send(&self, command: ClipCommand) -> Result<(), BtError> {
-        self.tx
+        if self.faulted.load(Ordering::Acquire) {
+            return Err(BtError::timeout("剪贴板观察线程已超时"));
+        }
+        let tx = self
+            .tx
             .as_ref()
-            .ok_or_else(|| BtError::internal("剪贴板观察线程已停止"))?
-            .send(command)
-            .map_err(|_| BtError::internal("剪贴板观察线程已停止"))
+            .ok_or_else(|| BtError::internal("剪贴板观察线程已停止"))?;
+        match tx.try_send(command) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => {
+                self.faulted.store(true, Ordering::Release);
+                Err(BtError::timeout("剪贴板观察线程繁忙"))
+            }
+            Err(TrySendError::Disconnected(_)) => Err(BtError::internal("剪贴板观察线程已停止")),
+        }
+    }
+
+    fn receive<T>(
+        &self,
+        rx: Receiver<T>,
+        timeout: Duration,
+        on_timeout: impl FnOnce() -> BtError,
+    ) -> Result<T, BtError> {
+        match rx.recv_timeout(timeout) {
+            Ok(value) => Ok(value),
+            Err(RecvTimeoutError::Timeout) => {
+                self.faulted.store(true, Ordering::Release);
+                Err(on_timeout())
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(BtError::internal("剪贴板观察线程已停止")),
+        }
     }
 
     fn reset(&self) -> Result<(), BtError> {
-        let (reply, rx) = unbounded();
+        let (reply, rx) = bounded(1);
         self.send(ClipCommand::Reset { reply })?;
-        rx.recv().map_err(|_| BtError::internal("剪贴板观察线程已停止"))?
+        self.receive(rx, ACTOR_RESET_TIMEOUT, || BtError::timeout("建立剪贴板基线超时"))?
     }
 
     fn next(&self) -> Result<Option<Content>, BtError> {
-        let (reply, rx) = unbounded();
+        let (reply, rx) = bounded(1);
         self.send(ClipCommand::Next { reply })?;
-        rx.recv().map_err(|_| BtError::internal("剪贴板观察线程已停止"))?
+        self.receive(rx, ACTOR_NEXT_TIMEOUT, || BtError::timeout("读取剪贴板超时"))?
     }
 
     fn apply(&self, content: Content, auth: SessionAuth, role: &'static str) -> Result<(), BtError> {
-        let (reply, rx) = unbounded();
+        let (reply, rx) = bounded(1);
         self.send(ClipCommand::Apply {
             content,
             auth,
             role,
             reply,
         })?;
-        rx.recv().map_err(|_| BtError::internal("剪贴板观察线程已停止"))?
+        self.receive(rx, ACTOR_APPLY_TIMEOUT, || {
+            BtError::timeout("写入剪贴板超时").with_maybe_applied()
+        })?
+    }
+
+    pub(super) fn current(&self) -> Result<Option<Content>, BtError> {
+        let (reply, rx) = bounded(1);
+        self.send(ClipCommand::Current { reply })?;
+        self.receive(rx, ACTOR_CURRENT_TIMEOUT, || BtError::timeout("读取当前剪贴板超时"))?
     }
 }
 
 impl Drop for ClipboardActor {
     fn drop(&mut self) {
+        let started = Instant::now();
         self.tx.take();
         let handle = self.handle.lock().ok().and_then(|mut slot| slot.take());
-        if let Some(handle) = handle {
+        let Some(handle) = handle else {
+            return;
+        };
+        let deadline = Instant::now() + ACTOR_DROP_GRACE;
+        while !handle.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if handle.is_finished() {
             let _ = handle.join();
+            return;
+        }
+        if let Some(logger) = self.logger.as_ref() {
+            logger.record("service", "actor", "shutdown_timeout", 0, duration_ms(started));
         }
     }
 }
@@ -1145,6 +1234,10 @@ fn clipboard_actor_loop(clipboard: Arc<dyn Clipboard>, logger: Option<Arc<Clipbo
                         ),
                     }
                 }
+                let _ = reply.send(result);
+            }
+            ClipCommand::Current { reply } => {
+                let result = clipboard.read();
                 let _ = reply.send(result);
             }
         }
@@ -1336,25 +1429,13 @@ impl Worker {
                 };
                 transfer.send_with_boundary(stream, item.as_ref(), &authorized, &boundary)
             } else {
-                let apply_error: Arc<Mutex<Option<BtError>>> = Arc::new(Mutex::new(None));
-                let mut apply = |item: Content| {
-                    let result = actor.apply(item, auth.clone(), role.log_label());
-                    if let Err(error) = &result {
-                        if error.kind() == BtErrorKind::Unsupported {
-                            if let Ok(mut slot) = apply_error.lock() {
-                                *slot = Some(error.clone());
-                            }
-                        }
-                    }
-                    result
-                };
-                let outcome = transfer.receive_with_boundary(stream, &mut apply, &authorized, &boundary);
-                if let Some(error) = apply_error.lock().ok().and_then(|mut slot| slot.take()) {
-                    return Err(SessionFailure::Unsupported(error));
-                }
-                outcome
+                let mut apply = |item: Content| actor.apply(item, auth.clone(), role.log_label());
+                transfer.receive_with_boundary(stream, &mut apply, &authorized, &boundary)
             };
             if let Err(error) = outcome {
+                if error.kind() == BtErrorKind::Unsupported {
+                    return Err(SessionFailure::Unsupported(error));
+                }
                 let failure = auth.failure();
                 if failure == AuthFailure::Unpaired {
                     return Err(SessionFailure::Online(BtError::canceled("共享主机已取消配对")));
@@ -2445,5 +2526,227 @@ mod tests {
             .apply(Content::Text("远端".into()), &|| Ok(()), &|| Ok(()))
             .unwrap_err();
         assert_eq!(error.kind(), BtErrorKind::Unsupported);
+    }
+
+    struct GateBoard {
+        revision: Option<u64>,
+        serial: AtomicU64,
+        gate: Mutex<Option<Arc<bt_transport::mock::ConnectGate>>>,
+        capability_gate: Mutex<Option<Arc<bt_transport::mock::ConnectGate>>>,
+        prepare_gate: Mutex<Option<Arc<bt_transport::mock::ConnectGate>>>,
+        value: Mutex<Option<Content>>,
+        writes: AtomicUsize,
+    }
+
+    impl GateBoard {
+        fn new(revision: Option<u64>) -> Self {
+            Self {
+                revision,
+                serial: AtomicU64::new(0),
+                gate: Mutex::new(None),
+                capability_gate: Mutex::new(None),
+                prepare_gate: Mutex::new(None),
+                value: Mutex::new(None),
+                writes: AtomicUsize::new(0),
+            }
+        }
+
+        fn install_gate(&self) -> Arc<bt_transport::mock::ConnectGate> {
+            let gate = Arc::new(bt_transport::mock::ConnectGate::default());
+            *self.gate.lock().unwrap() = Some(gate.clone());
+            gate
+        }
+
+        fn install_capability_gate(&self) -> Arc<bt_transport::mock::ConnectGate> {
+            let gate = Arc::new(bt_transport::mock::ConnectGate::default());
+            *self.capability_gate.lock().unwrap() = Some(gate.clone());
+            gate
+        }
+
+        fn install_prepare_gate(&self) -> Arc<bt_transport::mock::ConnectGate> {
+            let gate = Arc::new(bt_transport::mock::ConnectGate::default());
+            *self.prepare_gate.lock().unwrap() = Some(gate.clone());
+            gate
+        }
+    }
+
+    impl Clipboard for GateBoard {
+        fn capability(&self) -> Result<(), BtError> {
+            let gate = self.capability_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.wait();
+            }
+            Ok(())
+        }
+
+        fn revision(&self) -> Option<u64> {
+            self.revision.map(|_| self.serial.load(Ordering::SeqCst))
+        }
+
+        fn read(&self) -> Result<Option<Content>, BtError> {
+            let gate = self.gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.wait();
+            }
+            Ok(self.value.lock().unwrap().clone())
+        }
+
+        fn write(&self, content: Content) -> Result<(), BtError> {
+            *self.value.lock().unwrap() = Some(content);
+            self.serial.fetch_add(1, Ordering::SeqCst);
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn prepare_write(&self, content: Content) -> Result<Box<dyn bt_api::clipboard::PreparedWrite + '_>, BtError> {
+            let gate = self.prepare_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.wait();
+            }
+            Ok(bt_api::clipboard::legacy_prepared(self, content))
+        }
+    }
+
+    #[test]
+    fn clipboard_actor_reset_timeout_marks_faulted_without_queueing() {
+        let board = Arc::new(GateBoard::new(None));
+        let gate = board.install_capability_gate();
+        let actor = ClipboardActor::start(board.clone(), None).unwrap();
+        let started = Instant::now();
+        let error = actor.reset().unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Timeout);
+        assert!(
+            started.elapsed() >= ACTOR_RESET_TIMEOUT && started.elapsed() < Duration::from_secs(2),
+            "reset 必须按测试超时有界返回：{:?}",
+            started.elapsed()
+        );
+        let again = Instant::now();
+        let error = actor.next().unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Timeout);
+        assert!(
+            again.elapsed() < Duration::from_millis(100),
+            "faulted 后不得继续入队等待"
+        );
+        gate.release();
+        drop(actor);
+    }
+
+    #[test]
+    fn clipboard_actor_next_timeout_faults_but_apply_reports_maybe_applied() {
+        let board = Arc::new(GateBoard::new(Some(0)));
+        let actor = ClipboardActor::start(board.clone(), None).unwrap();
+        actor.reset().unwrap();
+        let gate = board.install_gate();
+        board.serial.fetch_add(1, Ordering::SeqCst);
+        let error = actor.next().unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Timeout);
+        let again = Instant::now();
+        assert_eq!(actor.next().unwrap_err().kind(), BtErrorKind::Timeout);
+        assert!(again.elapsed() < Duration::from_millis(100));
+        gate.release();
+        drop(actor);
+
+        let peer = DeviceId::from_bytes([2; 6]);
+        let transport = bt_transport::mock::MockTransport::new(vec![bt_transport::DiscoveredDevice {
+            id: peer,
+            name: "peer".into(),
+            rssi: None,
+            paired: true,
+            connected: true,
+            channels: vec![],
+        }]);
+        let active = Arc::new(AtomicBool::new(true));
+        std::thread::scope(|scope| {
+            let monitor = PairMonitor::spawn(
+                scope,
+                &transport,
+                peer,
+                active.clone(),
+                None,
+                Arc::new(Mutex::new(None)),
+            );
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while monitor.current() != PairState::Paired {
+                assert!(Instant::now() < deadline, "配对监控应变为已配对");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let auth = SessionAuth::new(active.clone(), monitor.clone());
+            let board = Arc::new(GateBoard::new(None));
+            let actor = ClipboardActor::start(board.clone(), None).unwrap();
+            actor.reset().unwrap();
+            let gate = board.install_prepare_gate();
+            let error = actor.apply(Content::Text("远端".into()), auth, "listener").unwrap_err();
+            gate.release();
+            drop(actor);
+            assert_eq!(error.kind(), BtErrorKind::Timeout);
+            assert!(error.maybe_applied(), "apply 超时必须保护可能已发布的批次");
+            monitor.stop();
+            active.store(false, Ordering::Release);
+        });
+    }
+
+    struct CapabilityOnlyBoard {
+        capability_calls: AtomicUsize,
+        snapshot_calls: AtomicUsize,
+        read_calls: AtomicUsize,
+    }
+
+    impl Clipboard for CapabilityOnlyBoard {
+        fn capability(&self) -> Result<(), BtError> {
+            self.capability_calls.fetch_add(1, Ordering::SeqCst);
+            Err(BtError::unsupported(
+                "Linux 剪贴板当前需要 X11/XWayland（未检测到 DISPLAY）",
+            ))
+        }
+
+        fn read(&self) -> Result<Option<Content>, BtError> {
+            self.read_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+
+        fn snapshot(&self) -> Result<Snapshot, BtError> {
+            self.snapshot_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Snapshot::Empty)
+        }
+
+        fn write(&self, _content: Content) -> Result<(), BtError> {
+            Ok(())
+        }
+
+        fn prepare_write(&self, content: Content) -> Result<Box<dyn bt_api::clipboard::PreparedWrite + '_>, BtError> {
+            Ok(bt_api::clipboard::legacy_prepared(self, content))
+        }
+    }
+
+    #[test]
+    fn watch_baseline_checks_capability_before_any_snapshot_read() {
+        let board = Arc::new(CapabilityOnlyBoard {
+            capability_calls: AtomicUsize::new(0),
+            snapshot_calls: AtomicUsize::new(0),
+            read_calls: AtomicUsize::new(0),
+        });
+        let error = Watch::baseline(board.clone()).err().expect("能力 Unsupported 必须失败");
+        assert_eq!(error.kind(), BtErrorKind::Unsupported);
+        assert_eq!(board.capability_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(board.snapshot_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(board.read_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn transport_unsupported_issue_keeps_actionable_hint_without_leaking_targets() {
+        let dbus = BtError::unsupported(
+            "无法连接系统 D-Bus：org.freedesktop.DBus.Error.ServiceUnknown AA:BB:CC:DD:EE:FF /run/user/1000/secret（请确认 BlueZ 服务已启动）",
+        );
+        let issue = prepare_issue(&dbus);
+        assert!(issue.contains("请确认 BlueZ 服务已启动"), "{issue}");
+        assert!(!issue.contains("AA:BB"), "{issue}");
+        assert!(!issue.contains("/run/user"), "{issue}");
+        let adapter = BtError::unsupported("BlueZ 没有可用蓝牙适配器（请确认适配器已启用）");
+        let issue = prepare_issue(&adapter);
+        assert!(issue.contains("请确认蓝牙适配器已启用"), "{issue}");
+        assert!(
+            !issue.contains("平台不支持："),
+            "传输层提示不得与剪贴板 Unsupported 终态混淆：{issue}"
+        );
     }
 }

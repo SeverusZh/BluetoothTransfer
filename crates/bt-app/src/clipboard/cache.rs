@@ -2,15 +2,33 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use bt_api::clipboard::{Clipboard, Content};
+use bt_api::clipboard::Content;
+use bt_core::BtError;
 
 const RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 
-pub(super) fn prune(cache: &Path, clipboard: &dyn Clipboard) {
-    prune_at(cache, clipboard, SystemTime::now());
+/// 由固定剪贴板观察线程读取到的当前剪贴板状态。
+pub(super) enum CurrentClipboard {
+    Files(Vec<PathBuf>),
+    NoFiles,
+    Unavailable,
 }
 
-pub(super) fn prune_at(cache: &Path, clipboard: &dyn Clipboard, now: SystemTime) {
+impl CurrentClipboard {
+    pub(super) fn from_read(result: Result<Option<Content>, BtError>) -> Self {
+        match result {
+            Ok(Some(Content::Files(paths))) => Self::Files(paths),
+            Ok(_) => Self::NoFiles,
+            Err(_) => Self::Unavailable,
+        }
+    }
+}
+
+pub(super) fn prune_paths(cache: &Path, current: &CurrentClipboard) {
+    prune_paths_at(cache, current, SystemTime::now());
+}
+
+pub(super) fn prune_paths_at(cache: &Path, current: &CurrentClipboard, now: SystemTime) {
     if !cache.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
         return;
     }
@@ -32,7 +50,8 @@ pub(super) fn prune_at(cache: &Path, clipboard: &dyn Clipboard, now: SystemTime)
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if !meta.is_dir() {
+        let is_link = meta.file_type().is_symlink();
+        if !meta.is_dir() && !is_link {
             continue;
         }
         if meta
@@ -45,10 +64,11 @@ pub(super) fn prune_at(cache: &Path, clipboard: &dyn Clipboard, now: SystemTime)
     if expired.is_empty() {
         return;
     }
-    let Ok(Some(Content::Files(current))) = clipboard.read() else {
-        return;
+    let current: Vec<PathBuf> = match current {
+        CurrentClipboard::Unavailable => return,
+        CurrentClipboard::Files(files) => files.iter().map(|file| normalized_path(file)).collect(),
+        CurrentClipboard::NoFiles => Vec::new(),
     };
-    let current: Vec<PathBuf> = current.iter().map(|file| normalized_path(file)).collect();
     for entry in expired {
         delete_expired_entry(&cache_root, &entry, &current);
     }
