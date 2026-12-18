@@ -1391,11 +1391,27 @@ impl Clipboard for SystemClipboard {
     fn get_text(&self) -> Result<Option<String>, BtError> {
         let clipboard = shared_clipboard()?;
         let mut clipboard = clipboard.lock().map_err(|_| BtError::internal("剪贴板锁被投毒"))?;
-        match clipboard.get_text() {
+        #[cfg(target_os = "linux")]
+        let result = {
+            let targets = linux_clipboard_targets()?;
+            match classify_clipboard_targets(&targets) {
+                LinuxTargetPlan::PlainText => {
+                    let mut reader = LinuxSnapshotReader {
+                        backend: linux_desktop_backend(),
+                        clipboard: &mut clipboard,
+                    };
+                    Ok(Some(reader.read_text(&targets)?))
+                }
+                _ => Ok(None),
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let result = match clipboard.get_text() {
             Ok(text) => Ok(Some(text)),
             Err(arboard::Error::ContentNotAvailable) => Ok(None),
             Err(error) => Err(clipboard_error("读取文本", error)),
-        }
+        };
+        result
     }
 
     fn get_image(&self) -> Result<Option<ClipboardImage>, BtError> {
@@ -1415,11 +1431,31 @@ impl Clipboard for SystemClipboard {
     fn get_paths(&self) -> Result<Vec<PathBuf>, BtError> {
         let clipboard = shared_clipboard()?;
         let mut clipboard = clipboard.lock().map_err(|_| BtError::internal("剪贴板锁被投毒"))?;
-        match clipboard.get().file_list() {
+        #[cfg(target_os = "linux")]
+        let result = {
+            let targets = linux_clipboard_targets()?;
+            if !matches!(classify_clipboard_targets(&targets), LinuxTargetPlan::Files) {
+                Ok(Vec::new())
+            } else {
+                let mut reader = LinuxSnapshotReader {
+                    backend: linux_desktop_backend(),
+                    clipboard: &mut clipboard,
+                };
+                let paths = reader.read_files()?;
+                if paths.is_empty() {
+                    Err(clipboard_read_error("剪贴板文件列表为空"))
+                } else {
+                    Ok(paths)
+                }
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let result = match clipboard.get().file_list() {
             Ok(paths) => Ok(paths),
             Err(arboard::Error::ContentNotAvailable) => Ok(Vec::new()),
             Err(error) => Err(clipboard_error("读取文件列表", error)),
-        }
+        };
+        result
     }
 }
 
