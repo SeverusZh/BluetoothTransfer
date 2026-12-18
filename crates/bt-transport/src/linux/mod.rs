@@ -249,15 +249,7 @@ impl Agent {
             self.remove_request(token.id());
             return PairAnswer::Reject;
         }
-        let answer =
-            futures_lite::future::race(async { result_rx.recv().await.unwrap_or(PairAnswer::Reject) }, async {
-                if cancel_rx.recv().await.is_ok() {
-                    PairAnswer::Reject
-                } else {
-                    std::future::pending::<PairAnswer>().await
-                }
-            })
-            .await;
+        let answer = await_pair_answer(&token, &cancel_rx, &result_rx).await;
         self.remove_request(token.id());
         answer
     }
@@ -277,6 +269,41 @@ impl Agent {
                 handler(request.token);
             }
         }
+    }
+}
+
+async fn await_pair_answer(
+    token: &PairRequestToken,
+    cancel_rx: &async_channel::Receiver<()>,
+    result_rx: &async_channel::Receiver<PairAnswer>,
+) -> PairAnswer {
+    if token.is_canceled() || cancel_rx.try_recv().is_ok() {
+        return PairAnswer::Reject;
+    }
+    let received = futures_lite::future::race(
+        async {
+            let answer = result_rx.recv().await.unwrap_or(PairAnswer::Reject);
+            if token.is_canceled() || cancel_rx.try_recv().is_ok() {
+                None
+            } else {
+                Some(answer)
+            }
+        },
+        async {
+            let _ = cancel_rx.recv().await;
+            None
+        },
+    )
+    .await;
+    match received {
+        Some(answer) => {
+            if token.is_canceled() || cancel_rx.try_recv().is_ok() {
+                PairAnswer::Reject
+            } else {
+                answer
+            }
+        }
+        None => PairAnswer::Reject,
     }
 }
 
@@ -410,7 +437,9 @@ impl ProfileIface {
         let stream = Box::new(FdStream::from_fd(fd, Some(peer)));
         let device_path = device.as_str().to_string();
         let diagnostics = self.diagnostics.clone();
-        let deadline = clipboard_query_deadline(CLIPBOARD_PAIR_QUERY_TIMEOUT);
+        let timeout =
+            clipboard_dbus_timeout(self.role, ClipboardDbusCall::InboundQuery).expect("剪贴板入站配对查询必须有界");
+        let deadline = clipboard_query_deadline(timeout);
         std::thread::spawn(move || {
             let result: Result<bool, i64> = device_paired_path_until(&connection, &device_path, deadline)
                 .map_err(|error| if error.kind() == BtErrorKind::Timeout { 110 } else { 1 });
@@ -472,9 +501,12 @@ impl BlueZTransport {
     }
 
     fn open(role: TransportRole) -> Result<Self, BtError> {
-        let connection = Connection::system()
-            .map_err(|error| BtError::unsupported(format!("无法连接系统 D-Bus：{error}（请确认 BlueZ 服务已启动）")))?;
-        let adapter = find_adapter(&connection)?;
+        let connection = open_system_connection(role)?;
+        let adapter = if let Some(deadline) = clipboard_dbus_deadline(role, ClipboardDbusCall::FindAdapter) {
+            find_adapter_until(&connection, deadline)?
+        } else {
+            find_adapter(&connection)?
+        };
         let prompt_handler: Arc<Mutex<Option<PromptHandler>>> = Arc::new(Mutex::new(None));
         let prompt_cancel_handler: Arc<Mutex<Option<PromptCancelHandler>>> = Arc::new(Mutex::new(None));
         let active_pair_target: Arc<Mutex<Option<DeviceId>>> = Arc::new(Mutex::new(None));
@@ -513,6 +545,9 @@ impl BlueZTransport {
     }
 
     fn managed_objects(&self) -> Result<ManagedObjects, BtError> {
+        if let Some(deadline) = clipboard_dbus_deadline(self.role, ClipboardDbusCall::ManagedObjects) {
+            return self.managed_objects_until(deadline);
+        }
         let proxy =
             Proxy::new(&self.connection, "org.bluez", "/", "org.freedesktop.DBus.ObjectManager").map_err(dbus_error)?;
         let objects = proxy
@@ -544,27 +579,70 @@ impl BlueZTransport {
     }
 
     fn adapter_address(&self) -> Option<DeviceId> {
+        self.adapter_address_result().ok().flatten()
+    }
+
+    fn adapter_address_result(&self) -> Result<Option<DeviceId>, BtError> {
+        if let Some(deadline) = clipboard_dbus_deadline(self.role, ClipboardDbusCall::AdapterAddress) {
+            let connection = self.connection.inner().clone();
+            let adapter = self.adapter.clone();
+            let address = bounded_query_until(
+                async move {
+                    let proxy = zbus::Proxy::new(&connection, "org.bluez", adapter.as_str(), "org.bluez.Adapter1")
+                        .await
+                        .map_err(dbus_error)?;
+                    proxy.get_property::<String>("Address").await.map_err(dbus_error)
+                },
+                deadline,
+            );
+            match address {
+                Ok(address) => return Ok(DeviceId::parse(&address).ok()),
+                Err(error) if error.kind() == BtErrorKind::Timeout => return Err(error),
+                Err(_) => {}
+            }
+            let objects = self.managed_objects_until(deadline)?;
+            for (path, interfaces) in objects {
+                if path.as_str() != self.adapter.as_str() {
+                    continue;
+                }
+                let Some(properties) = interfaces.get("org.bluez.Adapter1") else {
+                    continue;
+                };
+                let Some(address) = owned_string(properties, "Address") else {
+                    continue;
+                };
+                return Ok(DeviceId::parse(&address).ok());
+            }
+            return Ok(None);
+        }
         if let Ok(proxy) = self.adapter_proxy() {
             if let Ok(address) = proxy.get_property::<String>("Address") {
                 if let Ok(id) = DeviceId::parse(&address) {
-                    return Some(id);
+                    return Ok(Some(id));
                 }
             }
         }
-        let objects = self.managed_objects().ok()?;
+        let objects = match self.managed_objects() {
+            Ok(objects) => objects,
+            Err(_) => return Ok(None),
+        };
         for (path, interfaces) in objects {
             if path.as_str() != self.adapter.as_str() {
                 continue;
             }
-            let properties = interfaces.get("org.bluez.Adapter1")?;
-            let address = owned_string(properties, "Address")?;
-            return DeviceId::parse(&address).ok();
+            let Some(properties) = interfaces.get("org.bluez.Adapter1") else {
+                continue;
+            };
+            let Some(address) = owned_string(properties, "Address") else {
+                continue;
+            };
+            return Ok(DeviceId::parse(&address).ok());
         }
-        None
+        Ok(None)
     }
 
     fn require_adapter_address(&self) -> TransportResult<DeviceId> {
-        self.adapter_address()
+        self.adapter_address_result()?
             .ok_or_else(|| BtError::unsupported("BlueZ 适配器缺少本地地址"))
     }
 
@@ -656,7 +734,8 @@ impl Discovery for BlueZTransport {
 
     fn query_paired(&self, device: &DeviceId) -> TransportResult<bool> {
         if self.role.is_clipboard() {
-            let deadline = clipboard_query_deadline(CLIPBOARD_PAIR_QUERY_TIMEOUT);
+            let deadline =
+                clipboard_dbus_deadline(self.role, ClipboardDbusCall::PairQuery).expect("剪贴板配对查询必须有界");
             let objects = self.managed_objects_until(deadline)?;
             let Some(path) = device_path_from_objects(&objects, &self.adapter, device) else {
                 return Ok(false);
@@ -778,17 +857,38 @@ impl BlueZTransport {
             .object_server()
             .at(profile_path, iface)
             .map_err(dbus_error)?;
-        let registration = (|| -> TransportResult<()> {
-            let manager = Proxy::new(&self.connection, "org.bluez", "/org/bluez", "org.bluez.ProfileManager1")
-                .map_err(dbus_error)?;
-            let options = profile_options(self.role);
-            let profile_path = ObjectPath::try_from(profile_path)
-                .map_err(|error| BtError::internal(format!("非法对象路径：{error}")))?;
-            manager
-                .call::<_, _, ()>("RegisterProfile", &(profile_path, uuid, options))
-                .map_err(dbus_error)?;
-            Ok(())
-        })();
+        let options = profile_options(self.role);
+        let registration = if let Some(timeout) = clipboard_dbus_timeout(self.role, ClipboardDbusCall::ProfileRegister)
+        {
+            let connection = self.connection.inner().clone();
+            let path = profile_path.to_string();
+            let uuid = uuid.to_string();
+            clipboard_bounded_query(
+                async move {
+                    let manager = zbus::Proxy::new(&connection, "org.bluez", "/org/bluez", "org.bluez.ProfileManager1")
+                        .await
+                        .map_err(dbus_error)?;
+                    let profile_path = ObjectPath::try_from(path.as_str())
+                        .map_err(|error| BtError::internal(format!("非法对象路径：{error}")))?;
+                    manager
+                        .call::<_, _, ()>("RegisterProfile", &(profile_path, uuid.as_str(), options))
+                        .await
+                        .map_err(dbus_error)
+                },
+                timeout,
+            )
+        } else {
+            (|| -> TransportResult<()> {
+                let manager = Proxy::new(&self.connection, "org.bluez", "/org/bluez", "org.bluez.ProfileManager1")
+                    .map_err(dbus_error)?;
+                let profile_path = ObjectPath::try_from(profile_path)
+                    .map_err(|error| BtError::internal(format!("非法对象路径：{error}")))?;
+                manager
+                    .call::<_, _, ()>("RegisterProfile", &(profile_path, uuid, options))
+                    .map_err(dbus_error)?;
+                Ok(())
+            })()
+        };
         if let Err(error) = registration {
             let _ = self.connection.object_server().remove::<ProfileIface, _>(profile_path);
             if let Ok(mut inner) = handler_slot.lock() {
@@ -907,11 +1007,23 @@ fn ensure_clipboard_paired(transport: &BlueZTransport, device: &DeviceId) -> Tra
     }
 }
 
-fn find_adapter(connection: &Connection) -> Result<String, BtError> {
-    let proxy = Proxy::new(connection, "org.bluez", "/", "org.freedesktop.DBus.ObjectManager").map_err(dbus_error)?;
-    let objects = proxy
-        .call::<_, _, ManagedObjects>("GetManagedObjects", &())
-        .map_err(dbus_error)?;
+fn open_system_connection(role: TransportRole) -> Result<Connection, BtError> {
+    if let Some(timeout) = clipboard_dbus_timeout(role, ClipboardDbusCall::Connect) {
+        let deadline = clipboard_query_deadline(timeout);
+        return bounded_query_until(
+            async move {
+                let builder = zbus::connection::Builder::system().map_err(dbus_error)?;
+                let connection = builder.method_timeout(timeout).build().await.map_err(dbus_error)?;
+                Ok(Connection::from(connection))
+            },
+            deadline,
+        );
+    }
+    Connection::system()
+        .map_err(|error| BtError::unsupported(format!("无法连接系统 D-Bus：{error}（请确认 BlueZ 服务已启动）")))
+}
+
+fn adapter_from_objects(objects: ManagedObjects) -> Result<String, BtError> {
     let mut adapters: Vec<String> = objects
         .into_iter()
         .filter(|(_, interfaces)| interfaces.contains_key("org.bluez.Adapter1"))
@@ -922,6 +1034,31 @@ fn find_adapter(connection: &Connection) -> Result<String, BtError> {
         .into_iter()
         .next()
         .ok_or_else(|| BtError::unsupported("BlueZ 没有可用蓝牙适配器（请确认适配器已启用）"))
+}
+
+fn find_adapter(connection: &Connection) -> Result<String, BtError> {
+    let proxy = Proxy::new(connection, "org.bluez", "/", "org.freedesktop.DBus.ObjectManager").map_err(dbus_error)?;
+    let objects = proxy
+        .call::<_, _, ManagedObjects>("GetManagedObjects", &())
+        .map_err(dbus_error)?;
+    adapter_from_objects(objects)
+}
+
+fn find_adapter_until(connection: &Connection, deadline: Instant) -> Result<String, BtError> {
+    let connection = connection.inner().clone();
+    let objects = bounded_query_until(
+        async move {
+            let proxy = zbus::Proxy::new(&connection, "org.bluez", "/", "org.freedesktop.DBus.ObjectManager")
+                .await
+                .map_err(dbus_error)?;
+            proxy
+                .call::<_, _, ManagedObjects>("GetManagedObjects", &())
+                .await
+                .map_err(dbus_error)
+        },
+        deadline,
+    )?;
+    adapter_from_objects(objects)
 }
 
 fn connect_fd_with_timeout(
@@ -1439,12 +1576,32 @@ impl Drop for ActivePairGuard {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipboardDbusCall {
+    Connect,
+    FindAdapter,
+    ManagedObjects,
+    AdapterAddress,
+    ProfileRegister,
+    ProfileUnregister,
+    InboundQuery,
+    PairQuery,
+}
+
+fn clipboard_dbus_timeout(role: TransportRole, _call: ClipboardDbusCall) -> Option<Duration> {
+    role.is_clipboard().then_some(CLIPBOARD_PAIR_QUERY_TIMEOUT)
+}
+
 fn clipboard_query_deadline(timeout: Duration) -> Instant {
     Instant::now() + timeout
 }
 
+fn clipboard_dbus_deadline(role: TransportRole, call: ClipboardDbusCall) -> Option<Instant> {
+    clipboard_dbus_timeout(role, call).map(clipboard_query_deadline)
+}
+
 fn profile_unregister_timeout(role: TransportRole) -> Option<Duration> {
-    role.is_clipboard().then_some(CLIPBOARD_PAIR_QUERY_TIMEOUT)
+    clipboard_dbus_timeout(role, ClipboardDbusCall::ProfileUnregister)
 }
 
 fn clipboard_bounded_query<F, T>(future: F, timeout: Duration) -> Result<T, BtError>
@@ -1460,11 +1617,11 @@ where
 {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        return Err(BtError::new(BtErrorKind::Timeout, "配对状态查询超时"));
+        return Err(BtError::new(BtErrorKind::Timeout, "BlueZ D-Bus 调用超时"));
     }
     futures_lite::future::block_on(futures_lite::future::or(future, async move {
         async_io::Timer::after(remaining).await;
-        Err(BtError::new(BtErrorKind::Timeout, "配对状态查询超时"))
+        Err(BtError::new(BtErrorKind::Timeout, "BlueZ D-Bus 调用超时"))
     }))
 }
 
@@ -1684,6 +1841,107 @@ mod tests {
             started.elapsed() < Duration::from_millis(360),
             "两段总耗时不得超过共享截止时间：{:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn agent_cancel_has_priority_over_simultaneous_ready_answer() {
+        let token = PairRequestToken::new();
+        let (cancel_tx, cancel_rx) = async_channel::bounded(1);
+        let (result_tx, result_rx) = async_channel::bounded(1);
+        result_tx.try_send(PairAnswer::Accept).unwrap();
+        cancel_tx.try_send(()).unwrap();
+        assert_eq!(
+            futures_lite::future::block_on(await_pair_answer(&token, &cancel_rx, &result_rx)),
+            PairAnswer::Reject,
+            "双就绪时取消必须优先"
+        );
+
+        let token = PairRequestToken::new();
+        token.cancel();
+        let (_cancel_tx, cancel_rx) = async_channel::bounded(1);
+        let (result_tx, result_rx) = async_channel::bounded(1);
+        result_tx.try_send(PairAnswer::Accept).unwrap();
+        assert_eq!(
+            futures_lite::future::block_on(await_pair_answer(&token, &cancel_rx, &result_rx)),
+            PairAnswer::Reject,
+            "令牌已取消时即使应答就绪也不得接受"
+        );
+
+        let token = PairRequestToken::new();
+        let (_cancel_tx, cancel_rx) = async_channel::bounded(1);
+        let (result_tx, result_rx) = async_channel::bounded(1);
+        result_tx.try_send(PairAnswer::Accept).unwrap();
+        assert_eq!(
+            futures_lite::future::block_on(await_pair_answer(&token, &cancel_rx, &result_rx)),
+            PairAnswer::Accept
+        );
+    }
+
+    #[test]
+    fn agent_cancel_wins_when_handler_answers_accept_after_cancel() {
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let agent = Arc::new(Agent {
+            prompt_handler: Arc::new(Mutex::new(Some(Arc::new(move |_prompt: PairPrompt| {
+                let _ = entered_tx.send_blocking(());
+                if let Ok(receiver) = release_rx.lock() {
+                    let _ = receiver.recv();
+                }
+                PairAnswer::Accept
+            })))),
+            cancel_handler: Arc::new(Mutex::new(None)),
+            active_pair_target: Arc::new(Mutex::new(None)),
+            active_requests: Mutex::new(Vec::new()),
+        });
+        let device = OwnedObjectPath::try_from("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01").unwrap();
+        let cancel_agent = agent.clone();
+        let canceled = futures_lite::future::block_on(async move {
+            let request = agent.request_confirmation(device, 123456);
+            let cancel = async move {
+                let _ = entered_rx.recv().await;
+                cancel_agent.cancel_pending();
+                let _ = release_tx.send(());
+            };
+            let (result, ()) = futures_lite::future::zip(request, cancel).await;
+            result
+        });
+        assert!(canceled.is_err(), "取消后即使工作线程返回 Accept 也绝不得接受配对");
+    }
+
+    #[test]
+    fn clipboard_dbus_connect_register_address_query_and_unregister_budgets_are_bounded() {
+        for call in [
+            ClipboardDbusCall::Connect,
+            ClipboardDbusCall::FindAdapter,
+            ClipboardDbusCall::ManagedObjects,
+            ClipboardDbusCall::AdapterAddress,
+            ClipboardDbusCall::ProfileRegister,
+            ClipboardDbusCall::ProfileUnregister,
+            ClipboardDbusCall::InboundQuery,
+            ClipboardDbusCall::PairQuery,
+        ] {
+            assert_eq!(
+                clipboard_dbus_timeout(TransportRole::Clipboard, call),
+                Some(CLIPBOARD_PAIR_QUERY_TIMEOUT),
+                "{call:?} 必须纳入剪贴板超时预算"
+            );
+            assert_eq!(clipboard_dbus_timeout(TransportRole::Standard, call), None);
+            assert!(clipboard_dbus_deadline(TransportRole::Clipboard, call).is_some());
+            assert!(clipboard_dbus_deadline(TransportRole::Standard, call).is_none());
+        }
+        let started = Instant::now();
+        let error = clipboard_bounded_query(std::future::pending::<Result<(), BtError>>(), Duration::from_millis(40))
+            .unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Timeout);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let expired = Instant::now().checked_sub(Duration::from_millis(1)).unwrap();
+        assert_eq!(
+            bounded_query_until(std::future::pending::<Result<(), BtError>>(), expired)
+                .unwrap_err()
+                .kind(),
+            BtErrorKind::Timeout
         );
     }
 

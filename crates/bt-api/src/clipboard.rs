@@ -1,6 +1,7 @@
 //! 共享会话有独立的事件流，公开事件不携带剪贴板正文或路径。
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use bt_core::BtError;
 
@@ -84,6 +85,9 @@ fn path_contains_nul(path: &std::path::Path) -> bool {
     }
 }
 
+/// 写入取消检查：返回 true 表示已撤权或停机，提交阶段不得继续夺权或发布。
+pub type WriteCancelCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// 已在写锁外完成慢准备（规范化路径、校验、平台负载预分配）的写入尝试。
 pub trait PreparedWrite {
     /// 准备阶段规范化后的内容，用于更新观察基线、echo 与抑制状态。
@@ -95,6 +99,17 @@ pub trait PreparedWrite {
         snapshot_needed: bool,
         check: &dyn Fn(&Snapshot) -> Result<(), BtError>,
     ) -> Result<(), BtError>;
+
+    /// 带撤权/停机取消检查的提交；未覆写的平台按原提交语义执行。
+    fn commit_cancellable(
+        &mut self,
+        snapshot_needed: bool,
+        check: &dyn Fn(&Snapshot) -> Result<(), BtError>,
+        cancel: Option<&WriteCancelCheck>,
+    ) -> Result<(), BtError> {
+        let _ = cancel;
+        self.commit(snapshot_needed, check)
+    }
 }
 
 pub struct LegacyPreparedWrite<'a, C: Clipboard> {

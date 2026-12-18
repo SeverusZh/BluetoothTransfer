@@ -1,10 +1,13 @@
 //! 剪贴板：文本、图片与文件列表；Linux 上对象需要常驻以维持选区所有权。
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bt_core::BtError;
+
+/// 写入取消检查：返回 true 表示已撤权或停机，提交阶段不得继续夺权或发布。
+pub type WriteCancelCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// 序号只在同一观察线程内比较。平台没有变更通知时使用内容比较。
 #[cfg(windows)]
@@ -16,8 +19,11 @@ pub fn revision() -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 mod x11;
+
 #[cfg(target_os = "linux")]
-pub use x11::revision;
+pub fn revision() -> Option<u64> {
+    revision_for_backend(linux_desktop_backend(), x11::revision)
+}
 
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn revision() -> Option<u64> {
@@ -81,17 +87,26 @@ pub trait Clipboard: Send + Sync {
 #[derive(Debug, Default)]
 pub struct SystemClipboard;
 
-fn shared() -> Result<&'static Mutex<arboard::Clipboard>, BtError> {
-    static CLIPBOARD: OnceLock<Result<Mutex<arboard::Clipboard>, String>> = OnceLock::new();
+struct SharedClipboard {
+    clipboard: Mutex<arboard::Clipboard>,
+}
+
+fn shared() -> Result<&'static SharedClipboard, BtError> {
+    static CLIPBOARD: OnceLock<Result<SharedClipboard, String>> = OnceLock::new();
     let entry = CLIPBOARD.get_or_init(|| {
-        arboard::Clipboard::new()
-            .map(Mutex::new)
-            .map_err(|error| format!("无法访问系统剪贴板：{error}"))
+        let clipboard = arboard::Clipboard::new().map_err(|error| format!("无法访问系统剪贴板：{error}"))?;
+        Ok(SharedClipboard {
+            clipboard: Mutex::new(clipboard),
+        })
     });
     match entry {
         Ok(clipboard) => Ok(clipboard),
         Err(error) => Err(BtError::new(bt_core::BtErrorKind::Unsupported, error.clone())),
     }
+}
+
+fn shared_clipboard() -> Result<&'static Mutex<arboard::Clipboard>, BtError> {
+    Ok(&shared()?.clipboard)
 }
 
 const OCCUPIED_RETRIES: u32 = 3;
@@ -150,7 +165,7 @@ impl SystemClipboard {
         }
         #[cfg(not(windows))]
         {
-            let clipboard = shared()?;
+            let clipboard = shared_clipboard()?;
             let mut clipboard = clipboard.lock().map_err(|_| BtError::internal("剪贴板锁被投毒"))?;
             read_locked_snapshot(&mut clipboard)
         }
@@ -207,9 +222,18 @@ impl PreparedClipboardWrite {
         snapshot_needed: bool,
         check: &dyn Fn(Option<&ClipboardSnapshot>) -> Result<(), BtError>,
     ) -> Result<(), BtError> {
+        self.commit_cancellable(snapshot_needed, check, None)
+    }
+
+    pub fn commit_cancellable(
+        &mut self,
+        snapshot_needed: bool,
+        check: &dyn Fn(Option<&ClipboardSnapshot>) -> Result<(), BtError>,
+        cancel: Option<&WriteCancelCheck>,
+    ) -> Result<(), BtError> {
         let mut attempts = 0u32;
         loop {
-            match self.commit_once(snapshot_needed, check) {
+            match self.commit_once(snapshot_needed, check, cancel) {
                 Ok(()) => return Ok(()),
                 Err(error)
                     if error.kind() == bt_core::BtErrorKind::Busy
@@ -229,11 +253,12 @@ impl PreparedClipboardWrite {
         &mut self,
         snapshot_needed: bool,
         check: &dyn Fn(Option<&ClipboardSnapshot>) -> Result<(), BtError>,
+        cancel: Option<&WriteCancelCheck>,
     ) -> Result<(), BtError> {
         if self.windows.is_some() {
             let content = &self.content;
             let windows = self.windows.as_mut().expect("windows prepared payload");
-            let clipboard = shared()?;
+            let clipboard = shared_clipboard()?;
             let mut clipboard = clipboard.lock().map_err(|_| BtError::internal("剪贴板锁被投毒"))?;
             let lock = open_clipboard_locked(&windows.owner).map_err(|error| clipboard_error("写入", error))?;
             let snapshot = if snapshot_needed {
@@ -242,6 +267,9 @@ impl PreparedClipboardWrite {
                 None
             };
             check(snapshot.as_ref())?;
+            if write_cancelled(cancel) {
+                return Err(BtError::canceled("剪贴板写入已取消"));
+            }
             // 安全性：持有系统剪贴板锁且所有者窗口有效。
             let emptied = unsafe { windows_sys::Win32::System::DataExchange::EmptyClipboard() };
             if emptied == 0 {
@@ -261,7 +289,7 @@ impl PreparedClipboardWrite {
             drop(lock);
             return verify_platform(&mut clipboard, content).map_err(clipboard_verify_error);
         }
-        self.commit_arboard(snapshot_needed, check)
+        self.commit_arboard(snapshot_needed, check, cancel)
     }
 
     #[cfg(not(windows))]
@@ -269,16 +297,18 @@ impl PreparedClipboardWrite {
         &mut self,
         snapshot_needed: bool,
         check: &dyn Fn(Option<&ClipboardSnapshot>) -> Result<(), BtError>,
+        cancel: Option<&WriteCancelCheck>,
     ) -> Result<(), BtError> {
-        self.commit_arboard(snapshot_needed, check)
+        self.commit_arboard(snapshot_needed, check, cancel)
     }
 
     fn commit_arboard(
         &mut self,
         snapshot_needed: bool,
         check: &dyn Fn(Option<&ClipboardSnapshot>) -> Result<(), BtError>,
+        cancel: Option<&WriteCancelCheck>,
     ) -> Result<(), BtError> {
-        let clipboard = shared()?;
+        let clipboard = shared_clipboard()?;
         let mut clipboard = clipboard.lock().map_err(|_| BtError::internal("剪贴板锁被投毒"))?;
         let snapshot = if snapshot_needed {
             Some(read_locked_snapshot(&mut clipboard)?)
@@ -287,14 +317,32 @@ impl PreparedClipboardWrite {
         };
         #[cfg(target_os = "linux")]
         if let Some(prepared) = self.linux_files.as_mut() {
-            return commit_linux_files(snapshot.as_ref(), check, &mut clipboard, prepared);
+            return commit_linux_files(snapshot.as_ref(), check, cancel, prepared);
         }
         check(snapshot.as_ref())?;
+        if write_cancelled(cancel) {
+            return Err(BtError::canceled("剪贴板写入已取消"));
+        }
         set_platform(&mut clipboard, &self.content).map_err(|error| clipboard_error("写入", error))?;
         verify_platform(&mut clipboard, &self.content).map_err(clipboard_verify_error)
     }
 }
 
+fn write_cancelled(cancel: Option<&WriteCancelCheck>) -> bool {
+    cancel.is_some_and(|check| check())
+}
+
+#[cfg(target_os = "linux")]
+fn read_locked_snapshot(clipboard: &mut arboard::Clipboard) -> Result<ClipboardSnapshot, BtError> {
+    let targets = linux_clipboard_targets()?;
+    let mut reader = LinuxSnapshotReader {
+        backend: linux_desktop_backend(),
+        clipboard,
+    };
+    read_linux_snapshot(Ok(targets.clone()), &mut reader)
+}
+
+#[cfg(not(target_os = "linux"))]
 fn read_locked_snapshot(clipboard: &mut arboard::Clipboard) -> Result<ClipboardSnapshot, BtError> {
     use arboard::Error::ContentNotAvailable;
     match clipboard.get().file_list() {
@@ -308,65 +356,53 @@ fn read_locked_snapshot(clipboard: &mut arboard::Clipboard) -> Result<ClipboardS
         Err(ContentNotAvailable) => {}
         Err(error) => return Err(clipboard_error("读取", error)),
     }
-    #[cfg(target_os = "linux")]
-    {
-        snapshot_from_targets(linux_clipboard_targets())
+    match clipboard.get().image() {
+        Ok(_) => return Ok(ClipboardSnapshot::Other),
+        Err(ContentNotAvailable) => {}
+        Err(error) => return Err(clipboard_error("读取", error)),
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        match clipboard.get().image() {
-            Ok(_) => return Ok(ClipboardSnapshot::Other),
-            Err(ContentNotAvailable) => {}
-            Err(error) => return Err(clipboard_error("读取", error)),
-        }
-        match clipboard.get().html() {
-            Ok(_) => return Ok(ClipboardSnapshot::Other),
-            Err(ContentNotAvailable) => {}
-            Err(error) => return Err(clipboard_error("读取", error)),
-        }
-        Ok(ClipboardSnapshot::Empty)
+    match clipboard.get().html() {
+        Ok(_) => return Ok(ClipboardSnapshot::Other),
+        Err(ContentNotAvailable) => {}
+        Err(error) => return Err(clipboard_error("读取", error)),
     }
-}
-
-#[cfg(target_os = "linux")]
-fn linux_clipboard_targets() -> Result<Vec<String>, ()> {
-    match linux_desktop_backend() {
-        LinuxDesktopBackend::X11 => x11::clipboard_targets(),
-        LinuxDesktopBackend::Wayland => wl_clipboard_rs::paste::get_mime_types(
-            wl_clipboard_rs::paste::ClipboardType::Regular,
-            wl_clipboard_rs::paste::Seat::Unspecified,
-        )
-        .map(|types| types.into_iter().collect())
-        .map_err(|_| ()),
-    }
+    Ok(ClipboardSnapshot::Empty)
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-fn snapshot_from_targets(result: Result<Vec<String>, ()>) -> Result<ClipboardSnapshot, BtError> {
-    let targets = result.map_err(|_| clipboard_read_error("剪贴板读取失败"))?;
-    classify_x11_targets(&targets).map_err(|_| clipboard_read_error("剪贴板读取失败"))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinuxTargetPlan {
+    Files,
+    PlainText,
+    Other,
+    Empty,
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-fn classify_x11_targets(targets: &[String]) -> Result<ClipboardSnapshot, ()> {
-    let mut has_text_or_files = false;
+fn classify_clipboard_targets(targets: &[String]) -> LinuxTargetPlan {
+    let mut has_files = false;
+    let mut has_text = false;
     let mut has_other = false;
     for target in targets {
         if is_x11_meta_target(target) {
             continue;
         }
-        if is_x11_known_content_target(target) {
-            has_text_or_files = true;
+        if is_file_target(target) {
+            has_files = true;
+        } else if is_plain_text_target(target) {
+            has_text = true;
         } else {
             has_other = true;
         }
     }
-    if has_text_or_files {
-        Err(())
+    if has_files {
+        LinuxTargetPlan::Files
+    } else if has_text {
+        LinuxTargetPlan::PlainText
     } else if has_other {
-        Ok(ClipboardSnapshot::Other)
+        LinuxTargetPlan::Other
     } else {
-        Ok(ClipboardSnapshot::Empty)
+        LinuxTargetPlan::Empty
     }
 }
 
@@ -387,7 +423,12 @@ fn is_x11_meta_target(target: &str) -> bool {
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-fn is_x11_known_content_target(target: &str) -> bool {
+fn is_file_target(target: &str) -> bool {
+    matches!(target, "text/uri-list" | "x-special/gnome-copied-files")
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn is_plain_text_target(target: &str) -> bool {
     matches!(
         target,
         "UTF8_STRING"
@@ -397,9 +438,123 @@ fn is_x11_known_content_target(target: &str) -> bool {
             | "text/plain"
             | "text/plain;charset=utf-8"
             | "text/plain;charset=UTF-8"
-            | "text/uri-list"
-            | "x-special/gnome-copied-files"
     )
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+trait SnapshotReader {
+    fn read_files(&mut self) -> Result<Vec<PathBuf>, BtError>;
+    fn read_text(&mut self, targets: &[String]) -> Result<String, BtError>;
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxSnapshotReader<'a> {
+    backend: LinuxDesktopBackend,
+    clipboard: &'a mut arboard::Clipboard,
+}
+
+#[cfg(target_os = "linux")]
+impl SnapshotReader for LinuxSnapshotReader<'_> {
+    fn read_files(&mut self) -> Result<Vec<PathBuf>, BtError> {
+        match self.clipboard.get().file_list() {
+            Ok(paths) => Ok(paths),
+            Err(arboard::Error::ContentNotAvailable) => Err(clipboard_read_error("剪贴板文件列表不可用")),
+            Err(error) => Err(clipboard_error("读取", error)),
+        }
+    }
+
+    fn read_text(&mut self, targets: &[String]) -> Result<String, BtError> {
+        match self.backend {
+            LinuxDesktopBackend::X11 => match self.clipboard.get().text() {
+                Ok(text) => Ok(text),
+                Err(arboard::Error::ContentNotAvailable) => Err(clipboard_read_error("剪贴板文本不可用")),
+                Err(error) => Err(clipboard_error("读取", error)),
+            },
+            LinuxDesktopBackend::Wayland => read_wayland_plain_text(targets),
+        }
+    }
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn select_plain_text_mime(targets: &[String]) -> Option<&'static str> {
+    const PRIORITY: [&str; 7] = [
+        "text/plain;charset=utf-8",
+        "text/plain;charset=UTF-8",
+        "UTF8_STRING",
+        "text/plain",
+        "TEXT",
+        "STRING",
+        "COMPOUND_TEXT",
+    ];
+    PRIORITY
+        .into_iter()
+        .find(|mime| targets.iter().any(|target| target == mime))
+}
+
+#[cfg(target_os = "linux")]
+fn read_wayland_plain_text(targets: &[String]) -> Result<String, BtError> {
+    use std::io::Read;
+    let Some(mime) = select_plain_text_mime(targets) else {
+        return Err(clipboard_read_error("剪贴板缺少可读纯文本目标"));
+    };
+    let (mut pipe, _) = wl_clipboard_rs::paste::get_contents(
+        wl_clipboard_rs::paste::ClipboardType::Regular,
+        wl_clipboard_rs::paste::Seat::Unspecified,
+        wl_clipboard_rs::paste::MimeType::Specific(mime),
+    )
+    .map_err(|error| BtError::new(bt_core::BtErrorKind::Io, format!("剪贴板文本读取失败：{error}")))?;
+    let mut bytes = Vec::new();
+    pipe.read_to_end(&mut bytes)
+        .map_err(|error| BtError::new(bt_core::BtErrorKind::Io, format!("剪贴板文本读取失败：{error}")))?;
+    if mime == "STRING" {
+        return Ok(bytes.into_iter().map(char::from).collect());
+    }
+    String::from_utf8(bytes).map_err(|_| BtError::new(bt_core::BtErrorKind::Io, "剪贴板文本编码非法"))
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn read_linux_snapshot<R: SnapshotReader>(
+    targets: Result<Vec<String>, BtError>,
+    reader: &mut R,
+) -> Result<ClipboardSnapshot, BtError> {
+    let targets = targets?;
+    match classify_clipboard_targets(&targets) {
+        LinuxTargetPlan::Files => {
+            let paths = reader.read_files()?;
+            if paths.is_empty() {
+                Err(clipboard_read_error("剪贴板文件列表为空"))
+            } else {
+                Ok(ClipboardSnapshot::Paths(paths))
+            }
+        }
+        LinuxTargetPlan::PlainText => Ok(ClipboardSnapshot::Text(reader.read_text(&targets)?)),
+        LinuxTargetPlan::Other => Ok(ClipboardSnapshot::Other),
+        LinuxTargetPlan::Empty => Ok(ClipboardSnapshot::Empty),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_clipboard_targets() -> Result<Vec<String>, BtError> {
+    match linux_desktop_backend() {
+        LinuxDesktopBackend::X11 => x11::clipboard_targets().map_err(|_| clipboard_read_error("剪贴板读取失败")),
+        LinuxDesktopBackend::Wayland => map_wayland_targets(wl_clipboard_rs::paste::get_mime_types(
+            wl_clipboard_rs::paste::ClipboardType::Regular,
+            wl_clipboard_rs::paste::Seat::Unspecified,
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn map_wayland_targets(
+    result: Result<std::collections::HashSet<String>, wl_clipboard_rs::paste::Error>,
+) -> Result<Vec<String>, BtError> {
+    match result {
+        Ok(types) => Ok(types.into_iter().collect()),
+        Err(wl_clipboard_rs::paste::Error::ClipboardEmpty | wl_clipboard_rs::paste::Error::NoMimeType) => {
+            Ok(Vec::new())
+        }
+        Err(_) => Err(clipboard_read_error("剪贴板读取失败")),
+    }
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
@@ -410,28 +565,44 @@ enum LinuxDesktopBackend {
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-fn select_linux_backend(display: Option<&str>, wayland: Option<&str>) -> LinuxDesktopBackend {
-    let has_display = display.is_some_and(|value| !value.trim().is_empty());
-    let has_wayland = wayland.is_some_and(|value| !value.trim().is_empty());
-    if has_wayland || !has_display {
+fn select_linux_backend(_display: Option<&str>, wayland: Option<&str>, wayland_ready: bool) -> LinuxDesktopBackend {
+    if wayland.is_some() && wayland_ready {
         LinuxDesktopBackend::Wayland
     } else {
         LinuxDesktopBackend::X11
     }
 }
 
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn revision_for_backend(backend: LinuxDesktopBackend, x11_revision: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    match backend {
+        LinuxDesktopBackend::X11 => x11_revision(),
+        LinuxDesktopBackend::Wayland => None,
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn linux_desktop_backend() -> LinuxDesktopBackend {
+fn detect_linux_desktop_backend() -> LinuxDesktopBackend {
     let display = std::env::var_os("DISPLAY").map(|value| value.to_string_lossy().into_owned());
     let wayland = std::env::var_os("WAYLAND_DISPLAY").map(|value| value.to_string_lossy().into_owned());
-    select_linux_backend(display.as_deref(), wayland.as_deref())
+    let wayland_ready = wayland.is_some() && wl_clipboard_rs::utils::is_primary_selection_supported().is_ok();
+    select_linux_backend(display.as_deref(), wayland.as_deref(), wayland_ready)
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+fn linux_desktop_backend() -> LinuxDesktopBackend {
+    static BACKEND: OnceLock<LinuxDesktopBackend> = OnceLock::new();
+    *BACKEND.get_or_init(detect_linux_desktop_backend)
+}
+
+#[cfg(all(target_os = "linux", test))]
+fn linux_desktop_backend() -> LinuxDesktopBackend {
+    detect_linux_desktop_backend()
 }
 
 #[cfg(target_os = "linux")]
 struct PreparedLinuxFiles {
-    #[cfg_attr(not(test), allow(dead_code))]
     payload: LinuxFilePayload,
-    paths: Vec<PathBuf>,
     backend: Option<LinuxFileBackend>,
 }
 
@@ -461,41 +632,76 @@ fn prepare_linux_files(paths: &[PathBuf], backend: LinuxDesktopBackend) -> Resul
         }
         LinuxDesktopBackend::Wayland => Some(LinuxFileBackend::Wayland),
     };
-    Ok(PreparedLinuxFiles {
-        payload,
-        paths: paths.to_vec(),
-        backend,
-    })
+    Ok(PreparedLinuxFiles { payload, backend })
+}
+
+#[cfg(target_os = "linux")]
+fn wayland_file_sources(payload: &LinuxFilePayload) -> Vec<wl_clipboard_rs::copy::MimeSource> {
+    vec![
+        wl_clipboard_rs::copy::MimeSource {
+            source: wl_clipboard_rs::copy::Source::Bytes(payload.uri_list.clone().into_boxed_slice()),
+            mime_type: wl_clipboard_rs::copy::MimeType::Specific("text/uri-list".to_string()),
+        },
+        wl_clipboard_rs::copy::MimeSource {
+            source: wl_clipboard_rs::copy::Source::Bytes(payload.gnome.clone().into_boxed_slice()),
+            mime_type: wl_clipboard_rs::copy::MimeType::Specific("x-special/gnome-copied-files".to_string()),
+        },
+    ]
+}
+
+#[cfg(target_os = "linux")]
+fn wayland_copy_options() -> wl_clipboard_rs::copy::Options {
+    let mut options = wl_clipboard_rs::copy::Options::new();
+    options.clipboard(wl_clipboard_rs::copy::ClipboardType::Regular);
+    options.omit_additional_text_mime_types(true);
+    options
+}
+
+#[cfg(target_os = "linux")]
+fn commit_wayland_file_payload(payload: &LinuxFilePayload) -> Result<(), BtError> {
+    wayland_copy_options()
+        .copy_multi(wayland_file_sources(payload))
+        .map_err(|error| BtError::new(bt_core::BtErrorKind::Io, format!("剪贴板文件列表写入失败：{error}")))
 }
 
 #[cfg(target_os = "linux")]
 fn commit_linux_files(
     snapshot: Option<&ClipboardSnapshot>,
     check: &dyn Fn(Option<&ClipboardSnapshot>) -> Result<(), BtError>,
-    clipboard: &mut arboard::Clipboard,
+    cancel: Option<&WriteCancelCheck>,
     prepared: &mut PreparedLinuxFiles,
 ) -> Result<(), BtError> {
+    commit_linux_files_with(snapshot, check, cancel, prepared, commit_wayland_file_payload)
+}
+
+#[cfg(target_os = "linux")]
+fn commit_linux_files_with(
+    snapshot: Option<&ClipboardSnapshot>,
+    check: &dyn Fn(Option<&ClipboardSnapshot>) -> Result<(), BtError>,
+    cancel: Option<&WriteCancelCheck>,
+    prepared: &mut PreparedLinuxFiles,
+    wayland_publish: impl FnOnce(&LinuxFilePayload) -> Result<(), BtError>,
+) -> Result<(), BtError> {
+    if write_cancelled(cancel) {
+        prepared.discard();
+        return Err(BtError::canceled("剪贴板写入已取消"));
+    }
     check_before_publish(
         snapshot,
         check,
         prepared,
         |prepared| prepared.discard(),
         |prepared| {
-            if matches!(prepared.backend, Some(LinuxFileBackend::Wayland)) {
-                let result = clipboard
-                    .set()
-                    .file_list(&prepared.paths)
-                    .map_err(|error| clipboard_error("写入", error));
-                if result.is_ok() {
-                    prepared.backend = None;
-                }
-                return result;
+            if write_cancelled(cancel) {
+                prepared.discard();
+                return Err(BtError::canceled("剪贴板写入已取消"));
             }
             match prepared.backend.take() {
                 Some(LinuxFileBackend::X11(session)) => {
-                    session.commit(&x11::CancelToken::new(), x11::X11_COMMIT_TIMEOUT)
+                    let token = cancel.map(x11::CancelToken::from_check).unwrap_or_default();
+                    session.commit(&token, x11::X11_COMMIT_TIMEOUT)
                 }
-                Some(LinuxFileBackend::Wayland) => unreachable!(),
+                Some(LinuxFileBackend::Wayland) => wayland_publish(&prepared.payload),
                 None => Err(BtError::internal("剪贴板文件列表写入状态无效")),
             }
         },
@@ -1183,7 +1389,7 @@ impl Clipboard for SystemClipboard {
     }
 
     fn get_text(&self) -> Result<Option<String>, BtError> {
-        let clipboard = shared()?;
+        let clipboard = shared_clipboard()?;
         let mut clipboard = clipboard.lock().map_err(|_| BtError::internal("剪贴板锁被投毒"))?;
         match clipboard.get_text() {
             Ok(text) => Ok(Some(text)),
@@ -1193,7 +1399,7 @@ impl Clipboard for SystemClipboard {
     }
 
     fn get_image(&self) -> Result<Option<ClipboardImage>, BtError> {
-        let clipboard = shared()?;
+        let clipboard = shared_clipboard()?;
         let mut clipboard = clipboard.lock().map_err(|_| BtError::internal("剪贴板锁被投毒"))?;
         match clipboard.get_image() {
             Ok(image) => Ok(Some(ClipboardImage {
@@ -1207,7 +1413,7 @@ impl Clipboard for SystemClipboard {
     }
 
     fn get_paths(&self) -> Result<Vec<PathBuf>, BtError> {
-        let clipboard = shared()?;
+        let clipboard = shared_clipboard()?;
         let mut clipboard = clipboard.lock().map_err(|_| BtError::internal("剪贴板锁被投毒"))?;
         match clipboard.get().file_list() {
             Ok(paths) => Ok(paths),
@@ -1224,7 +1430,7 @@ pub fn platform_clipboard() -> Box<dyn Clipboard> {
 
 /// 在界面线程预热剪贴板，避免首次操作发生在后台线程导致 Linux 选区归属异常。
 pub fn warmup() -> Result<(), BtError> {
-    let clipboard = shared()?;
+    let clipboard = shared_clipboard()?;
     let _guard = clipboard.lock().map_err(|_| BtError::internal("剪贴板锁被投毒"))?;
     Ok(())
 }
@@ -1319,74 +1525,311 @@ mod tests {
         assert_eq!(classify_windows_format_count(-1, 0), Err(()));
     }
 
-    #[test]
-    fn x11_targets_classify_unknown_formats_and_read_failures() {
-        assert_eq!(
-            classify_x11_targets(&[]),
-            Ok(ClipboardSnapshot::Empty),
-            "无真实格式时才是 Empty"
-        );
-        assert_eq!(
-            classify_x11_targets(&["TARGETS".into(), "TIMESTAMP".into()]),
-            Ok(ClipboardSnapshot::Empty),
-            "只有元 target 时确认无内容"
-        );
-        assert!(matches!(
-            classify_x11_targets(&["TARGETS".into(), "image/png".into()]),
-            Ok(ClipboardSnapshot::Other)
-        ));
-        assert!(matches!(
-            classify_x11_targets(&["text/html".into()]),
-            Ok(ClipboardSnapshot::Other)
-        ));
-        assert!(matches!(
-            classify_x11_targets(&["application/x-custom".into()]),
-            Ok(ClipboardSnapshot::Other)
-        ));
-        assert!(matches!(
-            classify_x11_targets(&["image/png".into(), "x-kde-passwordManagerHint".into()]),
-            Ok(ClipboardSnapshot::Other)
-        ));
-        assert_eq!(
-            classify_x11_targets(&["x-kde-passwordManagerHint".into()]),
-            Ok(ClipboardSnapshot::Empty)
-        );
-        assert!(
-            classify_x11_targets(&["UTF8_STRING".into()]).is_err(),
-            "存在已知文本 target 但 arboard 未能读取时必须返回读取失败"
-        );
-        assert!(
-            classify_x11_targets(&["TARGETS".into(), "UTF8_STRING".into(), "text/html".into()]).is_err(),
-            "混合文本与 HTML 时文本读取失败不得降级为 Other"
-        );
-        assert!(
-            snapshot_from_targets(Ok(vec!["text/plain;charset=utf-8".into(), "text/html".into()])).is_err(),
-            "混合文本与富文本格式读取失败必须返回 Err"
-        );
-        assert!(snapshot_from_targets(Err(())).is_err(), "X11 查询失败必须返回 Err");
-        assert!(matches!(
-            snapshot_from_targets(Ok(vec!["TARGETS".into(), "image/png".into()])),
-            Ok(ClipboardSnapshot::Other)
-        ));
+    #[derive(Clone)]
+    struct FakeSnapshotReader {
+        files: Result<Vec<PathBuf>, BtError>,
+        text: Result<String, BtError>,
+        file_reads: std::cell::Cell<usize>,
+        text_reads: std::cell::Cell<usize>,
+    }
+
+    impl FakeSnapshotReader {
+        fn new(files: Result<Vec<PathBuf>, BtError>, text: Result<String, BtError>) -> Self {
+            Self {
+                files,
+                text,
+                file_reads: std::cell::Cell::new(0),
+                text_reads: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl SnapshotReader for FakeSnapshotReader {
+        fn read_files(&mut self) -> Result<Vec<PathBuf>, BtError> {
+            self.file_reads.set(self.file_reads.get() + 1);
+            self.files.clone()
+        }
+
+        fn read_text(&mut self, _targets: &[String]) -> Result<String, BtError> {
+            self.text_reads.set(self.text_reads.get() + 1);
+            self.text.clone()
+        }
     }
 
     #[test]
-    fn linux_desktop_backend_selection_keeps_pure_wayland_off_x11() {
-        assert_eq!(select_linux_backend(Some(":0"), None), LinuxDesktopBackend::X11);
+    fn clipboard_targets_classify_empty_other_and_read_plans() {
+        assert_eq!(classify_clipboard_targets(&[]), LinuxTargetPlan::Empty);
         assert_eq!(
-            select_linux_backend(None, Some("wayland-0")),
+            classify_clipboard_targets(&["TARGETS".into(), "TIMESTAMP".into()]),
+            LinuxTargetPlan::Empty
+        );
+        assert_eq!(
+            classify_clipboard_targets(&["x-kde-passwordManagerHint".into()]),
+            LinuxTargetPlan::Empty
+        );
+        assert_eq!(
+            classify_clipboard_targets(&["text/html".into()]),
+            LinuxTargetPlan::Other
+        );
+        assert_eq!(
+            classify_clipboard_targets(&["image/png".into(), "TARGETS".into()]),
+            LinuxTargetPlan::Other
+        );
+        assert_eq!(
+            classify_clipboard_targets(&["application/x-custom".into()]),
+            LinuxTargetPlan::Other
+        );
+        assert_eq!(
+            classify_clipboard_targets(&["UTF8_STRING".into(), "text/html".into()]),
+            LinuxTargetPlan::PlainText
+        );
+        assert_eq!(
+            classify_clipboard_targets(&["text/plain;charset=utf-8".into(), "text/html".into()]),
+            LinuxTargetPlan::PlainText
+        );
+        assert_eq!(
+            classify_clipboard_targets(&["text/uri-list".into(), "UTF8_STRING".into(), "text/html".into()]),
+            LinuxTargetPlan::Files,
+            "文件 target 优先于文本与富文本"
+        );
+    }
+
+    #[test]
+    fn linux_snapshot_mixed_formats_never_downgrade_or_treat_html_as_text() {
+        let targets = Ok(vec![
+            "TARGETS".into(),
+            "text/uri-list".into(),
+            "text/plain;charset=utf-8".into(),
+            "text/html".into(),
+        ]);
+        let mut reader = FakeSnapshotReader::new(Err(clipboard_read_error("文件列表读取超时")), Ok("旧文本".into()));
+        assert!(read_linux_snapshot(targets, &mut reader).is_err());
+        assert_eq!(reader.file_reads.get(), 1);
+        assert_eq!(reader.text_reads.get(), 0, "文件 target 读取失败不得降级读纯文本");
+
+        let targets = Ok(vec!["text/plain;charset=utf-8".into(), "text/html".into()]);
+        let mut reader = FakeSnapshotReader::new(
+            Ok(vec![PathBuf::from("/tmp/a")]),
+            Err(clipboard_read_error("文本读取超时")),
+        );
+        assert!(read_linux_snapshot(targets, &mut reader).is_err());
+        assert_eq!(reader.text_reads.get(), 1);
+
+        let targets = Ok(vec!["text/html".into()]);
+        let mut reader = FakeSnapshotReader::new(Ok(vec![]), Err(clipboard_read_error("不应读取")));
+        assert!(matches!(
+            read_linux_snapshot(targets, &mut reader).unwrap(),
+            ClipboardSnapshot::Other
+        ));
+        assert_eq!(reader.file_reads.get(), 0);
+        assert_eq!(reader.text_reads.get(), 0, "仅 HTML 不得当作纯文本外发");
+
+        let targets = Ok(vec!["image/png".into(), "application/x-custom".into()]);
+        let mut reader = FakeSnapshotReader::new(Ok(vec![]), Ok("不应读取".into()));
+        assert!(matches!(
+            read_linux_snapshot(targets, &mut reader).unwrap(),
+            ClipboardSnapshot::Other
+        ));
+
+        let mut reader = FakeSnapshotReader::new(Ok(vec![]), Ok("不应读取".into()));
+        assert!(matches!(
+            read_linux_snapshot(Ok(vec!["TARGETS".into()]), &mut reader).unwrap(),
+            ClipboardSnapshot::Empty
+        ));
+        assert_eq!(reader.file_reads.get(), 0);
+        assert_eq!(reader.text_reads.get(), 0);
+
+        let mut reader = FakeSnapshotReader::new(Ok(vec![]), Ok("不应读取".into()));
+        assert!(read_linux_snapshot(Err(clipboard_read_error("查询失败")), &mut reader).is_err());
+        assert_eq!(reader.file_reads.get(), 0);
+        assert_eq!(reader.text_reads.get(), 0);
+    }
+
+    #[test]
+    fn plain_text_mime_selection_never_picks_html_or_rich_formats() {
+        assert_eq!(
+            select_plain_text_mime(&["text/html".into(), "text/plain".into()]),
+            Some("text/plain")
+        );
+        assert_eq!(
+            select_plain_text_mime(&[
+                "text/html".into(),
+                "text/plain;charset=utf-8".into(),
+                "UTF8_STRING".into()
+            ]),
+            Some("text/plain;charset=utf-8")
+        );
+        assert_eq!(select_plain_text_mime(&["text/html".into()]), None);
+        assert_eq!(select_plain_text_mime(&["image/png".into()]), None);
+        assert_eq!(select_plain_text_mime(&["application/x-custom".into()]), None);
+    }
+
+    #[test]
+    fn linux_snapshot_reads_files_and_plain_text_when_targets_exist() {
+        let targets = Ok(vec!["text/uri-list".into(), "text/plain".into()]);
+        let mut reader = FakeSnapshotReader::new(
+            Ok(vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]),
+            Ok("不应读取文本".into()),
+        );
+        assert_eq!(
+            read_linux_snapshot(targets, &mut reader).unwrap(),
+            ClipboardSnapshot::Paths(vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")])
+        );
+        assert_eq!(reader.file_reads.get(), 1);
+        assert_eq!(reader.text_reads.get(), 0);
+
+        let targets = Ok(vec!["text/plain;charset=utf-8".into(), "text/html".into()]);
+        let mut reader = FakeSnapshotReader::new(Ok(vec![]), Ok("纯文本".into()));
+        assert_eq!(
+            read_linux_snapshot(targets, &mut reader).unwrap(),
+            ClipboardSnapshot::Text("纯文本".into())
+        );
+        assert_eq!(reader.file_reads.get(), 0);
+        assert_eq!(reader.text_reads.get(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_empty_and_target_errors_map_to_empty_only_for_no_data() {
+        let mut empty = std::collections::HashSet::new();
+        assert_eq!(map_wayland_targets(Ok(empty.clone())).unwrap(), Vec::<String>::new());
+        let empty_targets = map_wayland_targets(Err(wl_clipboard_rs::paste::Error::ClipboardEmpty)).unwrap();
+        assert_eq!(
+            empty_targets,
+            Vec::<String>::new(),
+            "Wayland 空剪贴板必须是 Empty 而不是 Err"
+        );
+        let mut reader = FakeSnapshotReader::new(Ok(vec![]), Err(clipboard_read_error("不应读取")));
+        assert!(matches!(
+            read_linux_snapshot(Ok(empty_targets), &mut reader).unwrap(),
+            ClipboardSnapshot::Empty
+        ));
+        assert_eq!(reader.file_reads.get(), 0);
+        assert_eq!(reader.text_reads.get(), 0);
+        assert_eq!(
+            map_wayland_targets(Err(wl_clipboard_rs::paste::Error::NoMimeType)).unwrap(),
+            Vec::<String>::new()
+        );
+        empty.insert("text/plain".into());
+        assert_eq!(map_wayland_targets(Ok(empty)).unwrap(), vec!["text/plain".to_string()]);
+        assert!(map_wayland_targets(Err(wl_clipboard_rs::paste::Error::SeatNotFound)).is_err());
+        assert!(map_wayland_targets(Err(wl_clipboard_rs::paste::Error::NoSeats)).is_err());
+        assert!(map_wayland_targets(Err(wl_clipboard_rs::paste::Error::MissingProtocol {
+            name: "zwlr_data_control_manager_v1",
+            version: 1,
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn linux_desktop_backend_matches_arboard_preference_and_revision_gating() {
+        assert_eq!(
+            select_linux_backend(Some(":0"), None, true),
+            LinuxDesktopBackend::X11,
+            "未设置 WAYLAND_DISPLAY 时 arboard 走 X11"
+        );
+        assert_eq!(
+            select_linux_backend(None, Some("wayland-0"), true),
             LinuxDesktopBackend::Wayland
         );
         assert_eq!(
-            select_linux_backend(Some(""), Some("wayland-0")),
-            LinuxDesktopBackend::Wayland
-        );
-        assert_eq!(select_linux_backend(None, None), LinuxDesktopBackend::Wayland);
-        assert_eq!(
-            select_linux_backend(Some(":0"), Some("wayland-0")),
+            select_linux_backend(Some(":0"), Some("wayland-0"), true),
             LinuxDesktopBackend::Wayland,
-            "当前会话已有 Wayland 显示时不得强制走 X11"
+            "双显示时与 arboard 一致优先 Wayland"
         );
+        assert_eq!(
+            select_linux_backend(Some(":0"), Some("wayland-0"), false),
+            LinuxDesktopBackend::X11,
+            "Wayland 初始化探测失败时 arboard 回落 X11"
+        );
+        assert_eq!(select_linux_backend(None, None, false), LinuxDesktopBackend::X11);
+        assert_eq!(
+            revision_for_backend(LinuxDesktopBackend::Wayland, || Some(42)),
+            None,
+            "Wayland 后端不得混用 X11 序号"
+        );
+        assert_eq!(revision_for_backend(LinuxDesktopBackend::X11, || Some(42)), Some(42));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_file_commit_uses_preencoded_bytes_after_check() {
+        let payload = encode_linux_file_payload(&[PathBuf::from("/tmp/空 格/a.txt"), PathBuf::from("/tmp/b.txt")]);
+        let sources = wayland_file_sources(&payload);
+        assert_eq!(sources.len(), 2);
+        for (source, expected, expected_mime) in [
+            (&sources[0], &payload.uri_list, "text/uri-list"),
+            (&sources[1], &payload.gnome, "x-special/gnome-copied-files"),
+        ] {
+            assert_eq!(
+                source.mime_type,
+                wl_clipboard_rs::copy::MimeType::Specific(expected_mime.to_string())
+            );
+            match &source.source {
+                wl_clipboard_rs::copy::Source::Bytes(bytes) => assert_eq!(&**bytes, expected.as_slice()),
+                _ => panic!("Wayland 提交必须直接使用预编码字节"),
+            }
+        }
+
+        let order = std::cell::RefCell::new(Vec::new());
+        let published = std::cell::RefCell::new(None);
+        let mut prepared = PreparedLinuxFiles {
+            payload: payload.clone(),
+            backend: Some(LinuxFileBackend::Wayland),
+        };
+        commit_linux_files_with(
+            Some(&ClipboardSnapshot::Empty),
+            &|_| {
+                order.borrow_mut().push("check");
+                Ok(())
+            },
+            None,
+            &mut prepared,
+            |payload| {
+                order.borrow_mut().push("publish");
+                *published.borrow_mut() = Some(payload.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(*order.borrow(), vec!["check", "publish"]);
+        assert_eq!(published.borrow().as_ref(), Some(&payload));
+        assert_eq!(
+            String::from_utf8(published.borrow().as_ref().unwrap().uri_list.clone())
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_file_commit_cancel_blocks_publish() {
+        let payload = encode_linux_file_payload(&[PathBuf::from("/tmp/a.txt")]);
+        let mut prepared = PreparedLinuxFiles {
+            payload,
+            backend: Some(LinuxFileBackend::Wayland),
+        };
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let cancel = {
+            let armed = armed.clone();
+            Arc::new(move || armed.load(std::sync::atomic::Ordering::SeqCst)) as WriteCancelCheck
+        };
+        let called = std::cell::Cell::new(false);
+        let error = commit_linux_files_with(
+            Some(&ClipboardSnapshot::Empty),
+            &|_| Ok(()),
+            Some(&cancel),
+            &mut prepared,
+            |_| {
+                called.set(true);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), bt_core::BtErrorKind::Canceled);
+        assert!(!called.get(), "取消后不得发布 Wayland 预编码载荷");
     }
 
     #[test]

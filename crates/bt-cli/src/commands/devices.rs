@@ -204,7 +204,13 @@ fn pair_with_io(
                     let request = pending.request;
                     let pin_prompt = pending.pin_prompt;
                     pending_input = None;
-                    let reply = parse_prompt_reply(&line, pin_prompt)?;
+                    let reply = match parse_prompt_reply(&line, pin_prompt) {
+                        Ok(reply) => reply,
+                        Err(error) => {
+                            let _ = ctx.backend.answer_prompt(request, false);
+                            return Err(error);
+                        }
+                    };
                     match reply {
                         PairReply::Accept => ctx
                             .backend
@@ -805,6 +811,54 @@ mod tests {
             started.elapsed() < Duration::from_millis(500),
             "超时必须立即结束等待，不能被输入读取卡死"
         );
+    }
+
+    #[test]
+    fn overlong_pin_input_rejects_pending_and_returns_usage_error() {
+        let (_root, mock, ctx) = cli_context();
+        mock.set_pair_prompt(PinPromptKind::Pin);
+        let args = PairArgs {
+            address: "AA:BB:CC:00:00:01".to_string(),
+            pin: None,
+        };
+        let (tx, input) = scripted_input();
+        tx.send("12345678901234567\n".into()).unwrap();
+        let error = pair_with_io(&ctx, &args, true, input, Duration::from_secs(2)).unwrap_err();
+        assert_eq!(error.exit_code(), EXIT_USAGE);
+        assert!(error.message().contains("最多 16"));
+        let calls = mock.take_calls();
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.method() == "answer_prompt" && call.detail().contains("accept=false")),
+            "超长 PIN 校验失败必须显式拒绝挂起请求"
+        );
+        assert!(mock.cancel_pair_prompt().is_none(), "拒绝后不得残留悬挂配对请求");
+    }
+
+    #[test]
+    fn noninteractive_and_pin_paths_do_not_start_input_reader() {
+        let (_root, mock, ctx) = cli_context();
+        mock.set_pair_prompt(PinPromptKind::Confirm);
+        let args = PairArgs {
+            address: "AA:BB:CC:00:00:01".to_string(),
+            pin: None,
+        };
+        let (_tx, input) = scripted_input();
+        let error = pair_with_io(&ctx, &args, false, input.clone(), Duration::from_secs(2)).unwrap_err();
+        assert_eq!(error.exit_code(), EXIT_USAGE);
+        assert!(!input.is_started(), "非交互拒绝不得启动 stdin 读取线程");
+
+        let (_root2, mock2, ctx2) = cli_context();
+        mock2.set_pair_prompt(PinPromptKind::Pin);
+        let args2 = PairArgs {
+            address: "AA:BB:CC:00:00:01".to_string(),
+            pin: Some("1234".to_string()),
+        };
+        let (_tx2, input2) = scripted_input();
+        let code = pair_with_io(&ctx2, &args2, false, input2.clone(), Duration::from_secs(2)).unwrap();
+        assert_eq!(code, 0);
+        assert!(!input2.is_started(), "使用 --pin 的即时路径不得启动 stdin 读取线程");
     }
 
     #[test]

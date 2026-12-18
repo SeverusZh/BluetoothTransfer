@@ -4,7 +4,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use bt_api::clipboard::{Clipboard, Content, ShareEvent, Snapshot};
+use bt_api::clipboard::{Clipboard, Content, ShareEvent, Snapshot, WriteCancelCheck};
 use bt_core::{BtError, BtErrorKind, DeviceId};
 use bt_engine::clipboard::Transfer;
 use bt_transport::{BluetoothTransport, TransportStream};
@@ -913,11 +913,22 @@ impl Watch {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn apply(
         &mut self,
         item: Content,
         authorize: &dyn Fn() -> Result<(), BtError>,
         authorize_fast: &dyn Fn() -> Result<(), BtError>,
+    ) -> Result<(), BtError> {
+        self.apply_cancellable(item, authorize, authorize_fast, None)
+    }
+
+    fn apply_cancellable(
+        &mut self,
+        item: Content,
+        authorize: &dyn Fn() -> Result<(), BtError>,
+        authorize_fast: &dyn Fn() -> Result<(), BtError>,
+        cancel: Option<&WriteCancelCheck>,
     ) -> Result<(), BtError> {
         item.validate_write()?;
         authorize()?;
@@ -928,22 +939,26 @@ impl Watch {
         let snapshot_needed = revision.is_none();
         let mut attempts = 0u32;
         loop {
-            let result = prepared.commit(snapshot_needed, &|snapshot| {
-                match revision {
-                    Some(revision) => {
-                        if self.clipboard.revision() != Some(revision) {
-                            return Err(BtError::busy("剪贴板已更新"));
+            let result = prepared.commit_cancellable(
+                snapshot_needed,
+                &|snapshot| {
+                    match revision {
+                        Some(revision) => {
+                            if self.clipboard.revision() != Some(revision) {
+                                return Err(BtError::busy("剪贴板已更新"));
+                            }
+                        }
+                        None => {
+                            if !snapshot_matches(self.baseline_snapshot.as_ref(), snapshot) {
+                                return Err(BtError::busy("剪贴板已更新"));
+                            }
                         }
                     }
-                    None => {
-                        if !snapshot_matches(self.baseline_snapshot.as_ref(), snapshot) {
-                            return Err(BtError::busy("剪贴板已更新"));
-                        }
-                    }
-                }
-                authorize_fast()?;
-                Ok(())
-            });
+                    authorize_fast()?;
+                    Ok(())
+                },
+                cancel,
+            );
             match result {
                 Ok(()) => break,
                 Err(error)
@@ -1137,7 +1152,9 @@ fn apply_with_auth(watch: &mut Option<Watch>, content: Content, auth: &SessionAu
     let watch = watch.as_mut().ok_or_else(|| BtError::internal("剪贴板观察未初始化"))?;
     let authorize = || auth.force(PAIR_UNKNOWN_DEADLINE).map_err(AuthFailure::into_bt_error);
     let authorize_fast = || auth.fast_authorized().map_err(AuthFailure::into_bt_error);
-    watch.apply(content, &authorize, &authorize_fast)
+    let cancel_auth = auth.clone();
+    let cancel: WriteCancelCheck = Arc::new(move || cancel_auth.fast_authorized().is_err());
+    watch.apply_cancellable(content, &authorize, &authorize_fast, Some(&cancel))
 }
 
 struct InterruptRegistration {
@@ -1755,6 +1772,207 @@ mod tests {
         assert_eq!(watch.next().unwrap(), None);
         *board.snapshot.lock().unwrap() = Ok(Snapshot::Text("新内容".into()));
         assert_eq!(watch.next().unwrap(), Some(Content::Text("新内容".into())));
+    }
+
+    struct EmptySnapshotBoard {
+        snapshot: Mutex<Snapshot>,
+        writes: Mutex<Vec<Content>>,
+    }
+
+    impl EmptySnapshotBoard {
+        fn new(snapshot: Snapshot) -> Self {
+            Self {
+                snapshot: Mutex::new(snapshot),
+                writes: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Clipboard for EmptySnapshotBoard {
+        fn read(&self) -> Result<Option<Content>, BtError> {
+            Ok(content_from_snapshot(&self.snapshot.lock().unwrap()))
+        }
+
+        fn snapshot(&self) -> Result<Snapshot, BtError> {
+            Ok(self.snapshot.lock().unwrap().clone())
+        }
+
+        fn write(&self, content: Content) -> Result<(), BtError> {
+            *self.snapshot.lock().unwrap() = Snapshot::from_content(Some(&content));
+            self.writes.lock().unwrap().push(content);
+            Ok(())
+        }
+
+        fn prepare_write(&self, content: Content) -> Result<Box<dyn bt_api::clipboard::PreparedWrite + '_>, BtError> {
+            Ok(bt_api::clipboard::legacy_prepared(self, content))
+        }
+    }
+
+    #[test]
+    fn wayland_empty_snapshot_establishes_baseline_accepts_remote_and_sends_first_local_copy() {
+        let board = Arc::new(EmptySnapshotBoard::new(Snapshot::Empty));
+        let mut watch = Watch::baseline(board.clone()).unwrap();
+        assert_eq!(watch.baseline_snapshot, Some(Snapshot::Empty));
+        assert_eq!(watch.next().unwrap(), None, "空基线不得产生 Offer");
+        watch
+            .apply(Content::Text("远端内容".into()), &|| Ok(()), &|| Ok(()))
+            .unwrap();
+        assert_eq!(board.writes.lock().unwrap().len(), 1);
+        assert_eq!(*board.snapshot.lock().unwrap(), Snapshot::Text("远端内容".into()));
+        assert_eq!(watch.next().unwrap(), None, "远端写回不得反向 Offer");
+        *board.snapshot.lock().unwrap() = Snapshot::Text("首次本地复制".into());
+        assert_eq!(
+            watch.next().unwrap(),
+            Some(Content::Text("首次本地复制".into())),
+            "空基线建立后首次本地复制必须正常发送"
+        );
+    }
+
+    struct CancelProbeBoard {
+        snapshot: Mutex<Snapshot>,
+        writes: AtomicUsize,
+        cancelled: AtomicBool,
+        trigger: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl CancelProbeBoard {
+        fn new(snapshot: Snapshot) -> Self {
+            Self {
+                snapshot: Mutex::new(snapshot),
+                writes: AtomicUsize::new(0),
+                cancelled: AtomicBool::new(false),
+                trigger: Mutex::new(None),
+            }
+        }
+    }
+
+    impl Clipboard for CancelProbeBoard {
+        fn read(&self) -> Result<Option<Content>, BtError> {
+            Ok(content_from_snapshot(&self.snapshot.lock().unwrap()))
+        }
+
+        fn snapshot(&self) -> Result<Snapshot, BtError> {
+            Ok(self.snapshot.lock().unwrap().clone())
+        }
+
+        fn write(&self, _content: Content) -> Result<(), BtError> {
+            unreachable!("取消探针由准备对象提交")
+        }
+
+        fn prepare_write(&self, content: Content) -> Result<Box<dyn bt_api::clipboard::PreparedWrite + '_>, BtError> {
+            Ok(Box::new(CancelProbeWrite { board: self, content }))
+        }
+    }
+
+    struct CancelProbeWrite<'a> {
+        board: &'a CancelProbeBoard,
+        content: Content,
+    }
+
+    impl bt_api::clipboard::PreparedWrite for CancelProbeWrite<'_> {
+        fn content(&self) -> Result<Content, BtError> {
+            Ok(self.content.clone())
+        }
+
+        fn commit(
+            &mut self,
+            snapshot_needed: bool,
+            check: &dyn Fn(&Snapshot) -> Result<(), BtError>,
+        ) -> Result<(), BtError> {
+            self.commit_cancellable(snapshot_needed, check, None)
+        }
+
+        fn commit_cancellable(
+            &mut self,
+            snapshot_needed: bool,
+            check: &dyn Fn(&Snapshot) -> Result<(), BtError>,
+            cancel: Option<&WriteCancelCheck>,
+        ) -> Result<(), BtError> {
+            let snapshot = if snapshot_needed {
+                self.board.snapshot()?
+            } else {
+                Snapshot::Empty
+            };
+            check(&snapshot)?;
+            if let Some(trigger) = self.board.trigger.lock().unwrap().take() {
+                trigger();
+            }
+            if cancel.is_some_and(|cancelled| cancelled()) {
+                self.board.cancelled.store(true, Ordering::SeqCst);
+                return Err(BtError::canceled("修剪剪贴板写入已取消"));
+            }
+            *self.board.snapshot.lock().unwrap() = Snapshot::from_content(Some(&self.content));
+            self.board.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn session_stop_and_revocation_cancel_write_at_takeover_point() {
+        let peer = DeviceId::from_bytes([2; 6]);
+        let transport = bt_transport::mock::MockTransport::new(vec![bt_transport::DiscoveredDevice {
+            id: peer,
+            name: "peer".into(),
+            rssi: None,
+            paired: true,
+            connected: true,
+            channels: vec![],
+        }]);
+        let active = Arc::new(AtomicBool::new(true));
+        std::thread::scope(|scope| {
+            let monitor = PairMonitor::spawn(
+                scope,
+                &transport,
+                peer,
+                active.clone(),
+                None,
+                Arc::new(Mutex::new(None)),
+            );
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while monitor.current() != PairState::Paired {
+                assert!(Instant::now() < deadline, "初始配对状态应变为已配对");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+
+            let auth = SessionAuth::new(active.clone(), monitor.clone());
+            let board = Arc::new(CancelProbeBoard::new(Snapshot::Text("旧内容".into())));
+            let active_trigger = active.clone();
+            *board.trigger.lock().unwrap() = Some(Box::new(move || active_trigger.store(false, Ordering::Release)));
+            let watch = Watch::baseline(board.clone()).unwrap();
+            let mut watch = Some(watch);
+            let error = apply_with_auth(&mut watch, Content::Text("远端".into()), &auth).unwrap_err();
+            assert_eq!(error.kind(), BtErrorKind::Canceled);
+            assert!(board.cancelled.load(Ordering::SeqCst), "停机信号必须触发取消检查");
+            assert_eq!(board.writes.load(Ordering::SeqCst), 0, "停机后绝不得发布剪贴板内容");
+
+            let active = Arc::new(AtomicBool::new(true));
+            let monitor = PairMonitor::spawn(
+                scope,
+                &transport,
+                peer,
+                active.clone(),
+                None,
+                Arc::new(Mutex::new(None)),
+            );
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while monitor.current() != PairState::Paired {
+                assert!(Instant::now() < deadline, "第二个配对监控应变为已配对");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let auth = SessionAuth::new(active.clone(), monitor.clone());
+            let board = Arc::new(CancelProbeBoard::new(Snapshot::Text("旧内容".into())));
+            let revoke_auth = auth.clone();
+            *board.trigger.lock().unwrap() = Some(Box::new(move || revoke_auth.set_failure(AuthFailure::Unpaired)));
+            let watch = Watch::baseline(board.clone()).unwrap();
+            let mut watch = Some(watch);
+            let error = apply_with_auth(&mut watch, Content::Text("远端".into()), &auth).unwrap_err();
+            assert_eq!(error.kind(), BtErrorKind::Canceled);
+            assert!(board.cancelled.load(Ordering::SeqCst), "撤权信号必须触发取消检查");
+            assert_eq!(board.writes.load(Ordering::SeqCst), 0, "撤权后绝不得发布剪贴板内容");
+
+            monitor.stop();
+            active.store(false, Ordering::Release);
+        });
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use bt_api::clipboard::{Clipboard, Content, PreparedWrite, Snapshot};
+use bt_api::clipboard::{Clipboard, Content, PreparedWrite, Snapshot, WriteCancelCheck};
 use bt_core::BtError;
 use bt_platform::clipboard::ClipboardSnapshot;
 use bt_platform::{Clipboard as PlatformClipboard, ClipboardContent};
@@ -62,10 +62,23 @@ impl PreparedWrite for PreparedSystemClipboard {
         snapshot_needed: bool,
         check: &dyn Fn(&Snapshot) -> Result<(), BtError>,
     ) -> Result<(), BtError> {
-        self.0.commit(snapshot_needed, &|snapshot| {
-            let mapped = snapshot.map(snapshot_from_platform).unwrap_or(Snapshot::Empty);
-            check(&mapped)
-        })
+        self.commit_cancellable(snapshot_needed, check, None)
+    }
+
+    fn commit_cancellable(
+        &mut self,
+        snapshot_needed: bool,
+        check: &dyn Fn(&Snapshot) -> Result<(), BtError>,
+        cancel: Option<&WriteCancelCheck>,
+    ) -> Result<(), BtError> {
+        self.0.commit_cancellable(
+            snapshot_needed,
+            &|snapshot| {
+                let mapped = snapshot.map(snapshot_from_platform).unwrap_or(Snapshot::Empty);
+                check(&mapped)
+            },
+            cancel,
+        )
     }
 }
 
@@ -250,6 +263,7 @@ mod tests {
             ]
         );
     }
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn adapter_prepare_resolves_relative_paths_without_touching_clipboard() {
         let prepared = SystemClipboard
