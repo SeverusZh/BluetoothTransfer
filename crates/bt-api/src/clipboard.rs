@@ -20,12 +20,27 @@ impl std::fmt::Debug for Content {
 }
 
 /// 剪贴板当前内容快照；无序号平台在写入锁内重读后与基线比对。
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// `Other` 表示存在图片、富文本、未识别格式或读取失败，不确定即拒写，
+/// 因此它不与任何快照相等（包括另一个 `Other`）。
+#[derive(Clone, Debug)]
 pub enum Snapshot {
     Empty,
     Text(String),
     Files(Vec<PathBuf>),
     Other,
+}
+
+impl PartialEq for Snapshot {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Empty, Self::Empty) => true,
+            (Self::Text(left), Self::Text(right)) => left == right,
+            (Self::Files(left), Self::Files(right)) => left == right,
+            (Self::Other, _) | (_, Self::Other) => false,
+            _ => false,
+        }
+    }
 }
 
 impl Snapshot {
@@ -38,6 +53,75 @@ impl Snapshot {
     }
 }
 
+impl Content {
+    /// 写回前校验：拒绝内嵌 NUL，避免 Win32 截断后把前缀当作新内容回传。
+    pub fn validate_write(&self) -> Result<(), BtError> {
+        match self {
+            Self::Text(text) if text.contains('\0') => Err(BtError::invalid("文本包含 NUL 字符")),
+            Self::Files(paths) if paths.is_empty() => Err(BtError::invalid("待复制文件列表为空")),
+            Self::Files(paths) if paths.iter().any(|path| path_contains_nul(path)) => {
+                Err(BtError::invalid("文件路径包含 NUL 字符"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn path_contains_nul(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().contains(&0)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str().encode_wide().any(|unit| unit == 0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        path.to_string_lossy().contains('\0')
+    }
+}
+
+/// 已在写锁外完成慢准备（规范化路径、校验、平台负载预分配）的写入尝试。
+pub trait PreparedWrite {
+    /// 准备阶段规范化后的内容，用于更新观察基线、echo 与抑制状态。
+    fn content(&self) -> Result<Content, BtError>;
+
+    /// 在平台写锁内完成最终本机变更核对、快路径授权和提交；不得再执行慢准备。
+    fn commit(
+        &mut self,
+        snapshot_needed: bool,
+        check: &dyn Fn(&Snapshot) -> Result<(), BtError>,
+    ) -> Result<(), BtError>;
+}
+
+pub struct LegacyPreparedWrite<'a, C: Clipboard> {
+    clipboard: &'a C,
+    content: Content,
+}
+
+impl<C: Clipboard> PreparedWrite for LegacyPreparedWrite<'_, C> {
+    fn content(&self) -> Result<Content, BtError> {
+        Ok(self.content.clone())
+    }
+
+    fn commit(
+        &mut self,
+        snapshot_needed: bool,
+        check: &dyn Fn(&Snapshot) -> Result<(), BtError>,
+    ) -> Result<(), BtError> {
+        self.clipboard
+            .write_checked_with_snapshot(self.content.clone(), snapshot_needed, check)
+    }
+}
+
+/// 为不覆写 `prepare_write` 的测试/内存实现构造旧协议写入包装。
+pub fn legacy_prepared<C: Clipboard>(clipboard: &C, content: Content) -> Box<dyn PreparedWrite + '_> {
+    Box::new(LegacyPreparedWrite { clipboard, content })
+}
+
 pub trait Clipboard: Send + Sync {
     /// 在同一观察线程中标识复制操作，允许识别再次复制的相同内容。
     fn revision(&self) -> Option<u64> {
@@ -45,7 +129,16 @@ pub trait Clipboard: Send + Sync {
     }
 
     fn read(&self) -> Result<Option<Content>, BtError>;
+
+    /// 严格读取当前剪贴板快照；存在图片/其他格式或读取失败时返回 `Snapshot::Other`。
+    fn snapshot(&self) -> Result<Snapshot, BtError> {
+        Ok(Snapshot::from_content(self.read()?.as_ref()))
+    }
+
     fn write(&self, content: Content) -> Result<(), BtError>;
+
+    /// 在写锁外完成慢准备，返回可在平台锁内提交的写入对象。
+    fn prepare_write(&self, content: Content) -> Result<Box<dyn PreparedWrite + '_>, BtError>;
 
     /// 适配器应在取得剪贴板访问权后、实际写入前调用检查函数。
     fn write_checked(&self, content: Content, check: &dyn Fn() -> Result<(), BtError>) -> Result<(), BtError> {
@@ -61,7 +154,7 @@ pub trait Clipboard: Send + Sync {
         check: &dyn Fn(&Snapshot) -> Result<(), BtError>,
     ) -> Result<(), BtError> {
         let snapshot = if snapshot_needed {
-            Snapshot::from_content(self.read()?.as_ref())
+            self.snapshot()?
         } else {
             Snapshot::Empty
         };

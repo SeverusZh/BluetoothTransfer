@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use bt_api::{
     AskId, Backend, ConfigPatch, CopyItem, CopyKind, CopyPlan, Device, Event, EventBus, ExportFormat, ExportSummary,
-    JobId, JobSnapshot, JobState, LogLevel, MigrateOptions, MigrateReport, PinPromptKind, PinRequest, PinRequestId,
-    ReceiveAsk, ReceiveOptions, ReceiveSession, RecordQuery, ScanOptions, SelftestReport, SendItem, Stats,
+    JobId, JobSnapshot, JobState, LogLevel, MigrateOptions, MigrateReport, PairOperationId, PinPromptKind, PinRequest,
+    PinRequestId, ReceiveAsk, ReceiveOptions, ReceiveSession, RecordQuery, ScanOptions, SelftestReport, SendItem,
+    Stats,
 };
 use bt_core::{
     parse_transfer_id, BtError, Channel, Config, DeviceId, Direction, Record, RecordKind, RecordStatus,
@@ -24,12 +25,15 @@ use bt_store::{
     export_records, load_config, read_legacy_journal, save_config, DeviceRecord, MigrateTarget, Store,
     LEGACY_JOURNAL_FILE,
 };
-use bt_transport::{BluetoothTransport, PairAnswer, PairPrompt, PairPromptKind, PromptHandler};
+use bt_transport::{BluetoothTransport, PairAnswer, PairPrompt, PairPromptKind, PromptCancelHandler, PromptHandler};
 use crossbeam_channel::Receiver;
 
 use crate::paths::AppPaths;
 
+#[cfg(not(test))]
 const PAIR_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg(test)]
+const PAIR_PROMPT_TIMEOUT: Duration = Duration::from_millis(100);
 const SCAN_POLL: Duration = Duration::from_millis(250);
 
 struct ScanState {
@@ -42,6 +46,7 @@ enum PromptReply {
     Accept,
     Reject,
     Pin(String),
+    Canceled,
 }
 
 struct PendingPrompt {
@@ -54,6 +59,8 @@ struct PendingPrompt {
 struct PromptState {
     next: AtomicU64,
     pending: Mutex<Option<PendingPrompt>>,
+    next_pair_operation: AtomicU64,
+    active_pair: Mutex<Option<(PairOperationId, DeviceId)>>,
 }
 
 pub struct RealBackend {
@@ -244,7 +251,14 @@ impl Inner {
             Some(inner) => inner.handle_pair_prompt(prompt),
             None => PairAnswer::Reject,
         });
+        let weak_cancel = Arc::downgrade(&self);
+        let cancel: PromptCancelHandler = Arc::new(move || {
+            if let Some(inner) = weak_cancel.upgrade() {
+                inner.handle_prompt_cancel();
+            }
+        });
         transport.set_prompt_handler(Some(handler));
+        transport.set_prompt_cancel_handler(Some(cancel));
     }
 
     fn handle_pair_prompt(&self, prompt: PairPrompt) -> PairAnswer {
@@ -255,6 +269,14 @@ impl Inner {
             PairPromptKind::Confirm => PinPromptKind::Confirm,
             PairPromptKind::Passkey(passkey) => PinPromptKind::Passkey(passkey),
         };
+        let operation = self
+            .prompt
+            .active_pair
+            .lock()
+            .ok()
+            .and_then(|active| *active)
+            .filter(|(_, target)| *target == prompt.device)
+            .map(|(operation, _)| operation);
         let request = PinRequest {
             id: PinRequestId(id),
             device: prompt.device,
@@ -270,20 +292,43 @@ impl Inner {
             }
             *pending = Some(PendingPrompt { id, kind, sender });
         }
-        self.bus.emit(Event::PairPrompt { request, device, kind });
-        let reply = receiver
-            .recv_timeout(PAIR_PROMPT_TIMEOUT)
-            .unwrap_or(PromptReply::Reject);
-        if let Ok(mut pending) = self.prompt.pending.lock() {
-            if pending.as_ref().is_some_and(|pending| pending.id == id) {
+        self.bus.emit(Event::PairPrompt {
+            request,
+            device,
+            kind,
+            operation,
+        });
+        let reply = receiver.recv_timeout(PAIR_PROMPT_TIMEOUT);
+        let timed_out = matches!(reply, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+        let removed_pending = match self.prompt.pending.lock() {
+            Ok(mut pending) if pending.as_ref().is_some_and(|pending| pending.id == id) => {
                 *pending = None;
+                true
             }
+            _ => false,
+        };
+        if removed_pending && timed_out {
+            self.bus.emit(Event::PairPromptClosed {
+                request: PinRequestId(id),
+            });
         }
         match reply {
-            PromptReply::Accept => PairAnswer::Accept,
-            PromptReply::Reject => PairAnswer::Reject,
-            PromptReply::Pin(pin) if kind == PinPromptKind::Pin => PairAnswer::Pin(pin),
-            PromptReply::Pin(_) => PairAnswer::Reject,
+            Ok(PromptReply::Accept) => PairAnswer::Accept,
+            Ok(PromptReply::Pin(pin)) if kind == PinPromptKind::Pin => PairAnswer::Pin(pin),
+            _ => PairAnswer::Reject,
+        }
+    }
+
+    fn handle_prompt_cancel(&self) {
+        let pending = match self.prompt.pending.lock() {
+            Ok(mut pending) => pending.take(),
+            Err(_) => None,
+        };
+        if let Some(pending) = pending {
+            self.bus.emit(Event::PairPromptClosed {
+                request: PinRequestId(pending.id),
+            });
+            let _ = pending.sender.send(PromptReply::Canceled);
         }
     }
 
@@ -531,39 +576,62 @@ impl Inner {
         Ok(())
     }
 
-    fn pair(self: &Arc<Self>, device: &DeviceId) -> Result<(), BtError> {
+    fn pair(self: &Arc<Self>, device: &DeviceId) -> Result<PairOperationId, BtError> {
         let transport = self.require_transport()?;
         let target = *device;
+        let operation = PairOperationId(self.prompt.next_pair_operation.fetch_add(1, Ordering::SeqCst) + 1);
+        {
+            let mut active = self
+                .prompt
+                .active_pair
+                .lock()
+                .map_err(|_| BtError::internal("配对状态被投毒"))?;
+            if let Some((current, _)) = *active {
+                return Err(BtError::busy(format!("已有配对操作进行中（{}）", current.0)));
+            }
+            *active = Some((operation, target));
+        }
         let inner = self.clone();
-        std::thread::Builder::new()
-            .name("bt-pair".to_string())
-            .spawn(move || {
-                let result = transport.pair(&target);
-                match result {
-                    Ok(()) => {
-                        let updated = inner.update_cached_device(target, |device| {
-                            device.paired = true;
-                            device.last_seen = Some(bt_core::now_rfc3339());
-                        });
-                        inner.persist_device(&updated);
-                        inner.bus.emit(Event::PairResult {
-                            device_id: target,
-                            ok: true,
-                            error: None,
-                        });
-                        inner.bus.emit(Event::DeviceUpdated(updated));
-                    }
-                    Err(error) => {
-                        inner.bus.emit(Event::PairResult {
-                            device_id: target,
-                            ok: false,
-                            error: Some(error.to_string()),
-                        });
-                    }
+        if let Err(error) = std::thread::Builder::new().name("bt-pair".to_string()).spawn(move || {
+            let result = transport.pair(&target);
+            if let Ok(mut active) = inner.prompt.active_pair.lock() {
+                if active.is_some_and(|(current, _)| current == operation) {
+                    *active = None;
                 }
-            })
-            .map_err(|error| BtError::internal(format!("配对线程创建失败：{error}")))?;
-        Ok(())
+            }
+            match result {
+                Ok(()) => {
+                    let updated = inner.update_cached_device(target, |device| {
+                        device.paired = true;
+                        device.last_seen = Some(bt_core::now_rfc3339());
+                    });
+                    inner.persist_device(&updated);
+                    inner.bus.emit(Event::PairResult {
+                        operation,
+                        device_id: target,
+                        ok: true,
+                        error: None,
+                    });
+                    inner.bus.emit(Event::DeviceUpdated(updated));
+                }
+                Err(error) => {
+                    inner.bus.emit(Event::PairResult {
+                        operation,
+                        device_id: target,
+                        ok: false,
+                        error: Some(error.to_string()),
+                    });
+                }
+            }
+        }) {
+            if let Ok(mut active) = self.prompt.active_pair.lock() {
+                if active.is_some_and(|(current, _)| current == operation) {
+                    *active = None;
+                }
+            }
+            return Err(BtError::internal(format!("配对线程创建失败：{error}")));
+        }
+        Ok(operation)
     }
 
     fn answer_prompt(&self, request: PinRequestId, accept: bool) -> Result<(), BtError> {
@@ -1394,7 +1462,7 @@ impl Backend for RealBackend {
         self.inner.cancel_scan()
     }
 
-    fn pair(&self, device: &DeviceId) -> Result<(), BtError> {
+    fn pair(&self, device: &DeviceId) -> Result<PairOperationId, BtError> {
         self.inner.pair(device)
     }
 
@@ -1513,5 +1581,125 @@ impl Backend for RealBackend {
 
     fn shutdown(&self) {
         self.inner.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bt_transport::mock::MockTransport;
+    use std::sync::atomic::AtomicU64;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "bt-backend-{tag}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::SeqCst)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn wait_event(events: &Receiver<Event>, predicate: impl Fn(&Event) -> bool) -> Option<Event> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            match events.recv_timeout(Duration::from_millis(50)) {
+                Ok(event) if predicate(&event) => return Some(event),
+                Ok(_) | Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        None
+    }
+
+    fn peer() -> DeviceId {
+        DeviceId::parse("AA:BB:CC:00:00:77").unwrap()
+    }
+
+    #[test]
+    fn passive_inbound_prompt_timeout_notifies_and_allows_next_prompt() {
+        let dir = TestDir::new("passive-timeout");
+        let transport = Arc::new(MockTransport::new(Vec::new()));
+        let backend = RealBackend::open_with_transport(AppPaths::under(&dir.0), Some(transport.clone())).unwrap();
+        let events = backend.subscribe();
+        let first = transport
+            .run_inbound_pair_prompt(peer(), PairPromptKind::Confirm)
+            .expect("已安装 PairPrompt 回调");
+        let Some(Event::PairPrompt { request, .. }) =
+            wait_event(&events, |event| matches!(event, Event::PairPrompt { .. }))
+        else {
+            panic!("未收到被动入站配对请求");
+        };
+        let closed = wait_event(
+            &events,
+            |event| matches!(event, Event::PairPromptClosed { request: id } if *id == request.id),
+        );
+        assert!(closed.is_some(), "被动请求超时必须按请求 ID 通知关闭弹窗");
+        assert_eq!(first.join().unwrap(), PairAnswer::Reject);
+        assert!(
+            backend.answer_prompt(request.id, false).is_err(),
+            "超时后待应答请求应清理"
+        );
+
+        let second = transport
+            .run_inbound_pair_prompt(peer(), PairPromptKind::Confirm)
+            .expect("超时清理后仍可接收新的被动配对请求");
+        let Some(Event::PairPrompt {
+            request: next_request, ..
+        }) = wait_event(&events, |event| matches!(event, Event::PairPrompt { .. }))
+        else {
+            panic!("未收到后续被动配对请求");
+        };
+        assert_ne!(next_request.id, request.id);
+        backend.answer_prompt(next_request.id, false).unwrap();
+        assert_eq!(second.join().unwrap(), PairAnswer::Reject);
+    }
+
+    #[test]
+    fn passive_inbound_prompt_agent_cancel_notifies_and_allows_next_prompt() {
+        let dir = TestDir::new("passive-cancel");
+        let transport = Arc::new(MockTransport::new(Vec::new()));
+        let backend = RealBackend::open_with_transport(AppPaths::under(&dir.0), Some(transport.clone())).unwrap();
+        let events = backend.subscribe();
+        let first = transport
+            .run_inbound_pair_prompt(peer(), PairPromptKind::Pin)
+            .expect("已安装 PairPrompt 回调");
+        let Some(Event::PairPrompt { request, .. }) =
+            wait_event(&events, |event| matches!(event, Event::PairPrompt { .. }))
+        else {
+            panic!("未收到被动入站 PIN 请求");
+        };
+        transport.cancel_pair_prompt();
+        let closed = wait_event(
+            &events,
+            |event| matches!(event, Event::PairPromptClosed { request: id } if *id == request.id),
+        );
+        assert!(closed.is_some(), "Agent Cancel 必须通知上层关闭弹窗");
+        assert_eq!(first.join().unwrap(), PairAnswer::Reject);
+        assert!(backend.answer_prompt(request.id, false).is_err());
+        assert!(backend.answer_pin(request.id, "1234").is_err());
+
+        let second = transport
+            .run_inbound_pair_prompt(peer(), PairPromptKind::Confirm)
+            .expect("取消清理后仍可接收新的被动配对请求");
+        let Some(Event::PairPrompt {
+            request: next_request, ..
+        }) = wait_event(&events, |event| matches!(event, Event::PairPrompt { .. }))
+        else {
+            panic!("未收到后续被动配对请求");
+        };
+        backend.answer_prompt(next_request.id, false).unwrap();
+        assert_eq!(second.join().unwrap(), PairAnswer::Reject);
     }
 }

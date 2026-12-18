@@ -83,67 +83,52 @@ impl EventStore {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        loop {
-            if state.closed {
-                return;
+        if state.closed {
+            return;
+        }
+        match &event {
+            ShareEvent::Progress { sending, kind, .. } => {
+                let same_series = matches!(
+                    state.queue.back(),
+                    Some(ShareEvent::Progress {
+                        sending: queued_sending,
+                        kind: queued_kind,
+                        ..
+                    }) if *queued_sending == *sending && *queued_kind == *kind
+                );
+                if same_series {
+                    if let Some(last) = state.queue.back_mut() {
+                        *last = event;
+                    }
+                } else if state.queue.len() < EVENT_QUEUE_CAPACITY || evict_oldest_nonterminal(&mut state.queue) {
+                    state.queue.push_back(event);
+                }
             }
-            match &event {
-                ShareEvent::Progress { sending, kind, .. } => {
-                    let same_series = matches!(
-                        state.queue.back(),
-                        Some(ShareEvent::Progress {
-                            sending: queued_sending,
-                            kind: queued_kind,
-                            ..
-                        }) if *queued_sending == *sending && *queued_kind == *kind
-                    );
-                    if same_series {
-                        if let Some(last) = state.queue.back_mut() {
-                            *last = event;
-                        }
-                    } else if state.queue.len() < EVENT_QUEUE_CAPACITY {
-                        state.queue.push_back(event);
-                    }
-                    self.cv.notify_all();
+            ShareEvent::ConnectionIssue(_) => {
+                state
+                    .queue
+                    .retain(|queued| !matches!(queued, ShareEvent::ConnectionIssue(_)));
+                if state.queue.len() < EVENT_QUEUE_CAPACITY || evict_oldest_nonterminal(&mut state.queue) {
+                    state.queue.push_back(event);
+                }
+            }
+            ShareEvent::Waiting => {
+                if matches!(state.queue.back(), Some(ShareEvent::Waiting)) {
                     return;
                 }
-                ShareEvent::ConnectionIssue(_) => {
-                    if let Some(index) = state
-                        .queue
-                        .iter()
-                        .position(|queued| matches!(queued, ShareEvent::ConnectionIssue(_)))
-                    {
-                        state.queue.remove(index);
-                    }
-                    if state.queue.len() < EVENT_QUEUE_CAPACITY {
-                        state.queue.push_back(event);
-                    }
-                    self.cv.notify_all();
-                    return;
+                state.queue.retain(|queued| !matches!(queued, ShareEvent::Waiting));
+                if state.queue.len() < EVENT_QUEUE_CAPACITY || evict_oldest_nonterminal(&mut state.queue) {
+                    state.queue.push_back(event);
                 }
-                ShareEvent::Waiting => {
-                    if matches!(state.queue.back(), Some(ShareEvent::Waiting)) {
-                        return;
-                    }
-                    if state.queue.len() < EVENT_QUEUE_CAPACITY {
-                        state.queue.push_back(event);
-                    }
-                    self.cv.notify_all();
-                    return;
+            }
+            _ => {
+                if state.queue.len() >= EVENT_QUEUE_CAPACITY && !evict_oldest_nonterminal(&mut state.queue) {
+                    state.queue.pop_front();
                 }
-                _ => {
-                    if state.queue.len() < EVENT_QUEUE_CAPACITY {
-                        state.queue.push_back(event);
-                        self.cv.notify_all();
-                        return;
-                    }
-                    state = match self.cv.wait(state) {
-                        Ok(guard) => guard,
-                        Err(_) => return,
-                    };
-                }
+                state.queue.push_back(event);
             }
         }
+        self.cv.notify_all();
     }
 
     fn try_pop(&self) -> Result<ShareEvent, TryRecvError> {
@@ -209,6 +194,20 @@ impl EventStore {
             state.closed = true;
         }
         self.cv.notify_all();
+    }
+}
+
+fn evict_oldest_nonterminal(queue: &mut VecDeque<ShareEvent>) -> bool {
+    if let Some(index) = queue.iter().position(|event| {
+        matches!(
+            event,
+            ShareEvent::Progress { .. } | ShareEvent::Waiting | ShareEvent::ConnectionIssue(_)
+        )
+    }) {
+        queue.remove(index);
+        true
+    } else {
+        false
     }
 }
 
@@ -493,7 +492,9 @@ pub(crate) fn start_with_factory(
         factory,
         actor: OnceLock::new(),
     };
+    let thread_store = event_queue.store.clone();
     let handle = std::thread::Builder::new().name("bt-clipboard".into()).spawn(move || {
+        let _queue_guard = EventQueueGuard { store: thread_store };
         let Some(lease) = gate.acquire(generation, control) else {
             return;
         };

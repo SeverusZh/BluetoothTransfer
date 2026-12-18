@@ -751,6 +751,7 @@ fn pair_prompt_event(device: DeviceId) -> Event {
         request,
         device: bt_api::Device::new(device, "Pixel 9"),
         kind: bt_api::PinPromptKind::Passkey(123456),
+        operation: None,
     }
 }
 

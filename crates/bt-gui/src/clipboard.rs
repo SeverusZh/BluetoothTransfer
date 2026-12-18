@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
-use bt_api::clipboard::{Clipboard, Content, Snapshot};
+use bt_api::clipboard::{Clipboard, Content, PreparedWrite, Snapshot};
 use bt_core::BtError;
+use bt_platform::clipboard::ClipboardSnapshot;
 use bt_platform::{Clipboard as PlatformClipboard, ClipboardContent};
 
 /// 系统剪贴板适配器，复用 bt-platform 的常驻对象与选区所有权。
@@ -22,29 +23,68 @@ impl Clipboard for SystemClipboard {
         bt_platform::clipboard::SystemClipboard.set_checked(platform_content(content), check)
     }
 
+    fn snapshot(&self) -> Result<Snapshot, BtError> {
+        Ok(snapshot_from_platform(
+            &bt_platform::clipboard::SystemClipboard.snapshot(),
+        ))
+    }
+
+    fn prepare_write(&self, content: Content) -> Result<Box<dyn PreparedWrite + '_>, BtError> {
+        let prepared = bt_platform::clipboard::SystemClipboard.prepare_write(platform_content(content))?;
+        Ok(Box::new(PreparedSystemClipboard(prepared)))
+    }
+
     fn write_checked_with_snapshot(
         &self,
         content: Content,
         snapshot_needed: bool,
         check: &dyn Fn(&Snapshot) -> Result<(), BtError>,
     ) -> Result<(), BtError> {
-        bt_platform::clipboard::SystemClipboard.set_checked_with_snapshot(
-            platform_content(content),
-            snapshot_needed,
-            &|snapshot| {
-                let converted = match snapshot {
-                    None => Snapshot::Empty,
-                    Some(ClipboardContent::Text(text)) => Snapshot::Text(text.clone()),
-                    Some(ClipboardContent::Paths(paths)) => Snapshot::Files(paths.clone()),
-                    Some(ClipboardContent::Image(_)) => Snapshot::Other,
-                };
-                check(&converted)
-            },
-        )
+        let mut prepared = bt_platform::clipboard::SystemClipboard.prepare_write(platform_content(content))?;
+        prepared.commit(snapshot_needed, &|snapshot| {
+            let mapped = snapshot.map(snapshot_from_platform).unwrap_or(Snapshot::Empty);
+            check(&mapped)
+        })
     }
 
     fn revision(&self) -> Option<u64> {
         bt_platform::clipboard::revision()
+    }
+}
+
+struct PreparedSystemClipboard(bt_platform::clipboard::PreparedClipboardWrite);
+
+impl PreparedWrite for PreparedSystemClipboard {
+    fn content(&self) -> Result<Content, BtError> {
+        content_from_platform(self.0.content().clone())
+    }
+
+    fn commit(
+        &mut self,
+        snapshot_needed: bool,
+        check: &dyn Fn(&Snapshot) -> Result<(), BtError>,
+    ) -> Result<(), BtError> {
+        self.0.commit(snapshot_needed, &|snapshot| {
+            let mapped = snapshot.map(snapshot_from_platform).unwrap_or(Snapshot::Empty);
+            check(&mapped)
+        })
+    }
+}
+
+fn snapshot_from_platform(snapshot: &ClipboardSnapshot) -> Snapshot {
+    match snapshot {
+        ClipboardSnapshot::Empty => Snapshot::Empty,
+        ClipboardSnapshot::Text(text) => Snapshot::Text(text.clone()),
+        ClipboardSnapshot::Paths(paths) => Snapshot::Files(paths.clone()),
+        ClipboardSnapshot::Other => Snapshot::Other,
+    }
+}
+
+fn content_from_platform(content: ClipboardContent) -> Result<Content, BtError> {
+    match content {
+        ClipboardContent::Text(text) => Ok(Content::Text(text)),
+        ClipboardContent::Paths(paths) => Ok(Content::Files(paths)),
+        ClipboardContent::Image(_) => Err(bt_core::BtError::unsupported("共享剪贴板不支持图片")),
     }
 }
 
@@ -62,6 +102,10 @@ impl Clipboard for InertClipboard {
 
     fn write(&self, _content: Content) -> Result<(), BtError> {
         Ok(())
+    }
+
+    fn prepare_write(&self, content: Content) -> Result<Box<dyn PreparedWrite + '_>, BtError> {
+        Ok(bt_api::clipboard::legacy_prepared(self, content))
     }
 }
 
@@ -203,5 +247,33 @@ mod tests {
                 ClipboardContent::Paths(paths),
             ]
         );
+    }
+    #[test]
+    fn adapter_prepare_resolves_relative_paths_without_touching_clipboard() {
+        let prepared = SystemClipboard
+            .prepare_write(Content::Files(vec![PathBuf::from("Cargo.toml")]))
+            .unwrap();
+        let Content::Files(paths) = prepared.content().unwrap() else {
+            panic!("应保留文件列表");
+        };
+        assert!(paths[0].is_absolute(), "GUI 适配层准备阶段必须解析绝对路径");
+        assert!(paths[0].ends_with("Cargo.toml"));
+    }
+
+    #[test]
+    fn platform_snapshot_maps_other_strictly() {
+        assert_eq!(snapshot_from_platform(&ClipboardSnapshot::Empty), Snapshot::Empty);
+        assert_eq!(
+            snapshot_from_platform(&ClipboardSnapshot::Text("文本".into())),
+            Snapshot::Text("文本".into())
+        );
+        assert_eq!(
+            snapshot_from_platform(&ClipboardSnapshot::Paths(vec![PathBuf::from("/tmp/a")])),
+            Snapshot::Files(vec![PathBuf::from("/tmp/a")])
+        );
+        let other = snapshot_from_platform(&ClipboardSnapshot::Other);
+        assert!(matches!(other, Snapshot::Other));
+        assert_ne!(Snapshot::Other, Snapshot::Other, "不确定快照不得与任何快照判等");
+        assert_ne!(Snapshot::Other, Snapshot::Empty);
     }
 }

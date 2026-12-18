@@ -2,7 +2,9 @@ use std::path::PathBuf;
 
 use bt_core::{AssistantState, Config, DeviceId};
 
-use crate::dto::{AskId, Device, JobId, JobSnapshot, LogLevel, PinPromptKind, PinRequest};
+use crate::dto::{
+    AskId, Device, JobId, JobSnapshot, LogLevel, PairOperationId, PinPromptKind, PinRequest, PinRequestId,
+};
 
 /// 后端事件。GUI 每帧轮询，CLI 阻塞带超时，二者共用同一路类型。
 #[derive(Debug, Clone, PartialEq)]
@@ -22,8 +24,15 @@ pub enum Event {
         request: PinRequest,
         device: Device,
         kind: PinPromptKind,
+        /// 主动配对请求携带对应操作标识；被动入站请求为 `None`。
+        operation: Option<PairOperationId>,
+    },
+    /// 被动配对请求超时或被系统配对 Agent 取消，界面据此关闭对应弹窗。
+    PairPromptClosed {
+        request: PinRequestId,
     },
     PairResult {
+        operation: PairOperationId,
         device_id: DeviceId,
         ok: bool,
         error: Option<String>,

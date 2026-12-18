@@ -31,6 +31,10 @@ const PAIR_FAST_INTERVAL: Duration = Duration::from_millis(20);
 pub(super) const PAIR_UNKNOWN_DEADLINE: Duration = Duration::from_secs(3);
 #[cfg(test)]
 pub(super) const PAIR_UNKNOWN_DEADLINE: Duration = Duration::from_millis(250);
+#[cfg(not(test))]
+const PAIR_FRESHNESS_TTL: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const PAIR_FRESHNESS_TTL: Duration = Duration::from_millis(100);
 pub(super) const WRITE_RETRY_ATTEMPTS: u32 = 3;
 pub(super) const WRITE_RETRY_DELAY: Duration = Duration::from_millis(20);
 // 新会话的观察基线必须晚于旧会话已提交给系统的写入。
@@ -215,6 +219,7 @@ struct PairMonitorState {
     status: PairState,
     revoked: bool,
     last_query_at: Instant,
+    confirmed_at: Option<Instant>,
     request: u64,
     served: u64,
 }
@@ -246,6 +251,7 @@ impl PairMonitor {
                 status: PairState::Unknown,
                 revoked: false,
                 last_query_at: now.checked_sub(PAIR_IDLE_INTERVAL).unwrap_or(now),
+                confirmed_at: None,
                 request: 0,
                 served: 0,
             }),
@@ -270,11 +276,21 @@ impl PairMonitor {
     }
 
     pub(super) fn current(&self) -> PairState {
-        self.shared
-            .state
-            .lock()
-            .map(|state| state.status)
-            .unwrap_or(PairState::Unknown)
+        let Ok(mut state) = self.shared.state.lock() else {
+            return PairState::Unknown;
+        };
+        if state.revoked {
+            return PairState::Unpaired;
+        }
+        if state.status == PairState::Paired {
+            if state.confirmed_at.is_some_and(|at| at.elapsed() <= PAIR_FRESHNESS_TTL) {
+                return PairState::Paired;
+            }
+            state.status = PairState::Unknown;
+            state.confirmed_at = None;
+            return PairState::Unknown;
+        }
+        state.status
     }
 
     pub(super) fn force_refresh(&self, active: &dyn Fn() -> bool, timeout: Duration) -> PairState {
@@ -369,10 +385,12 @@ fn monitor_loop(shared: Arc<PairMonitorShared>, transport: &dyn BluetoothTranspo
             if unpaired {
                 state.revoked = true;
                 state.status = PairState::Unpaired;
+                state.confirmed_at = None;
                 state.last_query_at = Instant::now();
                 state.served = state.request;
             } else {
                 state.status = new_status;
+                state.confirmed_at = (new_status == PairState::Paired).then(Instant::now);
                 state.last_query_at = Instant::now();
                 if let Some(target) = target {
                     state.served = state.served.max(target);
@@ -792,11 +810,12 @@ fn handshake_until(
     result
 }
 
-/// 没有系统变更序号时只保留当前快照，断开后立即释放。
+/// 没有系统变更序号时保留严格快照基线，断开后立即释放。
 struct Watch {
     clipboard: Arc<dyn Clipboard>,
     revision: Option<u64>,
     value: Option<Content>,
+    baseline_snapshot: Option<Snapshot>,
     echo: Option<(Content, Instant)>,
     suppressed: Option<Content>,
 }
@@ -805,21 +824,20 @@ impl Watch {
     fn baseline(clipboard: Arc<dyn Clipboard>) -> Result<Self, BtError> {
         let _guard = PUBLICATION.lock().map_err(|_| BtError::internal("更新剪贴板失败"))?;
         let revision = clipboard.revision();
-        let value = if revision.is_none() { clipboard.read()? } else { None };
+        let (value, baseline_snapshot) = if revision.is_none() {
+            let snapshot = clipboard.snapshot()?;
+            (content_from_snapshot(&snapshot), Some(snapshot))
+        } else {
+            (None, None)
+        };
         Ok(Self {
             clipboard,
             revision,
             value,
+            baseline_snapshot,
             echo: None,
             suppressed: None,
         })
-    }
-
-    fn changed(&self) -> Result<bool, BtError> {
-        match self.revision {
-            Some(revision) => Ok(self.clipboard.revision() != Some(revision)),
-            None => Ok(self.clipboard.read()? != self.value),
-        }
     }
 
     fn next(&mut self) -> Result<Option<Content>, BtError> {
@@ -838,17 +856,23 @@ impl Watch {
             *self = Self::baseline(self.clipboard.clone())?;
             return Ok(None);
         }
-        let content = self.clipboard.read()?;
-        if revision != self.clipboard.revision() {
-            return Ok(None);
-        }
-        if revision.is_none() {
-            if content == self.value {
+        let content = if revision.is_none() {
+            let snapshot = self.clipboard.snapshot()?;
+            if self.baseline_snapshot.as_ref() == Some(&snapshot) {
                 return Ok(None);
             }
-            self.value.clone_from(&content);
-        }
-        self.revision = revision;
+            self.baseline_snapshot = Some(snapshot.clone());
+            let content = content_from_snapshot(&snapshot);
+            self.value = content.clone();
+            content
+        } else {
+            let content = self.clipboard.read()?;
+            if revision != self.clipboard.revision() {
+                return Ok(None);
+            }
+            self.revision = revision;
+            content
+        };
         if let Some(suppressed) = self.suppressed.as_ref() {
             if Some(suppressed) == content.as_ref() {
                 self.suppressed = None;
@@ -873,33 +897,31 @@ impl Watch {
         authorize: &dyn Fn() -> Result<(), BtError>,
         authorize_fast: &dyn Fn() -> Result<(), BtError>,
     ) -> Result<(), BtError> {
+        item.validate_write()?;
         authorize()?;
-        if self.changed()? {
-            return Err(BtError::busy("本机有更新的复制，已保留本机剪贴板"));
-        }
-        let _guard = PUBLICATION.lock().map_err(|_| BtError::internal("更新剪贴板失败"))?;
+        let mut prepared = self.clipboard.prepare_write(item)?;
+        let written = prepared.content()?;
+        let guard = PUBLICATION.lock().map_err(|_| BtError::internal("更新剪贴板失败"))?;
         let revision = self.revision;
         let snapshot_needed = revision.is_none();
         let mut attempts = 0u32;
         loop {
-            let result = self
-                .clipboard
-                .write_checked_with_snapshot(item.clone(), snapshot_needed, &|snapshot| {
-                    authorize_fast()?;
-                    match revision {
-                        Some(revision) => {
-                            if self.clipboard.revision() != Some(revision) {
-                                return Err(BtError::busy("剪贴板已更新"));
-                            }
-                        }
-                        None => {
-                            if !snapshot_matches(&self.value, snapshot) {
-                                return Err(BtError::busy("剪贴板已更新"));
-                            }
+            let result = prepared.commit(snapshot_needed, &|snapshot| {
+                match revision {
+                    Some(revision) => {
+                        if self.clipboard.revision() != Some(revision) {
+                            return Err(BtError::busy("剪贴板已更新"));
                         }
                     }
-                    Ok(())
-                });
+                    None => {
+                        if !snapshot_matches(self.baseline_snapshot.as_ref(), snapshot) {
+                            return Err(BtError::busy("剪贴板已更新"));
+                        }
+                    }
+                }
+                authorize_fast()?;
+                Ok(())
+            });
             match result {
                 Ok(()) => break,
                 Err(error)
@@ -912,32 +934,45 @@ impl Watch {
                 }
                 Err(error) => {
                     if error.maybe_applied() {
-                        self.echo = Some((item.clone(), Instant::now()));
-                        self.suppressed = Some(item);
+                        self.echo = Some((written.clone(), Instant::now()));
+                        self.suppressed = Some(written);
                     }
                     return Err(error);
                 }
             }
         }
+        drop(guard);
         self.suppressed = None;
         if self.revision.is_none() {
-            self.value = Some(item);
+            self.value = Some(written.clone());
+            self.baseline_snapshot = Some(Snapshot::from_content(Some(&written)));
         } else {
             let revision = self.clipboard.revision();
-            if self.clipboard.read().ok().flatten().as_ref() == Some(&item) {
+            if self.clipboard.read().ok().flatten().as_ref() == Some(&written) {
                 self.revision = revision;
             }
-            self.echo = Some((item, Instant::now()));
+            self.echo = Some((written, Instant::now()));
         }
         Ok(())
     }
 }
 
-fn snapshot_matches(value: &Option<Content>, snapshot: &Snapshot) -> bool {
-    match (value, snapshot) {
-        (None, Snapshot::Empty) => true,
-        (Some(Content::Text(left)), Snapshot::Text(right)) => left == right,
-        (Some(Content::Files(left)), Snapshot::Files(right)) => left == right,
+fn content_from_snapshot(snapshot: &Snapshot) -> Option<Content> {
+    match snapshot {
+        Snapshot::Text(text) => Some(Content::Text(text.clone())),
+        Snapshot::Files(paths) => Some(Content::Files(paths.clone())),
+        Snapshot::Empty | Snapshot::Other => None,
+    }
+}
+
+fn snapshot_matches(baseline: Option<&Snapshot>, snapshot: &Snapshot) -> bool {
+    if matches!(snapshot, Snapshot::Other) || matches!(baseline, None | Some(Snapshot::Other)) {
+        return false;
+    }
+    match (baseline, snapshot) {
+        (Some(Snapshot::Empty), Snapshot::Empty) => true,
+        (Some(Snapshot::Text(left)), Snapshot::Text(right)) => left == right,
+        (Some(Snapshot::Files(left)), Snapshot::Files(right)) => left == right,
         _ => false,
     }
 }
@@ -1269,7 +1304,8 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     #[derive(Default)]
     struct Board {
@@ -1299,6 +1335,10 @@ mod tests {
             *self.value.lock().unwrap() = Some(content);
             self.serial.fetch_add(1, Ordering::SeqCst);
             Ok(())
+        }
+
+        fn prepare_write(&self, content: Content) -> Result<Box<dyn bt_api::clipboard::PreparedWrite + '_>, BtError> {
+            Ok(bt_api::clipboard::legacy_prepared(self, content))
         }
 
         fn write_checked(&self, content: Content, check: &dyn Fn() -> Result<(), BtError>) -> Result<(), BtError> {
@@ -1487,6 +1527,373 @@ mod tests {
         assert_eq!(watch.next().unwrap(), None);
     }
 
+    struct PrepareProbe {
+        snapshot: Mutex<Snapshot>,
+        external_during_prepare: Mutex<Option<Snapshot>>,
+        normalize_paths: bool,
+        order: Mutex<Vec<&'static str>>,
+        prepare_calls: AtomicUsize,
+        writes: AtomicUsize,
+    }
+
+    impl PrepareProbe {
+        fn new(snapshot: Snapshot, normalize_paths: bool) -> Self {
+            Self {
+                snapshot: Mutex::new(snapshot),
+                external_during_prepare: Mutex::new(None),
+                normalize_paths,
+                order: Mutex::new(Vec::new()),
+                prepare_calls: AtomicUsize::new(0),
+                writes: AtomicUsize::new(0),
+            }
+        }
+
+        fn note(&self, marker: &'static str) {
+            self.order.lock().unwrap().push(marker);
+        }
+    }
+
+    impl Clipboard for PrepareProbe {
+        fn read(&self) -> Result<Option<Content>, BtError> {
+            Ok(content_from_snapshot(&self.snapshot.lock().unwrap()))
+        }
+
+        fn snapshot(&self) -> Result<Snapshot, BtError> {
+            Ok(self.snapshot.lock().unwrap().clone())
+        }
+
+        fn write(&self, _content: Content) -> Result<(), BtError> {
+            unreachable!("准备对象负责提交")
+        }
+
+        fn prepare_write(&self, content: Content) -> Result<Box<dyn bt_api::clipboard::PreparedWrite + '_>, BtError> {
+            self.prepare_calls.fetch_add(1, Ordering::SeqCst);
+            self.note("prepare-start");
+            std::thread::sleep(Duration::from_millis(20));
+            let normalized = if self.normalize_paths {
+                match content {
+                    Content::Files(paths) => {
+                        let mut out = Vec::with_capacity(paths.len());
+                        for path in paths {
+                            out.push(std::fs::canonicalize(&path).map_err(|_| BtError::invalid("路径不可用"))?);
+                        }
+                        Content::Files(out)
+                    }
+                    other => other,
+                }
+            } else {
+                content
+            };
+            if let Some(external) = self.external_during_prepare.lock().unwrap().take() {
+                *self.snapshot.lock().unwrap() = external;
+            }
+            self.note("prepare-done");
+            Ok(Box::new(PrepareProbeWrite {
+                board: self,
+                content: normalized,
+            }))
+        }
+    }
+
+    struct PrepareProbeWrite<'a> {
+        board: &'a PrepareProbe,
+        content: Content,
+    }
+
+    impl bt_api::clipboard::PreparedWrite for PrepareProbeWrite<'_> {
+        fn content(&self) -> Result<Content, BtError> {
+            Ok(self.content.clone())
+        }
+
+        fn commit(
+            &mut self,
+            snapshot_needed: bool,
+            check: &dyn Fn(&Snapshot) -> Result<(), BtError>,
+        ) -> Result<(), BtError> {
+            assert!(snapshot_needed);
+            self.board.note("commit");
+            let snapshot = self.board.snapshot.lock().unwrap().clone();
+            check(&snapshot)?;
+            self.board.note("write");
+            *self.board.snapshot.lock().unwrap() = Snapshot::from_content(Some(&self.content));
+            self.board.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn snapshot_matching_rejects_unknown_other_and_different_content() {
+        assert_ne!(Snapshot::Other, Snapshot::Other);
+        assert_ne!(Snapshot::Other, Snapshot::Empty);
+        assert!(snapshot_matches(Some(&Snapshot::Empty), &Snapshot::Empty));
+        assert!(!snapshot_matches(None, &Snapshot::Empty));
+        assert!(!snapshot_matches(Some(&Snapshot::Other), &Snapshot::Other));
+        assert!(!snapshot_matches(Some(&Snapshot::Empty), &Snapshot::Other));
+        assert!(!snapshot_matches(Some(&Snapshot::Other), &Snapshot::Empty));
+        assert!(!snapshot_matches(
+            Some(&Snapshot::Text("旧".into())),
+            &Snapshot::Text("新".into())
+        ));
+        assert!(snapshot_matches(
+            Some(&Snapshot::Text("同".into())),
+            &Snapshot::Text("同".into())
+        ));
+    }
+
+    #[test]
+    fn embedded_nul_text_and_paths_are_rejected_before_authorization_or_write() {
+        let board = Arc::new(PrepareProbe::new(Snapshot::Empty, false));
+        let mut watch = Watch::baseline(board.clone()).unwrap();
+        let authorized = AtomicUsize::new(0);
+        let auth = || {
+            authorized.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        let text_error = watch
+            .apply(Content::Text("bad\0text".into()), &auth, &|| Ok(()))
+            .unwrap_err();
+        assert_eq!(text_error.kind(), BtErrorKind::InvalidArgument);
+        let path_error = watch
+            .apply(Content::Files(vec![PathBuf::from("bad\0path")]), &auth, &|| Ok(()))
+            .unwrap_err();
+        assert_eq!(path_error.kind(), BtErrorKind::InvalidArgument);
+        assert_eq!(authorized.load(Ordering::SeqCst), 0);
+        assert_eq!(board.prepare_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(board.writes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn slow_prepare_completes_before_final_check_and_normalizes_paths() {
+        let board = Arc::new(PrepareProbe::new(Snapshot::Empty, true));
+        let mut watch = Watch::baseline(board.clone()).unwrap();
+        let started = Instant::now();
+        watch
+            .apply(
+                Content::Files(vec![PathBuf::from("Cargo.toml")]),
+                &|| {
+                    board.note("slow-auth");
+                    Ok(())
+                },
+                &|| {
+                    board.note("fast-auth");
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(15));
+        let order = board.order.lock().unwrap().clone();
+        let position = |marker: &str| order.iter().position(|item| *item == marker).unwrap();
+        assert_eq!(order[0], "slow-auth");
+        assert!(position("prepare-done") < position("commit"));
+        assert!(position("commit") < position("fast-auth"));
+        assert!(position("fast-auth") < position("write"));
+        assert_eq!(
+            order.iter().filter(|item| **item == "prepare-start").count(),
+            1,
+            "检查与写入后不得再次执行慢准备：{order:?}"
+        );
+        assert_eq!(board.prepare_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(board.writes.load(Ordering::SeqCst), 1);
+        let Some(Content::Files(paths)) = content_from_snapshot(&board.snapshot.lock().unwrap()) else {
+            panic!("应写入规范化后的文件路径");
+        };
+        assert!(paths[0].is_absolute());
+        assert!(paths[0].ends_with("Cargo.toml"));
+    }
+
+    #[test]
+    fn external_update_during_slow_prepare_is_rejected_after_preparation() {
+        let board = Arc::new(PrepareProbe::new(Snapshot::Empty, false));
+        let mut watch = Watch::baseline(board.clone()).unwrap();
+        *board.external_during_prepare.lock().unwrap() = Some(Snapshot::Text("准备期间外部复制".into()));
+        let error = watch
+            .apply(
+                Content::Text("远端".into()),
+                &|| {
+                    board.note("slow-auth");
+                    Ok(())
+                },
+                &|| {
+                    board.note("fast-auth");
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Busy);
+        assert_eq!(board.writes.load(Ordering::SeqCst), 0);
+        let order = board.order.lock().unwrap().clone();
+        let position = |marker: &str| order.iter().position(|item| *item == marker).unwrap();
+        assert!(position("prepare-done") < position("commit"));
+        assert!(!order.contains(&"fast-auth"), "本机变更核对失败应先于快路径授权");
+        assert!(!order.contains(&"write"));
+        assert_eq!(
+            board.snapshot.lock().unwrap().clone(),
+            Snapshot::Text("准备期间外部复制".into())
+        );
+    }
+
+    #[test]
+    fn revoked_during_slow_prepare_is_rejected_by_fast_auth_after_local_check() {
+        let board = Arc::new(PrepareProbe::new(Snapshot::Empty, false));
+        let mut watch = Watch::baseline(board.clone()).unwrap();
+        let error = watch
+            .apply(
+                Content::Text("远端".into()),
+                &|| {
+                    board.note("slow-auth");
+                    Ok(())
+                },
+                &|| {
+                    board.note("fast-auth");
+                    Err(BtError::canceled("已撤权"))
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Canceled);
+        assert_eq!(board.writes.load(Ordering::SeqCst), 0);
+        let order = board.order.lock().unwrap().clone();
+        let position = |marker: &str| order.iter().position(|item| *item == marker).unwrap();
+        assert!(position("prepare-done") < position("commit"));
+        assert!(position("commit") < position("fast-auth"));
+        assert!(!order.contains(&"write"));
+        assert_eq!(board.prepare_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn plan_completion_observes_forced_pairing_query_before_offer() {
+        let peer = DeviceId::from_bytes([2; 6]);
+        let transport = bt_transport::mock::MockTransport::new(vec![bt_transport::DiscoveredDevice {
+            id: peer,
+            name: "peer".into(),
+            rssi: None,
+            paired: true,
+            connected: true,
+            channels: vec![],
+        }]);
+        let active = Arc::new(AtomicBool::new(true));
+        let root = std::env::temp_dir().join(format!(
+            "bt-session-plan-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("source.txt");
+        std::fs::write(&file, b"planned").unwrap();
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let settings = bt_core::ClipboardSettings {
+            enabled: true,
+            peer: Some(peer),
+            ..Default::default()
+        };
+        std::thread::scope(|scope| {
+            let monitor = PairMonitor::spawn(
+                scope,
+                &transport,
+                peer,
+                active.clone(),
+                None,
+                Arc::new(Mutex::new(None)),
+            );
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while monitor.current() != PairState::Paired {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let queries_before = transport.paired_queries();
+            let mut scripted = vec![Ok(true)];
+            scripted.extend((0..160).map(|_| Err(BtError::new(BtErrorKind::Io, "查询失败"))));
+            transport.queue_paired_results(scripted);
+            let auth = SessionAuth::new(active.clone(), monitor.clone());
+            let active_check = || auth.quick();
+            let authorized = || auth.force(PAIR_UNKNOWN_DEADLINE).is_ok();
+            let boundary = || auth.boundary(PAIR_UNKNOWN_DEADLINE);
+            let emit = |_event: ShareEvent| {};
+            let transfer = Transfer {
+                settings: &settings,
+                cache: &cache,
+                active: &active_check,
+                emit: &emit,
+            };
+            let mut stream = bt_transport::mock::MockStream::new(None, Vec::new());
+            let started = Instant::now();
+            let error = transfer
+                .send_with_boundary(
+                    &mut stream,
+                    Some(&Content::Files(vec![file.clone()])),
+                    &authorized,
+                    &boundary,
+                )
+                .unwrap_err();
+            assert_eq!(error.kind(), BtErrorKind::Canceled);
+            assert!(
+                started.elapsed() >= Duration::from_millis(200),
+                "未知状态应等待强制查询截止时间"
+            );
+            assert!(
+                transport.paired_queries() > queries_before + 1,
+                "plan_source 完成后必须触发新的强制查询，而非仅读旧缓存"
+            );
+            let written = stream.written();
+            assert!(written.len() >= 7, "应写出中止帧");
+            assert_eq!(written[6], 11, "强制查询 Unknown 时不得发送 Offer，只发送 Abort");
+            monitor.stop();
+            active.store(false, Ordering::Release);
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_paired_cache_expires_to_unknown_and_blocks_send_and_writeback_checks() {
+        let peer = DeviceId::from_bytes([2; 6]);
+        let transport = bt_transport::mock::MockTransport::new(vec![bt_transport::DiscoveredDevice {
+            id: peer,
+            name: "peer".into(),
+            rssi: None,
+            paired: true,
+            connected: true,
+            channels: vec![],
+        }]);
+        let active = Arc::new(AtomicBool::new(true));
+        std::thread::scope(|scope| {
+            let monitor = PairMonitor::spawn(
+                scope,
+                &transport,
+                peer,
+                active.clone(),
+                None,
+                Arc::new(Mutex::new(None)),
+            );
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while monitor.current() != PairState::Paired {
+                assert!(Instant::now() < deadline, "初始配对状态应变为已配对");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let gate = transport.gate_next_paired_query();
+            assert!(gate.wait_entered(Duration::from_secs(1)), "监控应挂起在系统查询");
+            let deadline = Instant::now() + PAIR_FRESHNESS_TTL + Duration::from_millis(200);
+            while monitor.current() != PairState::Unknown {
+                assert!(Instant::now() < deadline, "超过新鲜度上限必须退化为 Unknown");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let auth = SessionAuth::new(active.clone(), monitor.clone());
+            assert_eq!(auth.fast_authorized(), Err(AuthFailure::Unknown));
+            let started = Instant::now();
+            assert!(
+                !auth.boundary(Duration::from_millis(60)),
+                "缓存过期后发送边界必须强制重查并因挂起而拒绝"
+            );
+            assert!(
+                started.elapsed() >= Duration::from_millis(45),
+                "边界应等待强制查询截止时间"
+            );
+            gate.release();
+            monitor.stop();
+            active.store(false, Ordering::Release);
+        });
+    }
+
     struct ThreadBoard {
         value: Mutex<Option<Content>>,
         serial: AtomicU64,
@@ -1515,6 +1922,10 @@ mod tests {
             *self.value.lock().unwrap() = Some(content);
             self.serial.fetch_add(1, Ordering::SeqCst);
             Ok(())
+        }
+
+        fn prepare_write(&self, content: Content) -> Result<Box<dyn bt_api::clipboard::PreparedWrite + '_>, BtError> {
+            Ok(bt_api::clipboard::legacy_prepared(self, content))
         }
     }
 

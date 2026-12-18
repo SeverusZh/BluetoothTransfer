@@ -21,6 +21,10 @@ impl bt_api::clipboard::Clipboard for ShareClipboardStub {
     fn write(&self, _content: ShareContent) -> Result<(), BtError> {
         Ok(())
     }
+
+    fn prepare_write(&self, content: ShareContent) -> Result<Box<dyn bt_api::clipboard::PreparedWrite + '_>, BtError> {
+        Ok(bt_api::clipboard::legacy_prepared(self, content))
+    }
 }
 
 struct FakeShareSession {

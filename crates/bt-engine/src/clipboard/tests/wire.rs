@@ -558,7 +558,7 @@ fn transfer_pauses_and_aborts_when_boundary_denies_mid_data() {
     let boundary_counter = boundary_calls.clone();
     let boundary = move || {
         let current = boundary_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        current <= 2
+        current <= 1
     };
     let authorized = {
         let calls = calls.clone();
@@ -616,7 +616,7 @@ fn file_send_rechecks_boundary_after_slow_read_before_data_frame() {
     let boundary_counter = boundary_calls.clone();
     let boundary = move || {
         let current = boundary_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        current < 4
+        current < 3
     };
     let authorized = move || {
         calls.fetch_add(1, Ordering::SeqCst);
@@ -647,11 +647,11 @@ fn file_send_rechecks_boundary_after_slow_read_before_data_frame() {
         "读文件后边界拒绝不得发送 Data：{kinds:?}"
     );
     assert!(!kinds.contains(&WireKind::End));
-    assert!(boundary_calls.load(Ordering::SeqCst) >= 4);
+    assert!(boundary_calls.load(Ordering::SeqCst) >= 3);
 }
 
 #[test]
-fn plan_source_completion_checks_boundary_before_offer() {
+fn plan_source_completion_forces_fresh_authorized_check_before_offer() {
     let dir = TestDir::new("slow-plan-boundary");
     let cache = dir.cache();
     let st = settings(1, 1);
@@ -681,13 +681,18 @@ fn plan_source_completion_checks_boundary_before_offer() {
         .send_with_boundary(&mut stream, Some(&item), &authorized, &boundary)
         .unwrap_err();
     assert_eq!(error.kind(), BtErrorKind::Canceled);
+    assert_eq!(
+        checked.load(Ordering::SeqCst),
+        2,
+        "plan_source 前后必须各调用一次强制授权闭包"
+    );
     let kinds: Vec<WireKind> = parse_frames(&watcher.written())
         .into_iter()
         .map(|frame| frame.kind)
         .collect();
     assert!(
         !kinds.contains(&WireKind::Offer),
-        "plan_source 后状态变化不得发送 Offer：{kinds:?}"
+        "plan_source 后强制授权失败不得发送 Offer：{kinds:?}"
     );
     assert!(kinds.contains(&WireKind::Abort), "{kinds:?}");
     assert_eq!(events.lock().unwrap().len(), 0);

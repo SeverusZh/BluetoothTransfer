@@ -165,7 +165,12 @@ pub fn event_to_json(event: &bt_api::Event) -> Value {
         Event::ScanFinished { count } => json!({ "type": "scan_finished", "count": count }),
         Event::DeviceList(devices) => json!({ "type": "device_list", "devices": devices }),
         Event::DeviceUpdated(device) => json!({ "type": "device_updated", "device": device }),
-        Event::PairPrompt { request, device, kind } => {
+        Event::PairPrompt {
+            request,
+            device,
+            kind,
+            operation: _,
+        } => {
             let kind = redacted_prompt_kind(kind);
             json!({
                 "type": "pair_prompt",
@@ -178,7 +183,16 @@ pub fn event_to_json(event: &bt_api::Event) -> Value {
                 "kind": kind,
             })
         }
-        Event::PairResult { device_id, ok, error } => {
+        Event::PairPromptClosed { request } => json!({
+            "type": "pair_prompt_closed",
+            "request_id": request.0,
+        }),
+        Event::PairResult {
+            operation: _,
+            device_id,
+            ok,
+            error,
+        } => {
             let error = if *ok {
                 error.clone()
             } else if error.is_some() {
@@ -265,6 +279,7 @@ mod tests {
             request,
             device: bt_api::Device::new(device_id, "Peer"),
             kind: bt_api::PinPromptKind::Passkey(123456),
+            operation: None,
         };
         let value = event_to_json(&event);
         let text = value.to_string();
@@ -278,6 +293,7 @@ mod tests {
     fn pair_result_event_redacts_backend_error_text() {
         let device_id = bt_core::DeviceId::parse("AA:BB:CC:DD:EE:01").unwrap();
         let event = bt_api::Event::PairResult {
+            operation: bt_api::PairOperationId(1),
             device_id,
             ok: false,
             error: Some("配对失败：PIN 123456 口令不匹配".to_string()),
@@ -287,6 +303,7 @@ mod tests {
         assert!(!text.contains("123456"), "配对失败事件不得泄露口令：{text}");
         assert_eq!(value["error"], "配对失败");
         let ok = event_to_json(&bt_api::Event::PairResult {
+            operation: bt_api::PairOperationId(2),
             device_id,
             ok: true,
             error: None,

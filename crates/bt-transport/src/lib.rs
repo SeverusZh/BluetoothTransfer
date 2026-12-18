@@ -60,6 +60,9 @@ impl PairAnswer {
 /// 配对交互回调：返回应答；PIN 类请求必须回填 PIN。
 pub type PromptHandler = Arc<dyn Fn(PairPrompt) -> PairAnswer + Send + Sync>;
 
+/// 系统配对 Agent 取消当前交互时的通知回调。
+pub type PromptCancelHandler = Arc<dyn Fn() + Send + Sync>;
+
 /// 扫描结果条目。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredDevice {
@@ -124,6 +127,9 @@ pub trait Pairing: Send + Sync {
     fn unpair(&self, device: &DeviceId) -> TransportResult<()>;
 
     fn set_prompt_handler(&self, handler: Option<PromptHandler>);
+
+    /// 安装当前配对交互被系统取消时的通知；默认平台忽略。
+    fn set_prompt_cancel_handler(&self, _handler: Option<PromptCancelHandler>) {}
 }
 
 /// 连接选项：保护级别与连接超时；平台按能力实现，不支持时退化为默认连接。

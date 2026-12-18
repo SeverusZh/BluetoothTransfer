@@ -40,6 +40,27 @@ pub enum ClipboardContent {
     Image(ClipboardImage),
 }
 
+/// 严格剪贴板快照；`Other` 表示存在其他格式或读取失败，不确定即拒写。
+#[derive(Clone, Debug)]
+pub enum ClipboardSnapshot {
+    Empty,
+    Text(String),
+    Paths(Vec<PathBuf>),
+    Other,
+}
+
+impl PartialEq for ClipboardSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Empty, Self::Empty) => true,
+            (Self::Text(left), Self::Text(right)) => left == right,
+            (Self::Paths(left), Self::Paths(right)) => left == right,
+            (Self::Other, _) | (_, Self::Other) => false,
+            _ => false,
+        }
+    }
+}
+
 /// 剪贴板读写。
 pub trait Clipboard: Send + Sync {
     fn set(&self, content: ClipboardContent) -> Result<(), BtError>;
@@ -83,7 +104,52 @@ impl SystemClipboard {
         content: ClipboardContent,
         check: &dyn Fn() -> Result<(), BtError>,
     ) -> Result<(), BtError> {
-        self.set_checked_with_snapshot(content, false, &|_| check())
+        let mut prepared = self.prepare_write(content)?;
+        prepared.commit(false, &|_| check())
+    }
+
+    /// 在写锁外完成慢准备，返回可在平台锁内提交的写入对象。
+    pub fn prepare_write(&self, content: ClipboardContent) -> Result<PreparedClipboardWrite, BtError> {
+        let content = normalize_content(content)?;
+        #[cfg(windows)]
+        let windows = if !matches!(content, ClipboardContent::Image(_)) {
+            let payload = WindowsPayload::new(&content).map_err(|error| clipboard_error("写入", error))?;
+            let owner = ClipboardOwnerWindow::create().map_err(|error| clipboard_error("写入", error))?;
+            Some(WindowsPrepared { payload, owner })
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let prepared = PreparedClipboardWrite { content, windows };
+        #[cfg(not(windows))]
+        let prepared = PreparedClipboardWrite { content };
+        Ok(prepared)
+    }
+
+    /// 读取严格快照；仅确实没有任何格式时返回 `Empty`，读取失败或其他格式返回 `Other`。
+    pub fn snapshot(&self) -> ClipboardSnapshot {
+        #[cfg(windows)]
+        {
+            let Ok(owner) = ClipboardOwnerWindow::create() else {
+                return ClipboardSnapshot::Other;
+            };
+            let Ok(lock) = open_clipboard_locked(&owner) else {
+                return ClipboardSnapshot::Other;
+            };
+            let snapshot = read_windows_snapshot();
+            drop(lock);
+            snapshot
+        }
+        #[cfg(not(windows))]
+        {
+            let Ok(clipboard) = shared() else {
+                return ClipboardSnapshot::Other;
+            };
+            let Ok(mut clipboard) = clipboard.lock() else {
+                return ClipboardSnapshot::Other;
+            };
+            read_locked_snapshot(&mut clipboard)
+        }
     }
 
     /// 与 set_checked 相同，并在写入锁内提供当前剪贴板快照供无序号基线复核。
@@ -91,57 +157,146 @@ impl SystemClipboard {
         &self,
         content: ClipboardContent,
         snapshot_needed: bool,
-        check: &dyn Fn(Option<&ClipboardContent>) -> Result<(), BtError>,
+        check: &dyn Fn(Option<&ClipboardSnapshot>) -> Result<(), BtError>,
     ) -> Result<(), BtError> {
-        validate_content(&content)?;
-        let clipboard = shared()?;
-        let clipboard = clipboard.lock().map_err(|_| BtError::internal("剪贴板锁被投毒"))?;
-        #[cfg(windows)]
-        let mut clipboard = clipboard;
-        #[cfg(windows)]
-        if !matches!(content, ClipboardContent::Image(_)) {
-            write_windows_checked(&content, snapshot_needed, check)?;
-            return verify_platform(&mut clipboard, &content).map_err(clipboard_verify_error);
-        }
-        let clipboard = std::cell::RefCell::new(clipboard);
+        let mut prepared = self.prepare_write(content)?;
+        prepared.commit(snapshot_needed, check)
+    }
+}
+
+pub struct PreparedClipboardWrite {
+    content: ClipboardContent,
+    #[cfg(windows)]
+    windows: Option<WindowsPrepared>,
+}
+
+impl PreparedClipboardWrite {
+    pub fn content(&self) -> &ClipboardContent {
+        &self.content
+    }
+
+    pub fn commit(
+        &mut self,
+        snapshot_needed: bool,
+        check: &dyn Fn(Option<&ClipboardSnapshot>) -> Result<(), BtError>,
+    ) -> Result<(), BtError> {
         let mut attempts = 0u32;
         loop {
+            match self.commit_once(snapshot_needed, check) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if error.kind() == bt_core::BtErrorKind::Busy
+                        && error.message() == "剪贴板被占用"
+                        && attempts < OCCUPIED_RETRIES =>
+                {
+                    attempts += 1;
+                    std::thread::sleep(OCCUPIED_RETRY_DELAY);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn commit_once(
+        &mut self,
+        snapshot_needed: bool,
+        check: &dyn Fn(Option<&ClipboardSnapshot>) -> Result<(), BtError>,
+    ) -> Result<(), BtError> {
+        if self.windows.is_some() {
+            let content = &self.content;
+            let windows = self.windows.as_mut().expect("windows prepared payload");
+            let clipboard = shared()?;
+            let mut clipboard = clipboard.lock().map_err(|_| BtError::internal("剪贴板锁被投毒"))?;
+            let lock = open_clipboard_locked(&windows.owner).map_err(|error| clipboard_error("写入", error))?;
             let snapshot = if snapshot_needed {
-                read_locked_content(&mut clipboard.borrow_mut()).map_err(|error| clipboard_error("读取", error))?
+                Some(read_windows_snapshot())
             } else {
                 None
             };
             check(snapshot.as_ref())?;
-            match set_platform(&mut clipboard.borrow_mut(), &content) {
-                Ok(()) => break,
-                Err(error) if is_clipboard_occupied(&error) && attempts < OCCUPIED_RETRIES => {
-                    attempts += 1;
-                    std::thread::sleep(OCCUPIED_RETRY_DELAY);
-                }
-                Err(error) => return Err(clipboard_error("写入", error)),
+            // 安全性：持有系统剪贴板锁且所有者窗口有效。
+            let emptied = unsafe { windows_sys::Win32::System::DataExchange::EmptyClipboard() };
+            if emptied == 0 {
+                return Err(clipboard_error("写入", windows_write_error("EmptyClipboard failed")));
             }
+            // 安全性：SetClipboardData 成功时内存所有权转交系统，失败时由 WindowsPayload 释放。
+            let result = unsafe {
+                windows_sys::Win32::System::DataExchange::SetClipboardData(
+                    windows.payload.format,
+                    windows.payload.raw(),
+                )
+            };
+            if result.is_null() {
+                return Err(clipboard_error("写入", windows_write_error("SetClipboardData failed")));
+            }
+            windows.payload.disarm();
+            drop(lock);
+            return verify_platform(&mut clipboard, content).map_err(clipboard_verify_error);
         }
-        let verified = verify_platform(&mut clipboard.borrow_mut(), &content).map_err(clipboard_verify_error);
-        verified
+        self.commit_arboard(snapshot_needed, check)
+    }
+
+    #[cfg(not(windows))]
+    fn commit_once(
+        &mut self,
+        snapshot_needed: bool,
+        check: &dyn Fn(Option<&ClipboardSnapshot>) -> Result<(), BtError>,
+    ) -> Result<(), BtError> {
+        self.commit_arboard(snapshot_needed, check)
+    }
+
+    fn commit_arboard(
+        &mut self,
+        snapshot_needed: bool,
+        check: &dyn Fn(Option<&ClipboardSnapshot>) -> Result<(), BtError>,
+    ) -> Result<(), BtError> {
+        let clipboard = shared()?;
+        let mut clipboard = clipboard.lock().map_err(|_| BtError::internal("剪贴板锁被投毒"))?;
+        let snapshot = if snapshot_needed {
+            Some(read_locked_snapshot(&mut clipboard))
+        } else {
+            None
+        };
+        check(snapshot.as_ref())?;
+        set_platform(&mut clipboard, &self.content).map_err(|error| clipboard_error("写入", error))?;
+        verify_platform(&mut clipboard, &self.content).map_err(clipboard_verify_error)
     }
 }
 
-fn read_locked_content(clipboard: &mut arboard::Clipboard) -> Result<Option<ClipboardContent>, arboard::Error> {
+fn read_locked_snapshot(clipboard: &mut arboard::Clipboard) -> ClipboardSnapshot {
+    use arboard::Error::ContentNotAvailable;
     match clipboard.get().file_list() {
-        Ok(paths) if !paths.is_empty() => return Ok(Some(ClipboardContent::Paths(paths))),
-        Ok(_) | Err(arboard::Error::ContentNotAvailable) => {}
-        Err(error) => return Err(error),
+        Ok(paths) if !paths.is_empty() => return ClipboardSnapshot::Paths(paths),
+        Ok(_) => return ClipboardSnapshot::Other,
+        Err(ContentNotAvailable) => {}
+        Err(_) => return ClipboardSnapshot::Other,
     }
     match clipboard.get().text() {
-        Ok(text) => Ok(Some(ClipboardContent::Text(text))),
-        Err(arboard::Error::ContentNotAvailable) => Ok(None),
-        Err(error) => Err(error),
+        Ok(text) => return ClipboardSnapshot::Text(text),
+        Err(ContentNotAvailable) => {}
+        Err(_) => return ClipboardSnapshot::Other,
     }
+    match clipboard.get().image() {
+        Ok(_) => return ClipboardSnapshot::Other,
+        Err(ContentNotAvailable) => {}
+        Err(_) => return ClipboardSnapshot::Other,
+    }
+    match clipboard.get().html() {
+        Ok(_) => return ClipboardSnapshot::Other,
+        Err(ContentNotAvailable) => {}
+        Err(_) => return ClipboardSnapshot::Other,
+    }
+    ClipboardSnapshot::Empty
 }
 
 fn validate_content(content: &ClipboardContent) -> Result<(), BtError> {
     match content {
+        ClipboardContent::Text(text) if text.contains('\0') => Err(BtError::invalid("文本包含 NUL 字符")),
         ClipboardContent::Paths(paths) if paths.is_empty() => Err(BtError::invalid("待复制文件列表为空")),
+        ClipboardContent::Paths(paths) if paths.iter().any(|path| path_contains_nul(path)) => {
+            Err(BtError::invalid("文件路径包含 NUL 字符"))
+        }
         ClipboardContent::Image(image)
             if image.width == 0 || image.height == 0 || image.rgba.len() != image.width * image.height * 4 =>
         {
@@ -149,6 +304,56 @@ fn validate_content(content: &ClipboardContent) -> Result<(), BtError> {
         }
         _ => Ok(()),
     }
+}
+
+fn path_contains_nul(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().contains(&0)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str().encode_wide().any(|unit| unit == 0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        path.to_string_lossy().contains('\0')
+    }
+}
+
+fn normalize_content(content: ClipboardContent) -> Result<ClipboardContent, BtError> {
+    validate_content(&content)?;
+    match content {
+        ClipboardContent::Paths(paths) => {
+            let mut normalized = Vec::with_capacity(paths.len());
+            for path in paths {
+                let canonical =
+                    std::fs::canonicalize(&path).map_err(|_| BtError::invalid("待复制文件不存在或不可访问"))?;
+                #[cfg(windows)]
+                let canonical = strip_windows_verbatim_prefix(canonical);
+                normalized.push(canonical);
+            }
+            Ok(ClipboardContent::Paths(normalized))
+        }
+        other => Ok(other),
+    }
+}
+
+#[cfg(windows)]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' {
+            return PathBuf::from(rest);
+        }
+    }
+    path
 }
 
 pub(crate) fn is_clipboard_occupied(error: &arboard::Error) -> bool {
@@ -445,13 +650,19 @@ fn global_from_bytes(bytes: &[u8]) -> Result<windows_sys::Win32::Foundation::HGL
 }
 
 #[cfg(windows)]
-struct PreparedClipboard {
+struct WindowsPrepared {
+    payload: WindowsPayload,
+    owner: ClipboardOwnerWindow,
+}
+
+#[cfg(windows)]
+struct WindowsPayload {
     format: u32,
     handle: Option<windows_sys::Win32::Foundation::HGLOBAL>,
 }
 
 #[cfg(windows)]
-impl PreparedClipboard {
+impl WindowsPayload {
     fn new(content: &ClipboardContent) -> Result<Self, arboard::Error> {
         use windows_sys::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
         let (format, bytes) = match content {
@@ -480,7 +691,7 @@ impl PreparedClipboard {
 }
 
 #[cfg(windows)]
-impl Drop for PreparedClipboard {
+impl Drop for WindowsPayload {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {
             // 安全性：仅释放尚未移交系统所有权的独立 HGLOBAL。
@@ -492,127 +703,165 @@ impl Drop for PreparedClipboard {
 }
 
 #[cfg(windows)]
-fn read_windows_snapshot() -> Result<Option<ClipboardContent>, arboard::Error> {
-    use windows_sys::Win32::System::DataExchange::GetClipboardData;
+fn read_windows_snapshot() -> ClipboardSnapshot {
+    use windows_sys::Win32::System::DataExchange::{
+        CountClipboardFormats, GetClipboardData, IsClipboardFormatAvailable,
+    };
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     use windows_sys::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
-    let drop_handle = unsafe { GetClipboardData(u32::from(CF_HDROP)) };
-    if !drop_handle.is_null() {
-        let pointer = unsafe { GlobalLock(drop_handle) } as *const u8;
-        if !pointer.is_null() {
-            let size = unsafe { GlobalSize(drop_handle) };
-            // 安全性：GlobalLock 保证指针在 GlobalUnlock 前指向 size 字节的只读剪贴板数据。
-            let bytes = unsafe { std::slice::from_raw_parts(pointer, size) };
-            let paths = parse_windows_dropfiles(bytes);
-            // 安全性：与 GlobalLock 配对解锁；系统保留句柄所有权，不调用 GlobalFree。
-            unsafe {
-                GlobalUnlock(drop_handle);
-            }
-            if !paths.is_empty() {
-                return Ok(Some(ClipboardContent::Paths(paths)));
-            }
-        }
+    let format_count = unsafe { CountClipboardFormats() };
+    if format_count == 0 {
+        return ClipboardSnapshot::Empty;
     }
-    let text_handle = unsafe { GetClipboardData(u32::from(CF_UNICODETEXT)) };
-    if !text_handle.is_null() {
-        let pointer = unsafe { GlobalLock(text_handle) } as *const u16;
-        if pointer.is_null() {
-            return Ok(None);
+    if unsafe { IsClipboardFormatAvailable(u32::from(CF_HDROP)) } != 0 {
+        let handle = unsafe { GetClipboardData(u32::from(CF_HDROP)) };
+        if handle.is_null() {
+            return windows_snapshot_from_parts(format_count, Some(Err(())), None);
         }
-        let units = unsafe { GlobalSize(text_handle) } / 2;
-        // 安全性：GlobalLock 返回 size 字节可读缓冲区，按 u16 数量读取直到 NUL。
-        let slice = unsafe { std::slice::from_raw_parts(pointer, units) };
-        let length = slice.iter().position(|unit| *unit == 0).unwrap_or(slice.len());
-        let text = String::from_utf16_lossy(&slice[..length]);
+        let pointer = unsafe { GlobalLock(handle) } as *const u8;
+        if pointer.is_null() {
+            return windows_snapshot_from_parts(format_count, Some(Err(())), None);
+        }
+        let size = unsafe { GlobalSize(handle) };
+        // 安全性：GlobalLock 保证指针在 GlobalUnlock 前指向 size 字节的只读剪贴板数据。
+        let bytes = if size == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(pointer, size) }
+        };
+        let parsed = parse_windows_dropfiles_result(bytes);
+        // 安全性：与 GlobalLock 配对解锁；系统保留句柄所有权，不调用 GlobalFree。
+        unsafe {
+            GlobalUnlock(handle);
+        }
+        return windows_snapshot_from_parts(format_count, Some(parsed), None);
+    }
+    if unsafe { IsClipboardFormatAvailable(u32::from(CF_UNICODETEXT)) } != 0 {
+        let handle = unsafe { GetClipboardData(u32::from(CF_UNICODETEXT)) };
+        if handle.is_null() {
+            return windows_snapshot_from_parts(format_count, None, Some(Err(())));
+        }
+        let pointer = unsafe { GlobalLock(handle) } as *const u8;
+        if pointer.is_null() {
+            return windows_snapshot_from_parts(format_count, None, Some(Err(())));
+        }
+        let size = unsafe { GlobalSize(handle) } as usize;
+        // 安全性：GlobalLock 保证 size 字节可读缓冲；读取后立即解锁。
+        let bytes = if size == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(pointer, size) }
+        };
+        let parsed = parse_windows_text_bytes(bytes);
         // 安全性：与 GlobalLock 配对解锁；系统保留句柄所有权。
         unsafe {
-            GlobalUnlock(text_handle);
+            GlobalUnlock(handle);
         }
-        return Ok(Some(ClipboardContent::Text(text)));
+        return windows_snapshot_from_parts(format_count, None, Some(parsed));
     }
-    Ok(None)
+    windows_snapshot_from_parts(format_count, None, None)
 }
 
-#[cfg(windows)]
-fn parse_windows_dropfiles(bytes: &[u8]) -> Vec<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn windows_snapshot_from_parts(
+    format_count: i32,
+    dropfiles: Option<Result<Vec<PathBuf>, ()>>,
+    text: Option<Result<String, ()>>,
+) -> ClipboardSnapshot {
+    if format_count == 0 {
+        return ClipboardSnapshot::Empty;
+    }
+    if let Some(result) = dropfiles {
+        return match result {
+            Ok(paths) => ClipboardSnapshot::Paths(paths),
+            Err(()) => ClipboardSnapshot::Other,
+        };
+    }
+    if let Some(result) = text {
+        return match result {
+            Ok(text) => ClipboardSnapshot::Text(text),
+            Err(()) => ClipboardSnapshot::Other,
+        };
+    }
+    ClipboardSnapshot::Other
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn parse_windows_dropfiles_result(bytes: &[u8]) -> Result<Vec<PathBuf>, ()> {
     if bytes.len() < 20 {
-        return Vec::new();
+        return Err(());
     }
     let offset = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-    let wide = i32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) != 0;
-    if !wide || offset >= bytes.len() {
-        return Vec::new();
+    let wide = i32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    if wide == 0 || offset < 20 || offset > bytes.len() {
+        return Err(());
     }
+    let data = &bytes[offset..];
+    if !data.len().is_multiple_of(2) {
+        return Err(());
+    }
+    let units: Vec<u16> = data
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| u16::from_le_bytes(*chunk))
+        .collect();
     let mut paths = Vec::new();
-    let mut units: Vec<u16> = Vec::new();
-    for chunk in bytes[offset..].chunks_exact(2) {
-        let unit = u16::from_le_bytes([chunk[0], chunk[1]]);
+    let mut current = Vec::new();
+    let mut terminated = false;
+    let mut index = 0usize;
+    while index < units.len() {
+        let unit = units[index];
         if unit == 0 {
-            if units.is_empty() {
+            if current.is_empty() {
+                if paths.is_empty() || units[index..].iter().any(|unit| *unit != 0) {
+                    return Err(());
+                }
+                terminated = true;
                 break;
             }
-            paths.push(PathBuf::from(std::ffi::OsString::from_wide(&units)));
-            units.clear();
+            paths.push(wide_units_to_path(&current)?);
+            current.clear();
         } else {
-            units.push(unit);
+            current.push(unit);
         }
+        index += 1;
     }
-    paths
+    if !terminated || !current.is_empty() {
+        return Err(());
+    }
+    Ok(paths)
 }
 
-#[cfg(windows)]
-fn write_windows_once(
-    content: &ClipboardContent,
-    snapshot_needed: bool,
-    check: &dyn Fn(Option<&ClipboardContent>) -> Result<(), BtError>,
-) -> Result<(), BtError> {
-    use windows_sys::Win32::System::DataExchange::{EmptyClipboard, SetClipboardData};
-    // 所有内存分配与窗口创建都在拿到系统剪贴板锁之前完成。
-    let mut prepared = PreparedClipboard::new(content).map_err(|error| clipboard_error("写入", error))?;
-    let owner = ClipboardOwnerWindow::create().map_err(|error| clipboard_error("写入", error))?;
-    let _lock = open_clipboard_locked(&owner).map_err(|error| clipboard_error("写入", error))?;
-    let snapshot = if snapshot_needed {
-        read_windows_snapshot().map_err(|error| clipboard_error("读取", error))?
-    } else {
-        None
-    };
-    check(snapshot.as_ref())?;
-    // 安全性：持有系统剪贴板锁且所有者窗口有效。
-    let emptied = unsafe { EmptyClipboard() };
-    if emptied == 0 {
-        return Err(clipboard_error("写入", windows_write_error("EmptyClipboard failed")));
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn wide_units_to_path(units: &[u16]) -> Result<PathBuf, ()> {
+    if units.is_empty() {
+        return Err(());
     }
-    // 安全性：SetClipboardData 成功时内存所有权转交系统，失败时由 PreparedClipboard 释放。
-    let result = unsafe { SetClipboardData(prepared.format, prepared.raw()) };
-    if result.is_null() {
-        return Err(clipboard_error("写入", windows_write_error("SetClipboardData failed")));
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        Ok(PathBuf::from(std::ffi::OsString::from_wide(units)))
     }
-    prepared.disarm();
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        String::from_utf16(units).map(PathBuf::from).map_err(|_| ())
+    }
 }
 
-#[cfg(windows)]
-fn write_windows_checked(
-    content: &ClipboardContent,
-    snapshot_needed: bool,
-    check: &dyn Fn(Option<&ClipboardContent>) -> Result<(), BtError>,
-) -> Result<(), BtError> {
-    let mut attempts = 0u32;
-    loop {
-        match write_windows_once(content, snapshot_needed, check) {
-            Ok(()) => return Ok(()),
-            Err(error)
-                if error.kind() == bt_core::BtErrorKind::Busy
-                    && error.message() == "剪贴板被占用"
-                    && attempts < OCCUPIED_RETRIES =>
-            {
-                attempts += 1;
-                std::thread::sleep(OCCUPIED_RETRY_DELAY);
-            }
-            Err(error) => return Err(error),
-        }
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn parse_windows_text_bytes(bytes: &[u8]) -> Result<String, ()> {
+    if bytes.len() < 2 || !bytes.len().is_multiple_of(2) {
+        return Err(());
     }
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| u16::from_le_bytes(*chunk))
+        .collect();
+    let length = units.iter().position(|unit| *unit == 0).ok_or(())?;
+    String::from_utf16(&units[..length]).map_err(|_| ())
 }
 
 #[cfg(not(windows))]
@@ -746,7 +995,139 @@ mod tests {
             .collect();
         assert!(wide.windows(2).any(|pair| pair == [0, 0]));
         #[cfg(windows)]
-        assert!(PreparedClipboard::new(&ClipboardContent::Text("x".to_string())).is_ok());
+        assert!(WindowsPayload::new(&ClipboardContent::Text("x".to_string())).is_ok());
+    }
+
+    #[test]
+    fn windows_dropfiles_parser_rejects_malformed_and_ansi_payloads() {
+        let valid = windows_paths_payload(&[PathBuf::from("C:\\a.txt"), PathBuf::from("C:\\b.txt")]);
+        let parsed = parse_windows_dropfiles_result(&valid).unwrap();
+        assert_eq!(parsed, vec![PathBuf::from("C:\\a.txt"), PathBuf::from("C:\\b.txt")]);
+
+        let with_offset = |offset: u32| {
+            let mut bytes = valid.clone();
+            bytes[0..4].copy_from_slice(&offset.to_le_bytes());
+            bytes
+        };
+        assert!(
+            parse_windows_dropfiles_result(&with_offset(12)).is_err(),
+            "pFiles 小于头部必须拒绝"
+        );
+        assert!(
+            parse_windows_dropfiles_result(&with_offset(valid.len() as u32 + 4)).is_err(),
+            "pFiles 越过数据长度必须拒绝"
+        );
+
+        let mut ansi = valid.clone();
+        ansi[16..20].copy_from_slice(&0i32.to_le_bytes());
+        assert!(
+            parse_windows_dropfiles_result(&ansi).is_err(),
+            "ANSI DROPFILES 必须返回不确定"
+        );
+
+        let mut odd = valid.clone();
+        odd.push(0);
+        assert!(parse_windows_dropfiles_result(&odd).is_err(), "奇数长度必须拒绝");
+
+        let mut missing_double_nul = valid.clone();
+        missing_double_nul.truncate(missing_double_nul.len() - 2);
+        assert!(
+            parse_windows_dropfiles_result(&missing_double_nul).is_err(),
+            "缺少双 NUL 结尾必须拒绝"
+        );
+
+        let mut trailing = valid.clone();
+        trailing.extend_from_slice(&('X' as u16).to_le_bytes());
+        trailing.extend_from_slice(&0u16.to_le_bytes());
+        assert!(
+            parse_windows_dropfiles_result(&trailing).is_err(),
+            "终止符后存在非零数据必须拒绝"
+        );
+
+        assert!(parse_windows_dropfiles_result(&valid[..19]).is_err());
+        let empty_list = {
+            let mut bytes = vec![0u8; 20 + 2];
+            bytes[0..4].copy_from_slice(&20u32.to_le_bytes());
+            bytes[16..20].copy_from_slice(&1i32.to_le_bytes());
+            bytes
+        };
+        assert!(
+            parse_windows_dropfiles_result(&empty_list).is_err(),
+            "空文件列表不得当作有效空快照"
+        );
+    }
+
+    #[test]
+    fn windows_snapshot_parts_distinguish_empty_other_and_formats() {
+        assert_eq!(windows_snapshot_from_parts(0, None, None), ClipboardSnapshot::Empty);
+        assert!(
+            matches!(windows_snapshot_from_parts(1, None, None), ClipboardSnapshot::Other),
+            "存在非文本非文件格式必须返回 Other"
+        );
+        assert!(
+            matches!(
+                windows_snapshot_from_parts(1, Some(Err(())), Some(Ok("fallback".into()))),
+                ClipboardSnapshot::Other
+            ),
+            "HDROP 读取失败不得降级读取文本"
+        );
+        assert!(matches!(
+            windows_snapshot_from_parts(1, None, Some(Err(()))),
+            ClipboardSnapshot::Other
+        ));
+        let paths = vec![PathBuf::from("C:\\a.txt")];
+        assert_eq!(
+            windows_snapshot_from_parts(1, Some(Ok(paths.clone())), None),
+            ClipboardSnapshot::Paths(paths)
+        );
+        assert_eq!(
+            windows_snapshot_from_parts(1, None, Some(Ok("文本".into()))),
+            ClipboardSnapshot::Text("文本".into())
+        );
+        assert_ne!(ClipboardSnapshot::Other, ClipboardSnapshot::Other);
+        assert_ne!(ClipboardSnapshot::Other, ClipboardSnapshot::Empty);
+    }
+
+    #[test]
+    fn windows_unicode_text_parser_requires_terminator_and_valid_utf16() {
+        let mut bytes: Vec<u8> = "共享"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(parse_windows_text_bytes(&bytes).unwrap(), "共享");
+        bytes.pop();
+        bytes.pop();
+        assert!(parse_windows_text_bytes(&bytes).is_err(), "缺少 NUL 结尾必须拒绝");
+        let mut odd = Vec::new();
+        odd.extend_from_slice(&('a' as u16).to_le_bytes());
+        odd.push(0);
+        assert!(parse_windows_text_bytes(&odd).is_err());
+        assert!(parse_windows_text_bytes(&0xD800u16.to_le_bytes()).is_err());
+    }
+
+    #[test]
+    fn embedded_nul_rejected_and_relative_paths_normalized_before_commit() {
+        for content in [
+            ClipboardContent::Text("bad\0text".to_string()),
+            ClipboardContent::Paths(vec![PathBuf::from("bad\0path")]),
+        ] {
+            let error = validate_content(&content).unwrap_err();
+            assert_eq!(error.kind(), bt_core::BtErrorKind::InvalidArgument);
+            assert!(!error.maybe_applied(), "写前 NUL 拒绝不得标记可能已提交");
+            let error = normalize_content(content).unwrap_err();
+            assert_eq!(error.kind(), bt_core::BtErrorKind::InvalidArgument);
+            assert!(!error.maybe_applied());
+        }
+        let prepared = SystemClipboard
+            .prepare_write(ClipboardContent::Paths(vec![PathBuf::from("Cargo.toml")]))
+            .unwrap();
+        let ClipboardContent::Paths(paths) = prepared.content() else {
+            panic!("应保留文件列表");
+        };
+        assert!(paths[0].is_absolute(), "相对输入必须解析为绝对路径：{paths:?}");
+        assert!(paths[0].ends_with("Cargo.toml"));
+        assert!(paths[0].exists());
     }
 
     #[test]

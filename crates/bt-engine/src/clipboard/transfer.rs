@@ -75,7 +75,8 @@ impl<'a> Transfer<'a> {
                 return self.send_frame(stream, WireKind::Empty, &[]);
             }
         };
-        self.ensure_authorized(stream, boundary)?;
+        // plan_source 可能耗时；完成后再执行强制授权刷新，不能沿用请求前的缓存状态。
+        self.ensure_authorized(stream, authorized)?;
         let kind = plan.kind;
         let total = plan.total;
         let count = plan.count.to_le_bytes();

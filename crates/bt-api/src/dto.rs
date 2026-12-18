@@ -36,6 +36,16 @@ impl PinRequestId {
     }
 }
 
+/// 主动配对操作标识；用于丢弃旧操作的滞后结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PairOperationId(pub u64);
+
+impl PairOperationId {
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
 /// 任务生命周期状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

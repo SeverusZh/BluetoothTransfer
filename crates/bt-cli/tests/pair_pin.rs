@@ -131,6 +131,7 @@ fn wrong_device_pair_prompt_is_rejected_without_answering_pin() {
     }
     assert!(!mock.has_call("answer_pin"), "绝不得把 PIN 回答给错设备请求");
     mock.emit(Event::PairResult {
+        operation: bt_api::PairOperationId(1),
         device_id: target,
         ok: true,
         error: None,

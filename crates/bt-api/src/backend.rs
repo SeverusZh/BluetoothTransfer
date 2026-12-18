@@ -6,8 +6,8 @@ use crossbeam_channel::Receiver;
 
 use crate::dto::{
     AskId, ConfigPatch, CopyPlan, Device, ExportFormat, ExportSummary, JobId, JobSnapshot, MigrateOptions,
-    MigrateReport, PinRequestId, ReceiveOptions, ReceiveSession, RecordQuery, ScanOptions, SelftestReport, SendItem,
-    Stats,
+    MigrateReport, PairOperationId, PinRequestId, ReceiveOptions, ReceiveSession, RecordQuery, ScanOptions,
+    SelftestReport, SendItem, Stats,
 };
 use crate::event::Event;
 
@@ -41,8 +41,8 @@ pub trait Backend: Send + Sync {
 
     fn cancel_scan(&self) -> Result<(), BtError>;
 
-    /// 发起配对；需要用户输入的场合通过 `PairPrompt` 回传。
-    fn pair(&self, device: &DeviceId) -> Result<(), BtError>;
+    /// 发起配对并返回本次操作标识；需要用户输入的场合通过 `PairPrompt` 回传。
+    fn pair(&self, device: &DeviceId) -> Result<PairOperationId, BtError>;
 
     /// 应答确认类配对交互；PIN 类请求必须改用 answer_pin。
     fn answer_prompt(&self, request: PinRequestId, accept: bool) -> Result<(), BtError>;

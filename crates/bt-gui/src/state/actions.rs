@@ -129,13 +129,17 @@ impl UiState {
     }
 
     pub fn pair(&mut self, device: &DeviceId) {
+        if self.pairing_target.is_some() || self.pairing.is_some() {
+            self.warn("已有配对操作正在进行，请先完成或拒绝当前配对");
+            return;
+        }
         match self.backend.pair(device) {
-            Ok(()) => {
+            Ok(operation) => {
                 self.pairing_target = Some(*device);
+                self.pairing_operation = Some(operation);
                 self.status = "已请求配对，请确认两端提示".to_string();
             }
             Err(error) => {
-                self.pairing_target = None;
                 self.fail(error);
             }
         }
@@ -164,8 +168,16 @@ impl UiState {
                     self.info("已允许配对");
                 } else {
                     self.pairing_target = None;
+                    self.pairing_operation = None;
                     self.info("已拒绝配对");
                 }
+            }
+            Err(error) if error.kind() == BtErrorKind::NotFound => {
+                self.pairing = None;
+                self.pin_input.clear();
+                self.pairing_target = None;
+                self.pairing_operation = None;
+                self.fail(error);
             }
             Err(error) => self.fail(error),
         }

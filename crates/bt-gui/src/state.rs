@@ -360,6 +360,7 @@ pub struct UiState {
     pub scan_paired_only: bool,
     pub pairing: Option<PairingState>,
     pairing_target: Option<DeviceId>,
+    pairing_operation: Option<bt_api::PairOperationId>,
     pub pin_input: String,
     pub alias_edit: Option<(DeviceId, String)>,
     pub send: SendPage,
@@ -512,6 +513,7 @@ impl UiState {
             scan_paired_only: false,
             pairing: None,
             pairing_target: None,
+            pairing_operation: None,
             pin_input: String::new(),
             alias_edit: None,
             send: SendPage::default(),
@@ -816,11 +818,23 @@ impl UiState {
                 Some(existing) => *existing = device,
                 None => self.devices.push(device),
             },
-            Event::PairPrompt { request, device, kind } => {
+            Event::PairPrompt {
+                request,
+                device,
+                kind,
+                operation,
+            } => {
                 if let Some(target) = self.pairing_target {
                     if request.device != target || device.id != target {
                         let _ = self.backend.answer_prompt(request.id, false);
                         self.warn("收到非目标设备的配对请求，已拒绝");
+                        return;
+                    }
+                }
+                if let Some(current_operation) = self.pairing_operation {
+                    if operation.is_some_and(|operation| operation != current_operation) {
+                        let _ = self.backend.answer_prompt(request.id, false);
+                        self.warn("收到旧配对操作的请求，已拒绝");
                         return;
                     }
                 }
@@ -832,25 +846,50 @@ impl UiState {
                     self.warn("同时收到另一配对请求，已拒绝新请求并保留原请求");
                     return;
                 }
+                if let Some(operation) = operation {
+                    self.pairing_operation = Some(operation);
+                }
                 self.pin_input.clear();
                 self.pairing = Some(PairingState { request, device, kind });
                 self.focus_requested = true;
                 self.status = "等待配对确认".to_string();
             }
-            Event::PairResult { device_id, ok, error } => {
-                if self.pairing_target.is_some_and(|target| target != device_id) {
+            Event::PairPromptClosed { request } => {
+                let Some(current) = self.pairing.as_ref() else {
+                    return;
+                };
+                if current.request.id != request {
                     return;
                 }
-                if self.pairing_target == Some(device_id) {
+                self.pairing = None;
+                self.pin_input.clear();
+                self.pairing_target = None;
+                self.pairing_operation = None;
+                self.warn("配对请求已取消或超时，请重新发起配对");
+            }
+            Event::PairResult {
+                operation,
+                device_id,
+                ok,
+                error,
+            } => {
+                if let Some(current) = self.pairing_operation {
+                    if current != operation {
+                        return;
+                    }
+                    if self.pairing_target.is_some_and(|target| target != device_id) {
+                        return;
+                    }
                     self.pairing_target = None;
-                }
-                let matches_pending = self
-                    .pairing
-                    .as_ref()
-                    .is_none_or(|pairing| pairing.device.id == device_id);
-                if matches_pending {
-                    self.pairing = None;
-                    self.pin_input.clear();
+                    self.pairing_operation = None;
+                    if self
+                        .pairing
+                        .as_ref()
+                        .is_some_and(|pairing| pairing.device.id == device_id)
+                    {
+                        self.pairing = None;
+                        self.pin_input.clear();
+                    }
                 }
                 match (ok, error) {
                     (true, _) => self.succeed(format!("设备 {device_id} 配对成功")),
@@ -1258,31 +1297,34 @@ mod tests {
         let config = backend.config();
         let mut state = UiState::new(backend.clone(), None, None, config, bt_platform::SendRequest::default());
         backend.set_pair_prompt(bt_api::PinPromptKind::Pin);
-        backend.set_pair_prompt_target(Some(second));
         state.pair(&first);
-        state.poll();
+        let operation = state.pairing_operation.expect("主动配对操作标识");
+        assert_eq!(state.pairing_target, Some(first));
+        let wrong_prompt = Event::PairPrompt {
+            request: bt_api::PinRequest {
+                id: bt_api::PinRequestId(99),
+                device: second,
+                kind: bt_api::PinPromptKind::Pin,
+            },
+            device: Device::new(second, "错设备"),
+            kind: bt_api::PinPromptKind::Pin,
+            operation: None,
+        };
+        state.apply_event(wrong_prompt);
         assert!(state.pairing.is_none(), "错设备首个请求不得弹出配对框");
         assert_eq!(state.pairing_target, Some(first), "仍应等待目标设备请求");
-        let calls = backend.take_calls();
-        assert!(
-            calls
-                .iter()
-                .any(|call| call.method() == "answer_prompt" && call.detail().contains("accept=false")),
-            "错设备请求必须直接拒绝"
-        );
-        assert!(!backend.has_call("answer_pin"), "不得把 PIN 错答给错设备");
+        assert_eq!(state.pairing_operation, Some(operation));
 
-        backend.set_pair_prompt_target(Some(first));
-        backend.pair(&first).unwrap();
         state.poll();
         let pairing = state.pairing.clone().expect("目标设备请求应弹出");
         assert_eq!(pairing.device.id, first);
+        assert_eq!(state.pairing_operation, Some(operation));
         state.answer_pairing(false);
+        state.poll();
         assert!(state.pairing.is_none());
         assert_eq!(state.pairing_target, None, "拒绝/取消后应清理目标");
-        state.poll();
 
-        backend.set_pair_prompt_target(Some(first));
+        backend.set_pair_prompt(bt_api::PinPromptKind::Confirm);
         state.pair(&first);
         state.poll();
         assert_eq!(state.pairing_target, Some(first));
@@ -1292,6 +1334,106 @@ mod tests {
         state.poll();
         assert!(state.pairing.is_none());
         assert_eq!(state.pairing_target, None, "PairResult 完成后应清理目标");
+    }
+
+    #[test]
+    fn prompt_closed_event_clears_expired_dialog_and_allows_next_pair() {
+        let first = DeviceId::parse("AA:BB:CC:00:00:01").unwrap();
+        let second = DeviceId::parse("AA:BB:CC:00:00:02").unwrap();
+        let backend = Arc::new(MockBackend::new(vec![
+            Device::new(first, "设备一"),
+            Device::new(second, "设备二"),
+        ]));
+        let config = backend.config();
+        let mut state = UiState::new(backend.clone(), None, None, config, bt_platform::SendRequest::default());
+        backend.set_pair_prompt(bt_api::PinPromptKind::Confirm);
+        state.pair(&first);
+        state.poll();
+        assert!(state.pairing.is_some());
+        assert_eq!(state.pairing_target, Some(first));
+        let closed = backend.cancel_pair_prompt().expect("存在悬挂请求");
+        state.poll();
+        assert!(state.pairing.is_none(), "匹配的取消/超时事件必须自动关闭弹窗");
+        assert_eq!(state.pairing_target, None);
+        assert!(state.pairing_operation.is_none());
+        assert_eq!(closed, bt_api::PinRequestId(1));
+
+        state.pair(&second);
+        state.poll();
+        assert_eq!(state.pairing.as_ref().map(|pairing| pairing.device.id), Some(second));
+        assert_eq!(state.pairing_target, Some(second));
+        state.answer_pairing(false);
+        state.poll();
+        assert!(state.pairing.is_none());
+        assert_eq!(state.pairing_target, None);
+    }
+
+    #[test]
+    fn expired_prompt_answer_clears_state_and_unblocks_later_pair() {
+        let first = DeviceId::parse("AA:BB:CC:00:00:01").unwrap();
+        let second = DeviceId::parse("AA:BB:CC:00:00:02").unwrap();
+        let backend = Arc::new(MockBackend::new(vec![
+            Device::new(first, "设备一"),
+            Device::new(second, "设备二"),
+        ]));
+        let config = backend.config();
+        let mut state = UiState::new(backend.clone(), None, None, config, bt_platform::SendRequest::default());
+        backend.set_pair_prompt(bt_api::PinPromptKind::Confirm);
+        state.pair(&first);
+        state.poll();
+        assert!(state.pairing.is_some());
+        backend.cancel_pair_prompt();
+        state.answer_pairing(false);
+        assert!(state.pairing.is_none(), "应答过期请求返回不存在时必须清理弹窗");
+        assert_eq!(state.pairing_target, None);
+        assert!(state.pairing_operation.is_none());
+        state.poll();
+        state.pair(&second);
+        state.poll();
+        assert_eq!(state.pairing.as_ref().map(|pairing| pairing.device.id), Some(second));
+        assert_eq!(state.pairing_target, Some(second));
+    }
+
+    #[test]
+    fn stale_pair_result_for_old_operation_keeps_new_prompt_and_target() {
+        let first = DeviceId::parse("AA:BB:CC:00:00:01").unwrap();
+        let backend = Arc::new(MockBackend::new(vec![Device::new(first, "设备一")]));
+        let config = backend.config();
+        let mut state = UiState::new(backend.clone(), None, None, config, bt_platform::SendRequest::default());
+        backend.set_pair_prompt(bt_api::PinPromptKind::Confirm);
+        state.pair(&first);
+        state.poll();
+        let old_operation = state.pairing_operation.expect("首次操作标识");
+        let old_request = state.pairing.as_ref().unwrap().request.id;
+        backend.cancel_pair_prompt();
+        state.poll();
+        assert_eq!(old_request, bt_api::PinRequestId(1));
+        state.pair(&first);
+        state.poll();
+        let new_operation = state.pairing_operation.expect("新操作标识");
+        assert_ne!(new_operation, old_operation);
+        let new_request = state.pairing.as_ref().unwrap().request.id;
+        assert_eq!(state.pairing_target, Some(first));
+
+        state.apply_event(Event::PairResult {
+            operation: old_operation,
+            device_id: first,
+            ok: false,
+            error: Some("旧操作失败".into()),
+        });
+        assert_eq!(state.pairing_target, Some(first), "旧结果不得清理新目标");
+        assert_eq!(
+            state.pairing.as_ref().map(|pairing| pairing.request.id),
+            Some(new_request),
+            "旧结果不得清理新提示"
+        );
+        assert_eq!(state.pairing_operation, Some(new_operation));
+
+        state.answer_pairing(false);
+        state.poll();
+        assert!(state.pairing.is_none());
+        assert_eq!(state.pairing_target, None);
+        assert!(state.pairing_operation.is_none());
     }
 
     #[test]
@@ -1316,6 +1458,7 @@ mod tests {
             },
             device: Device::new(second, "另一设备"),
             kind: bt_api::PinPromptKind::Confirm,
+            operation: None,
         };
         state.apply_event(second_event);
         assert_eq!(
@@ -1324,6 +1467,7 @@ mod tests {
             "并发请求不得覆盖原悬挂请求"
         );
         state.apply_event(Event::PairResult {
+            operation: bt_api::PairOperationId(99),
             device_id: second,
             ok: false,
             error: None,

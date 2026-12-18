@@ -413,6 +413,7 @@ bt --help
 | `device_list` | `devices` |
 | `device_updated` | `device` |
 | `pair_prompt` | `request`、`device`、`kind`；`request.kind` 与顶层 `kind` 的匹配口令只输出 `passkey`，不含六位数值 |
+| `pair_prompt_closed` | `request_id`；被动配对请求超时或被系统配对 Agent 取消时通知关闭弹窗 |
 | `pair_result` | `device_id`、`ok`、`error` |
 | `assistant_state_changed` | `device_id`、`state` |
 | `job_added` | `job` |

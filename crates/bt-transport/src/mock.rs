@@ -9,8 +9,8 @@ use std::time::Duration;
 use bt_core::{BtError, BtErrorKind, DeviceId};
 
 use crate::{
-    AcceptHandler, DiscoveredDevice, Discovery, PairAnswer, PairPrompt, PairPromptKind, Pairing, PromptHandler,
-    RfcommConnector, RfcommService, TransportResult, TransportStream,
+    AcceptHandler, DiscoveredDevice, Discovery, PairAnswer, PairPrompt, PairPromptKind, Pairing, PromptCancelHandler,
+    PromptHandler, RfcommConnector, RfcommService, TransportResult, TransportStream,
 };
 
 #[derive(Debug, Default)]
@@ -230,6 +230,7 @@ pub struct MockTransport {
     fail_next_connect: AtomicBool,
     scan_count: AtomicUsize,
     pair_handler: Mutex<Option<PromptHandler>>,
+    pair_cancel_handler: Mutex<Option<PromptCancelHandler>>,
     fail_next_pair: AtomicBool,
     pair_prompt: Mutex<PairPromptKind>,
     last_pair_answer: Mutex<Option<PairAnswer>>,
@@ -259,6 +260,7 @@ impl Default for MockTransport {
             fail_next_connect: AtomicBool::new(false),
             scan_count: AtomicUsize::new(0),
             pair_handler: Mutex::new(None),
+            pair_cancel_handler: Mutex::new(None),
             fail_next_pair: AtomicBool::new(false),
             pair_prompt: Mutex::new(PairPromptKind::Confirm),
             last_pair_answer: Mutex::new(None),
@@ -372,6 +374,24 @@ impl MockTransport {
     /// 最近一次配对回调返回的应答。
     pub fn last_pair_answer(&self) -> Option<PairAnswer> {
         self.last_pair_answer.lock().ok().and_then(|answer| answer.clone())
+    }
+
+    /// 模拟系统配对 Agent 取消当前交互。
+    pub fn cancel_pair_prompt(&self) {
+        let handler = self.pair_cancel_handler.lock().ok().and_then(|slot| slot.clone());
+        if let Some(handler) = handler {
+            handler();
+        }
+    }
+
+    /// 在独立线程触发一次入站配对交互回调，模拟被动配对请求。
+    pub fn run_inbound_pair_prompt(
+        &self,
+        device: DeviceId,
+        kind: PairPromptKind,
+    ) -> Option<std::thread::JoinHandle<PairAnswer>> {
+        let handler = self.pair_handler.lock().ok().and_then(|slot| slot.clone())?;
+        Some(std::thread::spawn(move || handler(PairPrompt { device, kind })))
     }
 
     /// 让新建的连接只保持打开、不返回任何入站数据。
@@ -570,6 +590,12 @@ impl Pairing for MockTransport {
 
     fn set_prompt_handler(&self, handler: Option<PromptHandler>) {
         if let Ok(mut slot) = self.pair_handler.lock() {
+            *slot = handler;
+        }
+    }
+
+    fn set_prompt_cancel_handler(&self, handler: Option<PromptCancelHandler>) {
+        if let Ok(mut slot) = self.pair_cancel_handler.lock() {
             *slot = handler;
         }
     }

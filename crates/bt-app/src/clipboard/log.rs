@@ -204,12 +204,21 @@ fn read_text_with_limit(dir: &Path, limit: u64) -> Result<String, BtError> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
-        if remaining == 0 {
-            if file.metadata().map(|meta| meta.len() > 0).unwrap_or(false) {
+        let length = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+        if length == 0 {
+            continue;
+        }
+        if !raw.is_empty() && !raw.ends_with(b"\n") {
+            if remaining == 0 {
                 truncated = true;
                 break;
             }
-            continue;
+            raw.push(b'\n');
+            remaining -= 1;
+        }
+        if remaining == 0 {
+            truncated = true;
+            break;
         }
         let mut bytes = Vec::new();
         file.take(remaining + 1)
@@ -465,6 +474,42 @@ mod tests {
         let partial_first = read_text_with_limit(&small, 2).unwrap();
         assert!(partial_first.is_empty(), "首行多字节字符残缺时不得输出半行");
         let _ = fs::remove_dir_all(&small);
+    }
+
+    #[test]
+    fn rotated_file_without_trailing_newline_never_glues_to_next_file() {
+        let dir = scratch("cross-file-newline");
+        fs::create_dir_all(&dir).unwrap();
+        let previous = dir.join(format!("{LOG_FILE_NAME}.1"));
+        let current = dir.join(LOG_FILE_NAME);
+        fs::write(&previous, b"older line without newline").unwrap();
+        fs::write(&current, "newer line\n").unwrap();
+        let text = read_text(&dir).unwrap();
+        assert_eq!(text, "older line without newline\nnewer line\n");
+        assert_eq!(text.lines().count(), 2, "文件边界必须补换行，禁止末行与首行粘连");
+
+        let previous_len = b"older line without newline".len() as u64;
+        let no_room = read_text_with_limit(&dir, previous_len).unwrap();
+        assert!(no_room.len() as u64 <= previous_len);
+        assert!(no_room.is_empty(), "无余量补换行时不得把跨文件内容粘连或输出半行");
+        let one_separator = read_text_with_limit(&dir, previous_len + 1).unwrap();
+        assert_eq!(one_separator, "older line without newline\n");
+        assert!(one_separator.len() as u64 <= previous_len + 1);
+
+        let multibyte = scratch("cross-file-multibyte");
+        fs::create_dir_all(&multibyte).unwrap();
+        fs::write(
+            multibyte.join(format!("{LOG_FILE_NAME}.1")),
+            "上一文件中文😀".as_bytes(),
+        )
+        .unwrap();
+        fs::write(multibyte.join(LOG_FILE_NAME), "下一文件⏳\n".as_bytes()).unwrap();
+        let cut = "上一文件中文😀".len() as u64 + 2;
+        let text = read_text_with_limit(&multibyte, cut).unwrap();
+        assert_eq!(text, "上一文件中文😀\n");
+        assert!(std::str::from_utf8(text.as_bytes()).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&multibyte);
     }
 
     #[test]

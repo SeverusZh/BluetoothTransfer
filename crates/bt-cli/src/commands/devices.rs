@@ -185,7 +185,12 @@ pub fn pair(ctx: &Context, args: &PairArgs) -> Result<u8, CliError> {
                 }
                 emit_event(ctx.mode, event_to_json(&event));
                 match event {
-                    Event::PairPrompt { request, device, kind } => {
+                    Event::PairPrompt {
+                        request,
+                        device,
+                        kind,
+                        operation: _,
+                    } => {
                         if ctx.mode.is_human() {
                             eprintln!("配对请求：{}（{}）", device.label(), prompt_label(&kind));
                         }

@@ -14,8 +14,8 @@ use crate::backend::Backend;
 use crate::bus::EventBus;
 use crate::dto::{
     AskId, ConfigPatch, CopyItem, CopyKind, CopyPlan, DayStat, Device, ExportFormat, ExportSummary, JobId, JobSnapshot,
-    JobState, LogLevel, MigrateOptions, MigrateReport, PinPromptKind, PinRequest, PinRequestId, ReceiveOptions,
-    ReceiveSession, RecordQuery, ScanOptions, SelftestReport, SendItem, Stats,
+    JobState, LogLevel, MigrateOptions, MigrateReport, PairOperationId, PinPromptKind, PinRequest, PinRequestId,
+    ReceiveOptions, ReceiveSession, RecordQuery, ScanOptions, SelftestReport, SendItem, Stats,
 };
 use crate::event::Event;
 
@@ -56,10 +56,11 @@ pub struct MockBackend {
     next_job: AtomicU64,
     next_ask: AtomicU64,
     next_pin: AtomicU64,
+    next_pair_operation: AtomicU64,
     next_record: AtomicU64,
     pair_prompt: Mutex<PinPromptKind>,
     pair_prompt_target: Mutex<Option<DeviceId>>,
-    pending_pair: Mutex<Option<(PinRequestId, PinPromptKind, DeviceId)>>,
+    pending_pair: Mutex<Option<(PinRequestId, PinPromptKind, DeviceId, PairOperationId)>>,
 }
 
 impl Default for MockBackend {
@@ -88,6 +89,7 @@ impl MockBackend {
             next_job: AtomicU64::new(0),
             next_ask: AtomicU64::new(0),
             next_pin: AtomicU64::new(0),
+            next_pair_operation: AtomicU64::new(0),
             next_record: AtomicU64::new(0),
             pair_prompt: Mutex::new(PinPromptKind::Confirm),
             pair_prompt_target: Mutex::new(None),
@@ -109,13 +111,21 @@ impl MockBackend {
         }
     }
 
-    fn emit_pair_result(&self, device_id: DeviceId, ok: bool) -> Result<(), BtError> {
+    fn emit_pair_result(&self, operation: PairOperationId, device_id: DeviceId, ok: bool) -> Result<(), BtError> {
         self.bus.emit(Event::PairResult {
+            operation,
             device_id,
             ok,
             error: None,
         });
         Ok(())
+    }
+
+    /// 测试用：模拟系统配对 Agent 取消当前盘旋的配对请求。
+    pub fn cancel_pair_prompt(&self) -> Option<PinRequestId> {
+        let pending = self.pending_pair.lock().ok()?.take()?;
+        self.bus.emit(Event::PairPromptClosed { request: pending.0 });
+        Some(pending.0)
     }
 
     /// 预置后续要广播的事件，`flush_scripted` 或 `subscribe` 之后统一投递。
@@ -287,7 +297,7 @@ impl Backend for MockBackend {
         Ok(())
     }
 
-    fn pair(&self, device: &DeviceId) -> Result<(), BtError> {
+    fn pair(&self, device: &DeviceId) -> Result<PairOperationId, BtError> {
         let mut found = self.device_or_error(device)?;
         self.push_call("pair", device.to_string());
         if let Some(target) = self.pair_prompt_target.lock().ok().and_then(|target| *target) {
@@ -298,13 +308,21 @@ impl Backend for MockBackend {
                 .unwrap_or_else(|| Device::new(target, target.to_string()));
         }
         let id = PinRequestId(self.next_pin.fetch_add(1, Ordering::SeqCst) + 1);
+        let operation = PairOperationId(self.next_pair_operation.fetch_add(1, Ordering::SeqCst) + 1);
         let kind = self
             .pair_prompt
             .lock()
             .map(|kind| *kind)
             .unwrap_or(PinPromptKind::Confirm);
-        if let Ok(mut pending) = self.pending_pair.lock() {
-            *pending = Some((id, kind, found.id));
+        {
+            let mut pending = self
+                .pending_pair
+                .lock()
+                .map_err(|_| BtError::internal("配对状态被投毒"))?;
+            if pending.is_some() {
+                return Err(BtError::busy("已有配对请求等待应答"));
+            }
+            *pending = Some((id, kind, found.id, operation));
         }
         let request = PinRequest {
             id,
@@ -315,17 +333,18 @@ impl Backend for MockBackend {
             request,
             device: found,
             kind,
+            operation: Some(operation),
         });
-        Ok(())
+        Ok(operation)
     }
 
     fn answer_prompt(&self, request: PinRequestId, accept: bool) -> Result<(), BtError> {
-        let device = {
+        let (device, operation) = {
             let mut pending = self
                 .pending_pair
                 .lock()
                 .map_err(|_| BtError::internal("配对应答被投毒"))?;
-            let Some((id, kind, device)) = *pending else {
+            let Some((id, kind, device, operation)) = *pending else {
                 return Err(BtError::not_found("没有待应答的配对请求"));
             };
             if id != request {
@@ -335,10 +354,10 @@ impl Backend for MockBackend {
                 return Err(BtError::invalid("PIN 配对请使用 answer_pin"));
             }
             pending.take();
-            device
+            (device, operation)
         };
         self.push_call("answer_prompt", format!("{} accept={accept}", request.0));
-        self.emit_pair_result(device, accept)
+        self.emit_pair_result(operation, device, accept)
     }
 
     fn answer_pin(&self, request: PinRequestId, pin: &str) -> Result<(), BtError> {
@@ -349,12 +368,12 @@ impl Backend for MockBackend {
         if pin.chars().count() > 16 {
             return Err(BtError::invalid("PIN 最多 16 个字符"));
         }
-        let device = {
+        let (device, operation) = {
             let mut pending = self
                 .pending_pair
                 .lock()
                 .map_err(|_| BtError::internal("配对应答被投毒"))?;
-            let Some((id, kind, device)) = *pending else {
+            let Some((id, kind, device, operation)) = *pending else {
                 return Err(BtError::not_found("没有待应答的配对请求"));
             };
             if id != request {
@@ -364,10 +383,10 @@ impl Backend for MockBackend {
                 return Err(BtError::invalid("该配对请求不需要 PIN"));
             }
             pending.take();
-            device
+            (device, operation)
         };
         self.push_call("answer_pin", format!("{} len={}", request.0, pin.chars().count()));
-        self.emit_pair_result(device, true)
+        self.emit_pair_result(operation, device, true)
     }
 
     fn set_alias(&self, device: &DeviceId, alias: Option<&str>) -> Result<(), BtError> {

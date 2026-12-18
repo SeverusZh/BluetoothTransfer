@@ -15,8 +15,8 @@ use zbus::blocking::{Connection, Proxy};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Str};
 
 use crate::{
-    AcceptHandler, DiscoveredDevice, Discovery, PairAnswer, PairPrompt, PairPromptKind, Pairing, PromptHandler,
-    RfcommConnector, RfcommService, ServiceOptions, TransportResult, TransportStream,
+    AcceptHandler, DiscoveredDevice, Discovery, PairAnswer, PairPrompt, PairPromptKind, Pairing, PromptCancelHandler,
+    PromptHandler, RfcommConnector, RfcommService, ServiceOptions, TransportResult, TransportStream,
 };
 
 mod sdp;
@@ -176,6 +176,7 @@ impl TransportStream for FdStream {
 
 struct Agent {
     prompt_handler: Arc<Mutex<Option<PromptHandler>>>,
+    cancel_handler: Arc<Mutex<Option<PromptCancelHandler>>>,
 }
 
 impl Agent {
@@ -232,7 +233,12 @@ impl Agent {
         let _ = self.ask(device.as_str(), PairPromptKind::Passkey(passkey));
     }
 
-    fn cancel(&self) {}
+    fn cancel(&self) {
+        let handler = self.cancel_handler.lock().ok().and_then(|slot| slot.clone());
+        if let Some(handler) = handler {
+            handler();
+        }
+    }
 }
 
 type ProfileDiagnostics = Arc<dyn Fn(BtError) + Send + Sync>;
@@ -349,6 +355,7 @@ pub struct BlueZTransport {
     scanning: Arc<AtomicBool>,
     scan_generation: Arc<AtomicU64>,
     prompt_handler: Arc<Mutex<Option<PromptHandler>>>,
+    prompt_cancel_handler: Arc<Mutex<Option<PromptCancelHandler>>>,
     profile_handler: Mutex<Option<Arc<Mutex<Option<AcceptHandler>>>>>,
     profile_uuid: Mutex<Option<String>>,
     profile_diagnostics: Mutex<Option<ProfileDiagnostics>>,
@@ -377,11 +384,13 @@ impl BlueZTransport {
             .map_err(|error| BtError::unsupported(format!("无法连接系统 D-Bus：{error}（请确认 BlueZ 服务已启动）")))?;
         let adapter = find_adapter(&connection)?;
         let prompt_handler: Arc<Mutex<Option<PromptHandler>>> = Arc::new(Mutex::new(None));
+        let prompt_cancel_handler: Arc<Mutex<Option<PromptCancelHandler>>> = Arc::new(Mutex::new(None));
         if registers_pairing_agent(role) {
             let _ = connection.object_server().at(
                 AGENT_PATH,
                 Agent {
                     prompt_handler: prompt_handler.clone(),
+                    cancel_handler: prompt_cancel_handler.clone(),
                 },
             );
             let manager =
@@ -400,6 +409,7 @@ impl BlueZTransport {
             scanning: Arc::new(AtomicBool::new(false)),
             scan_generation: Arc::new(AtomicU64::new(1)),
             prompt_handler,
+            prompt_cancel_handler,
             profile_handler: Mutex::new(None),
             profile_uuid: Mutex::new(None),
             profile_diagnostics: Mutex::new(None),
@@ -565,6 +575,12 @@ impl Pairing for BlueZTransport {
 
     fn set_prompt_handler(&self, handler: Option<PromptHandler>) {
         if let Ok(mut slot) = self.prompt_handler.lock() {
+            *slot = handler;
+        }
+    }
+
+    fn set_prompt_cancel_handler(&self, handler: Option<PromptCancelHandler>) {
+        if let Ok(mut slot) = self.prompt_cancel_handler.lock() {
             *slot = handler;
         }
     }
@@ -1306,6 +1322,7 @@ mod tests {
                 slot.lock().unwrap().push(prompt.kind);
                 PairAnswer::Accept
             })))),
+            cancel_handler: Arc::new(Mutex::new(None)),
         };
         let device = OwnedObjectPath::try_from("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01").unwrap();
         assert!(agent.request_confirmation(device, 123456).is_ok());
@@ -1313,9 +1330,25 @@ mod tests {
 
         let agent = Agent {
             prompt_handler: Arc::new(Mutex::new(Some(Arc::new(|_prompt: PairPrompt| PairAnswer::Reject)))),
+            cancel_handler: Arc::new(Mutex::new(None)),
         };
         let device = OwnedObjectPath::try_from("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01").unwrap();
         assert!(agent.request_confirmation(device, 123456).is_err());
+    }
+
+    #[test]
+    fn agent_cancel_invokes_cancel_handler() {
+        let canceled = Arc::new(Mutex::new(0usize));
+        let flag = canceled.clone();
+        let agent = Agent {
+            prompt_handler: Arc::new(Mutex::new(None)),
+            cancel_handler: Arc::new(Mutex::new(Some(Arc::new(move || {
+                *flag.lock().unwrap() += 1;
+            })))),
+        };
+        agent.cancel();
+        agent.cancel();
+        assert_eq!(*canceled.lock().unwrap(), 2);
     }
 
     #[test]
