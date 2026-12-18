@@ -7,11 +7,12 @@ mod diagnostics;
 mod identity;
 
 use std::collections::HashSet;
-use std::future::IntoFuture;
+use std::future::{Future, IntoFuture};
 use std::io::{Read, Write};
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use bt_core::{BtError, BtErrorKind, Channel, DeviceId, ProtectionLevel};
@@ -45,6 +46,126 @@ use diagnostics::{
 
 const INCOMING_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const SDP_TIMEOUT: Duration = Duration::from_secs(5);
+const DEVICE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+const PAIR_OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
+const UNPAIR_OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
+const SERVICE_START_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_RFCOMM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_STREAM_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+#[derive(Debug)]
+enum AwaitError {
+    Winrt(windows::core::Error),
+    Timeout,
+    Canceled,
+}
+
+#[derive(Default)]
+struct WaitSignal {
+    notified: Mutex<bool>,
+    condvar: Condvar,
+}
+
+impl Wake for WaitSignal {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let mut notified = match self.notified.lock() {
+            Ok(guard) => guard,
+            Err(poison) => poison.into_inner(),
+        };
+        *notified = true;
+        self.condvar.notify_all();
+    }
+}
+
+fn operation_deadline(timeout: Duration) -> std::io::Result<Instant> {
+    Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "WinRT 超时值溢出"))
+}
+
+fn await_winrt_operation<T, F, C>(
+    future: F,
+    cancel: C,
+    deadline: Instant,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<T, AwaitError>
+where
+    F: Future<Output = windows::core::Result<T>>,
+    C: FnOnce(),
+{
+    let mut cancel_action = Some(cancel);
+    let signal = Arc::new(WaitSignal::default());
+    let waker = Waker::from(signal.clone());
+    let mut context = Context::from_waker(&waker);
+    let mut future = pin!(future);
+    loop {
+        if let Some(flag) = cancel_flag {
+            if flag.load(Ordering::Acquire) {
+                if let Some(action) = cancel_action.take() {
+                    action();
+                }
+                return Err(AwaitError::Canceled);
+            }
+        }
+        if let Poll::Ready(result) = future.as_mut().poll(&mut context) {
+            return result.map_err(AwaitError::Winrt);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            if let Some(action) = cancel_action.take() {
+                action();
+            }
+            return Err(AwaitError::Timeout);
+        }
+        let mut notified = match signal.notified.lock() {
+            Ok(guard) => guard,
+            Err(poison) => poison.into_inner(),
+        };
+        if !*notified {
+            let remaining = deadline.saturating_duration_since(now);
+            let wait_for = if cancel_flag.is_some() {
+                remaining.min(CANCEL_POLL_INTERVAL)
+            } else {
+                remaining
+            };
+            let (guard, _) = match signal.condvar.wait_timeout(notified, wait_for) {
+                Ok(wait) => wait,
+                Err(poison) => poison.into_inner(),
+            };
+            notified = guard;
+        }
+        *notified = false;
+    }
+}
+
+fn await_bt_operation<T, F, C>(
+    future: F,
+    cancel: C,
+    timeout: Duration,
+    cancel_flag: Option<&AtomicBool>,
+    map_error: impl FnOnce(windows::core::Error) -> BtError,
+    timeout_error: impl FnOnce() -> BtError,
+) -> Result<T, BtError>
+where
+    F: Future<Output = windows::core::Result<T>>,
+    C: FnOnce(),
+{
+    let deadline = match operation_deadline(timeout) {
+        Ok(deadline) => deadline,
+        Err(_) => return Err(timeout_error()),
+    };
+    match await_winrt_operation(future, cancel, deadline, cancel_flag) {
+        Ok(value) => Ok(value),
+        Err(AwaitError::Winrt(error)) => Err(map_error(error)),
+        Err(AwaitError::Timeout) => Err(timeout_error()),
+        Err(AwaitError::Canceled) => Err(BtError::canceled("WinRT 操作已取消")),
+    }
+}
 
 struct ScanSession {
     watcher: DeviceWatcher,
@@ -66,6 +187,8 @@ struct RfcommStream {
     writer: DataWriter,
     peer: Option<DeviceId>,
     read_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
+    canceled: Arc<AtomicBool>,
 }
 
 impl RfcommStream {
@@ -83,6 +206,8 @@ impl RfcommStream {
             writer,
             peer,
             read_timeout: None,
+            write_timeout: None,
+            canceled: Arc::new(AtomicBool::new(false)),
         })
     }
 }
@@ -92,11 +217,31 @@ impl Read for RfcommStream {
         if buffer.is_empty() {
             return Ok(0);
         }
-        let loaded = self
+        let timeout = self.read_timeout.unwrap_or(DEFAULT_STREAM_IO_TIMEOUT);
+        let deadline = operation_deadline(timeout)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string()))?;
+        let operation = self
             .reader
             .LoadAsync(buffer.len() as u32)
-            .and_then(|operation| operation.join())
             .map_err(|error| std::io::Error::other(format!("WinRT 读取失败：{error}")))?;
+        let cancel = operation.clone();
+        let loaded = match await_winrt_operation(
+            operation.into_future(),
+            || {
+                let _ = cancel.Cancel();
+            },
+            deadline,
+            Some(&self.canceled),
+        ) {
+            Ok(loaded) => loaded,
+            Err(AwaitError::Winrt(error)) => return Err(std::io::Error::other(format!("WinRT 读取失败：{error}"))),
+            Err(AwaitError::Timeout) => {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "WinRT 读取超时"))
+            }
+            Err(AwaitError::Canceled) => {
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "WinRT 读取已取消"))
+            }
+        };
         if loaded == 0 {
             return Ok(0);
         }
@@ -114,25 +259,58 @@ impl Write for RfcommStream {
         self.writer
             .WriteBytes(buffer)
             .map_err(|error| std::io::Error::other(format!("WinRT 写入失败：{error}")))?;
-        self.writer
+        let timeout = self.write_timeout.unwrap_or(DEFAULT_STREAM_IO_TIMEOUT);
+        let deadline = operation_deadline(timeout)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string()))?;
+        let operation = self
+            .writer
             .StoreAsync()
-            .and_then(|operation| operation.join())
             .map_err(|error| std::io::Error::other(format!("WinRT 提交写入失败：{error}")))?;
-        Ok(buffer.len())
+        let cancel = operation.clone();
+        match await_winrt_operation(
+            operation.into_future(),
+            || {
+                let _ = cancel.Cancel();
+            },
+            deadline,
+            Some(&self.canceled),
+        ) {
+            Ok(_) => Ok(buffer.len()),
+            Err(AwaitError::Winrt(error)) => Err(std::io::Error::other(format!("WinRT 提交写入失败：{error}"))),
+            Err(AwaitError::Timeout) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "WinRT 写入超时")),
+            Err(AwaitError::Canceled) => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "WinRT 写入已取消")),
+        }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.writer
+        let timeout = self.write_timeout.unwrap_or(DEFAULT_STREAM_IO_TIMEOUT);
+        let deadline = operation_deadline(timeout)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string()))?;
+        let operation = self
+            .writer
             .StoreAsync()
-            .and_then(|operation| operation.join())
-            .map(|_| ())
-            .map_err(|error| std::io::Error::other(format!("WinRT 刷新失败：{error}")))
+            .map_err(|error| std::io::Error::other(format!("WinRT 刷新失败：{error}")))?;
+        let cancel = operation.clone();
+        match await_winrt_operation(
+            operation.into_future(),
+            || {
+                let _ = cancel.Cancel();
+            },
+            deadline,
+            Some(&self.canceled),
+        ) {
+            Ok(_) => Ok(()),
+            Err(AwaitError::Winrt(error)) => Err(std::io::Error::other(format!("WinRT 刷新失败：{error}"))),
+            Err(AwaitError::Timeout) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "WinRT 刷新超时")),
+            Err(AwaitError::Canceled) => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "WinRT 刷新已取消")),
+        }
     }
 }
 
 impl TransportStream for RfcommStream {
-    fn set_timeouts(&mut self, read: Option<Duration>, _write: Option<Duration>) -> TransportResult<()> {
+    fn set_timeouts(&mut self, read: Option<Duration>, write: Option<Duration>) -> TransportResult<()> {
         self.read_timeout = read;
+        self.write_timeout = write;
         Ok(())
     }
 
@@ -141,10 +319,20 @@ impl TransportStream for RfcommStream {
     }
 
     fn close_stream(&mut self) -> TransportResult<()> {
+        self.canceled.store(true, Ordering::Release);
         let _ = self.reader.Close();
         let _ = self.writer.Close();
         let _ = self.socket.Close();
         Ok(())
+    }
+
+    fn interrupt_handle(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let socket = self.socket.clone();
+        let canceled = self.canceled.clone();
+        Some(Arc::new(move || {
+            canceled.store(true, Ordering::Release);
+            let _ = socket.Close();
+        }))
     }
 }
 
@@ -205,13 +393,32 @@ impl WinRtTransport {
         }
     }
 
-    fn lookup_device(&self, device: &DeviceId) -> windows::core::Result<BluetoothDevice> {
+    fn lookup_device(&self, device: &DeviceId) -> Result<BluetoothDevice, BtError> {
         let address = address_to_u64(device);
-        BluetoothDevice::FromBluetoothAddressAsync(address)?.join()
+        let pending = BluetoothDevice::FromBluetoothAddressAsync(address)
+            .map_err(|error| map_connect_error(self.clipboard, "设备查询", "FromBluetoothAddressAsync", error))?;
+        let cancel = pending.clone();
+        let clipboard = self.clipboard;
+        await_bt_operation(
+            pending.into_future(),
+            || {
+                let _ = cancel.Cancel();
+            },
+            DEVICE_LOOKUP_TIMEOUT,
+            None,
+            |error| map_connect_error(clipboard, "设备查询", "FromBluetoothAddressAsync", error),
+            || {
+                if clipboard {
+                    BtError::timeout("WinRT 连接失败：设备查询（超时）")
+                } else {
+                    BtError::timeout("WinRT 设备查询超时")
+                }
+            },
+        )
     }
 
     fn device_for(&self, device: &DeviceId) -> Result<BluetoothDevice, BtError> {
-        self.lookup_device(device).map_err(winrt_error)
+        self.lookup_device(device)
     }
 
     fn service_id(uuid: &str) -> Result<RfcommServiceId, BtError> {
@@ -222,38 +429,30 @@ impl WinRtTransport {
     fn rfcomm_services_raw(
         bluetooth: &BluetoothDevice,
         service_id: &RfcommServiceId,
-        clipboard: bool,
     ) -> Result<RfcommDeviceServicesResult, SdpLookupError> {
         // 远端服务可能在配对后才启动；SDP 缓存会漏掉新服务，服务发现必须实时查询。
         let operation = bluetooth
             .GetRfcommServicesForIdWithCacheModeAsync(service_id, BluetoothCacheMode::Uncached)
             .map_err(|error| SdpLookupError::winrt("服务发现", "GetRfcommServicesForIdWithCacheModeAsync", error))?;
-        let result = if clipboard {
-            let cancel = operation.clone();
-            let deadline = Instant::now() + SDP_TIMEOUT;
-            match clipboard::await_winrt(
-                operation.into_future(),
-                || {
-                    let _ = cancel.Cancel();
-                },
-                deadline,
-            )
-            .map_err(|_| SdpLookupError::Timeout)?
-            {
-                Some(Ok(result)) => result,
-                Some(Err(error)) => {
-                    return Err(SdpLookupError::winrt(
-                        "服务发现",
-                        "GetRfcommServicesForIdWithCacheModeAsync",
-                        error,
-                    ))
-                }
-                None => return Err(SdpLookupError::Timeout),
+        let cancel = operation.clone();
+        let deadline = operation_deadline(SDP_TIMEOUT).map_err(|_| SdpLookupError::Timeout)?;
+        let result = match await_winrt_operation(
+            operation.into_future(),
+            || {
+                let _ = cancel.Cancel();
+            },
+            deadline,
+            None,
+        ) {
+            Ok(result) => result,
+            Err(AwaitError::Winrt(error)) => {
+                return Err(SdpLookupError::winrt(
+                    "服务发现",
+                    "GetRfcommServicesForIdWithCacheModeAsync",
+                    error,
+                ))
             }
-        } else {
-            operation
-                .join()
-                .map_err(|error| SdpLookupError::winrt("服务发现", "GetRfcommServicesForIdWithCacheModeAsync", error))?
+            Err(AwaitError::Timeout | AwaitError::Canceled) => return Err(SdpLookupError::Timeout),
         };
         let status = result
             .Error()
@@ -270,7 +469,7 @@ impl WinRtTransport {
         service_id: &RfcommServiceId,
         clipboard: bool,
     ) -> Result<RfcommDeviceServicesResult, BtError> {
-        Self::rfcomm_services_raw(bluetooth, service_id, clipboard).map_err(|error| error.into_bt_error(clipboard))
+        Self::rfcomm_services_raw(bluetooth, service_id).map_err(|error| error.into_bt_error(clipboard))
     }
 
     fn paired_device_ids(deadline: Instant) -> Result<crate::policy::PairedEnumeration, BtError> {
@@ -379,18 +578,19 @@ impl Discovery for WinRtTransport {
     }
 
     fn local_address(&self) -> Option<DeviceId> {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("bt-local-address".to_string())
-            .spawn(move || {
-                let address = BluetoothAdapter::GetDefaultAsync()
-                    .ok()
-                    .and_then(|operation| operation.join().ok())
-                    .and_then(|adapter| adapter.BluetoothAddress().ok());
-                let _ = sender.send(address);
-            })
-            .ok()?;
-        let address = receiver.recv_timeout(Duration::from_secs(5)).ok().flatten()?;
+        let operation = BluetoothAdapter::GetDefaultAsync().ok()?;
+        let cancel = operation.clone();
+        let deadline = operation_deadline(INCOMING_QUERY_TIMEOUT).ok()?;
+        let adapter = await_winrt_operation(
+            operation.into_future(),
+            || {
+                let _ = cancel.Cancel();
+            },
+            deadline,
+            None,
+        )
+        .ok()?;
+        let address = adapter.BluetoothAddress().ok()?;
         (address != 0).then(|| u64_to_device_id(address))
     }
 
@@ -423,13 +623,41 @@ impl Pairing for WinRtTransport {
             ))
             .map_err(winrt_error)?;
         let kinds = pairing_kinds();
-        let outcome = custom.PairAsync(kinds).and_then(|operation| operation.join());
+        let operation = match custom.PairAsync(kinds) {
+            Ok(operation) => operation,
+            Err(error) => {
+                let _ = custom.RemovePairingRequested(requested);
+                return Err(winrt_error(error));
+            }
+        };
+        let cancel = operation.clone();
+        let outcome = match operation_deadline(PAIR_OPERATION_TIMEOUT) {
+            Ok(deadline) => await_winrt_operation(
+                operation.into_future(),
+                || {
+                    let _ = cancel.Cancel();
+                },
+                deadline,
+                None,
+            ),
+            Err(_) => Err(AwaitError::Timeout),
+        };
         let _ = custom.RemovePairingRequested(requested);
         let leftover = active_request.lock().ok().and_then(|mut slot| slot.take());
         if let Some(token) = leftover {
             notify_cancel(&cancel_for_event, token);
         }
-        let result = outcome.map_err(winrt_error)?;
+        let result = match outcome {
+            Ok(result) => result,
+            Err(AwaitError::Winrt(error)) => return Err(winrt_error(error)),
+            Err(AwaitError::Timeout) => {
+                return Err(BtError::timeout(format!(
+                    "WinRT 配对超时（{} 秒）",
+                    PAIR_OPERATION_TIMEOUT.as_secs()
+                )))
+            }
+            Err(AwaitError::Canceled) => return Err(BtError::canceled("WinRT 配对已取消")),
+        };
         match result.Status().map_err(winrt_error)? {
             DevicePairingResultStatus::Paired | DevicePairingResultStatus::AlreadyPaired => {
                 if let Ok(mut devices) = self.devices.lock() {
@@ -451,13 +679,22 @@ impl Pairing for WinRtTransport {
     fn unpair(&self, device: &DeviceId) -> TransportResult<()> {
         let bluetooth = self.device_for(device)?;
         let information = bluetooth.DeviceInformation().map_err(winrt_error)?;
-        information
+        let operation = information
             .Pairing()
             .map_err(winrt_error)?
             .UnpairAsync()
-            .map_err(winrt_error)?
-            .join()
             .map_err(winrt_error)?;
+        let cancel = operation.clone();
+        await_bt_operation(
+            operation.into_future(),
+            || {
+                let _ = cancel.Cancel();
+            },
+            UNPAIR_OPERATION_TIMEOUT,
+            None,
+            winrt_error,
+            || BtError::timeout("WinRT 取消配对超时"),
+        )?;
         if let Ok(mut devices) = self.devices.lock() {
             set_device_paired(&mut devices, *device, false);
         }
@@ -630,9 +867,7 @@ impl RfcommConnector for WinRtTransport {
         let map_error = |stage: &'static str, method: &'static str, error: windows::core::Error| {
             map_connect_error(clipboard, stage, method, error)
         };
-        let bluetooth = self
-            .lookup_device(device)
-            .map_err(|error| map_error("设备查询", "FromBluetoothAddressAsync", error))?;
+        let bluetooth = self.lookup_device(device)?;
         let service_id = Self::service_id(uuid)?;
         let services = Self::rfcomm_services(&bluetooth, &service_id, clipboard)?;
         let services = services
@@ -725,58 +960,33 @@ impl WinRtTransport {
                 let _ = socket.Close();
                 map_error("连接请求", "ConnectWithProtectionLevelAsync", error)
             })?;
-        let Some(timeout) = timeout else {
-            if let Err(error) = operation.join() {
+        let budget = timeout.unwrap_or(DEFAULT_RFCOMM_CONNECT_TIMEOUT);
+        let deadline = match operation_deadline(budget) {
+            Ok(deadline) => deadline,
+            Err(error) => {
                 let _ = socket.Close();
-                return Err(map_error("连接", "ConnectWithProtectionLevelAsync", error));
+                return Err(if clipboard {
+                    connect_thread_error(&error)
+                } else {
+                    BtError::from(error)
+                });
             }
-            return Ok(socket);
         };
-        let canceled = Arc::new(AtomicBool::new(false));
-        let worker_canceled = canceled.clone();
-        let worker_socket = socket.clone();
-        let worker_operation = operation.clone();
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("bt-rfcomm-connect".to_string())
-            .spawn(move || {
-                let result = match worker_operation.join() {
-                    Ok(()) if worker_canceled.load(Ordering::Acquire) => {
-                        let _ = worker_socket.Close();
-                        Err(BtError::canceled("WinRT RFCOMM 连接已取消"))
-                    }
-                    Ok(()) => Ok(()),
-                    Err(error) => {
-                        let _ = worker_socket.Close();
-                        Err(map_connect_error(
-                            clipboard,
-                            "连接",
-                            "ConnectWithProtectionLevelAsync",
-                            error,
-                        ))
-                    }
-                };
-                let _ = sender.send(result);
-            });
-        if let Err(error) = spawned {
-            canceled.store(true, Ordering::Release);
-            let _ = operation.Cancel();
-            let _ = socket.Close();
-            return Err(if clipboard {
-                connect_thread_error(&error)
-            } else {
-                BtError::from(error)
-            });
-        }
-        match receiver.recv_timeout(timeout) {
-            Ok(Ok(())) => Ok(socket),
-            Ok(Err(error)) => {
+        let cancel = operation.clone();
+        match await_winrt_operation(
+            operation.into_future(),
+            || {
+                let _ = cancel.Cancel();
+            },
+            deadline,
+            None,
+        ) {
+            Ok(()) => Ok(socket),
+            Err(AwaitError::Winrt(error)) => {
                 let _ = socket.Close();
-                Err(error)
+                Err(map_error("连接", "ConnectWithProtectionLevelAsync", error))
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                canceled.store(true, Ordering::Release);
-                let _ = operation.Cancel();
+            Err(AwaitError::Timeout) => {
                 let _ = socket.Close();
                 Err(if clipboard {
                     BtError::timeout("WinRT 连接失败：连接超时（ConnectWithProtectionLevelAsync）")
@@ -784,15 +994,13 @@ impl WinRtTransport {
                     BtError::timeout("WinRT RFCOMM 连接超时")
                 })
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                canceled.store(true, Ordering::Release);
-                let _ = operation.Cancel();
+            Err(AwaitError::Canceled) => {
                 let _ = socket.Close();
-                Err(if clipboard {
-                    BtError::internal("WinRT 连接失败：连接线程异常结束（ConnectWithProtectionLevelAsync）")
+                Err(BtError::canceled(if clipboard {
+                    "WinRT 连接失败：连接已取消（ConnectWithProtectionLevelAsync）"
                 } else {
-                    BtError::timeout("WinRT RFCOMM 连接超时")
-                })
+                    "WinRT RFCOMM 连接已取消"
+                }))
             }
         }
     }
@@ -806,10 +1014,18 @@ impl WinRtTransport {
         diagnostics: Option<AcceptDiagnostics>,
     ) -> TransportResult<u8> {
         let service_id = Self::service_id(uuid)?;
-        let provider = RfcommServiceProvider::CreateAsync(&service_id)
-            .map_err(winrt_error)?
-            .join()
-            .map_err(winrt_error)?;
+        let provider_operation = RfcommServiceProvider::CreateAsync(&service_id).map_err(winrt_error)?;
+        let cancel_provider = provider_operation.clone();
+        let provider = await_bt_operation(
+            provider_operation.into_future(),
+            || {
+                let _ = cancel_provider.Cancel();
+            },
+            SERVICE_START_TIMEOUT,
+            None,
+            winrt_error,
+            || BtError::timeout("WinRT 服务启动超时（CreateAsync）"),
+        )?;
         let listener = StreamSocketListener::new().map_err(winrt_error)?;
         let clipboard = self.clipboard;
         let callback = handler.clone();
@@ -867,21 +1083,29 @@ impl WinRtTransport {
             .map_err(winrt_error)?
             .AsString()
             .map_err(winrt_error)?;
-        if clipboard {
+        let bind_operation = if clipboard {
             listener
                 .BindServiceNameWithProtectionLevelAsync(
                     &service_name,
                     SocketProtectionLevel::BluetoothEncryptionWithAuthentication,
                 )
                 .map_err(winrt_error)?
-                .join()
-                .map_err(winrt_error)?;
         } else {
-            listener
-                .BindServiceNameAsync(&service_name)
-                .map_err(winrt_error)?
-                .join()
-                .map_err(winrt_error)?;
+            listener.BindServiceNameAsync(&service_name).map_err(winrt_error)?
+        };
+        let cancel_bind = bind_operation.clone();
+        if let Err(error) = await_bt_operation(
+            bind_operation.into_future(),
+            || {
+                let _ = cancel_bind.Cancel();
+            },
+            SERVICE_START_TIMEOUT,
+            None,
+            winrt_error,
+            || BtError::timeout("WinRT 服务绑定超时"),
+        ) {
+            let _ = listener.Close();
+            return Err(error);
         }
         provider.StartAdvertising(&listener).map_err(winrt_error)?;
         *self.service.lock().map_err(|_| BtError::internal("服务状态被投毒"))? = Some(ServiceSession {
@@ -1035,7 +1259,7 @@ impl SdpLookupError {
                 format!("WinRT 连接失败：服务发现（BluetoothError {status:?}）"),
             ),
             Self::Status(status) => BtError::new(BtErrorKind::Io, format!("WinRT SDP 查询失败：{status:?}")),
-            Self::Timeout if clipboard => BtError::new(BtErrorKind::Io, "WinRT 连接失败：服务发现（超时）"),
+            Self::Timeout if clipboard => BtError::timeout("WinRT 连接失败：服务发现（超时）"),
             Self::Timeout => BtError::timeout("WinRT SDP 查询超时"),
         }
     }
@@ -1117,18 +1341,18 @@ fn pairing_error(error: windows::core::Error) -> BtError {
 }
 
 fn pairing_timeout_error() -> BtError {
-    clipboard_accept_error(AcceptStage::Pairing, Some("超时".to_string()))
+    BtError::timeout("WinRT 连接失败：系统配对状态（超时）")
 }
 
 fn await_pairing_operation<T, F, C>(future: F, cancel: C, deadline: Instant) -> Result<T, BtError>
 where
-    F: std::future::Future<Output = windows::core::Result<T>>,
+    F: Future<Output = windows::core::Result<T>>,
     C: FnOnce(),
 {
-    match clipboard::await_winrt(future, cancel, deadline).map_err(|_| pairing_timeout_error())? {
-        Some(Ok(value)) => Ok(value),
-        Some(Err(error)) => Err(pairing_error(error)),
-        None => Err(pairing_timeout_error()),
+    match await_winrt_operation(future, cancel, deadline, None) {
+        Ok(value) => Ok(value),
+        Err(AwaitError::Winrt(error)) => Err(pairing_error(error)),
+        Err(AwaitError::Timeout | AwaitError::Canceled) => Err(pairing_timeout_error()),
     }
 }
 
@@ -1266,5 +1490,91 @@ mod tests {
         assert!(error.message().contains("系统配对状态"));
         assert!(error.message().contains("超时"));
         assert!(canceled.lock().map(|guard| *guard).unwrap_or(false));
+    }
+    #[test]
+    fn bounded_wait_returns_ready_value_before_deadline() {
+        let value = await_winrt_operation(
+            std::future::ready(Ok::<u32, windows::core::Error>(7)),
+            || {},
+            Instant::now() + Duration::from_millis(50),
+            None,
+        )
+        .unwrap();
+        assert_eq!(value, 7);
+    }
+
+    #[test]
+    fn bounded_wait_times_out_and_cancels_operation() {
+        let canceled = Arc::new(Mutex::new(false));
+        let flag = canceled.clone();
+        let started = Instant::now();
+        let error = await_winrt_operation(
+            std::future::pending::<windows::core::Result<u32>>(),
+            move || {
+                if let Ok(mut guard) = flag.lock() {
+                    *guard = true;
+                }
+            },
+            Instant::now() + Duration::from_millis(20),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(error, AwaitError::Timeout), "应返回超时：{error:?}");
+        assert!(canceled.lock().map(|guard| *guard).unwrap_or(false));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn bounded_wait_honors_cancel_signal_and_cancels_operation() {
+        let cancel_signal = Arc::new(AtomicBool::new(false));
+        let worker_flag = cancel_signal.clone();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            worker_flag.store(true, Ordering::Release);
+        });
+        let canceled = Arc::new(Mutex::new(false));
+        let flag = canceled.clone();
+        let started = Instant::now();
+        let error = await_winrt_operation(
+            std::future::pending::<windows::core::Result<u32>>(),
+            move || {
+                if let Ok(mut guard) = flag.lock() {
+                    *guard = true;
+                }
+            },
+            Instant::now() + Duration::from_secs(2),
+            Some(&cancel_signal),
+        )
+        .unwrap_err();
+        worker.join().unwrap();
+        assert!(matches!(error, AwaitError::Canceled), "应返回取消：{error:?}");
+        assert!(canceled.lock().map(|guard| *guard).unwrap_or(false));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn bounded_bt_operation_maps_timeout_and_cancel_to_error_kinds() {
+        let expired = await_bt_operation(
+            std::future::pending::<windows::core::Result<()>>(),
+            || {},
+            Duration::from_millis(10),
+            None,
+            winrt_error,
+            || BtError::timeout("WinRT 测试超时"),
+        )
+        .unwrap_err();
+        assert_eq!(expired.kind(), BtErrorKind::Timeout);
+
+        let cancel_signal = AtomicBool::new(true);
+        let canceled = await_bt_operation(
+            std::future::pending::<windows::core::Result<()>>(),
+            || {},
+            Duration::from_secs(1),
+            Some(&cancel_signal),
+            winrt_error,
+            || BtError::timeout("WinRT 测试超时"),
+        )
+        .unwrap_err();
+        assert_eq!(canceled.kind(), BtErrorKind::Canceled);
     }
 }

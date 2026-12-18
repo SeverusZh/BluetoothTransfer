@@ -1740,4 +1740,80 @@ mod tests {
         );
         assert!(mock.cancel_pair_prompt().is_none());
     }
+    #[test]
+    fn cancelled_prompt_discards_in_flight_half_pin_and_preserves_pretyped_and_followup() {
+        let (_root, mock, ctx) = cli_context();
+        mock.set_pair_prompt(PinPromptKind::Pin);
+        let args = pair_args();
+        let (tx, input) = scripted_input();
+        preload_preprompt_line(&tx, &input, "status");
+        let pair_input = input.clone();
+        let mock_clone = mock.clone();
+        let handle = std::thread::spawn(move || pair_with_io(&ctx, &args, true, pair_input, Duration::from_secs(5)));
+        wait_until(|| input.prompts_started() >= 1, "配对提示未激活");
+        tx.send("123".into()).unwrap();
+        wait_until(|| input.partial_line_len() == 3, "半行 PIN 未进入输入缓冲");
+        let _ = mock_clone.cancel_pair_prompt();
+        let error = handle.join().unwrap().unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Canceled);
+        tx.send("456\n".into()).unwrap();
+        tx.send("help\n".into()).unwrap();
+        wait_until(|| input.lines_issued() >= 2, "后续 help 行未被读取");
+        assert_eq!(input.lines_issued(), 2, "半行 PIN 拼接后不得分配 REPL seq");
+        assert_eq!(
+            input.next_line().unwrap().unwrap().text.trim(),
+            "status",
+            "提示打开前完整入队的预输入命令必须原位保留"
+        );
+        assert_eq!(
+            input.next_line().unwrap().unwrap().text.trim(),
+            "help",
+            "提示关闭后的全新命令必须可正常读取"
+        );
+        assert!(matches!(input.try_next_line(), LineStatus::Empty));
+        let calls = mock.take_calls();
+        assert!(!calls.iter().any(|call| call.method() == "answer_pin"));
+        assert!(calls.iter().all(|call| !call.detail().contains("123456")));
+    }
+
+    #[test]
+    fn timed_out_prompt_discards_in_flight_half_pin_and_keeps_later_help() {
+        let (_root, mock, ctx) = cli_context();
+        mock.set_pair_prompt(PinPromptKind::Pin);
+        let args = pair_args();
+        let (tx, input) = scripted_input();
+        let pair_input = input.clone();
+        let handle =
+            std::thread::spawn(move || pair_with_io(&ctx, &args, true, pair_input, Duration::from_millis(300)));
+        wait_until(|| input.prompts_started() >= 1, "配对提示未激活");
+        tx.send("123".into()).unwrap();
+        wait_until(|| input.partial_line_len() == 3, "半行 PIN 未进入输入缓冲");
+        let error = handle.join().unwrap().unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Timeout);
+        tx.send("456\n".into()).unwrap();
+        tx.send("help\n".into()).unwrap();
+        wait_until(|| input.lines_issued() >= 1, "后续 help 行未被读取");
+        assert_eq!(input.lines_issued(), 1, "超时废弃的半行不得分配 REPL seq");
+        assert_eq!(input.next_line().unwrap().unwrap().text.trim(), "help");
+        assert!(matches!(input.try_next_line(), LineStatus::Empty));
+    }
+
+    #[test]
+    fn cancelled_prompt_without_half_line_keeps_fresh_help() {
+        let (_root, mock, ctx) = cli_context();
+        mock.set_pair_prompt(PinPromptKind::Pin);
+        let args = pair_args();
+        let (tx, input) = scripted_input();
+        let pair_input = input.clone();
+        let mock_clone = mock.clone();
+        let handle = std::thread::spawn(move || pair_with_io(&ctx, &args, true, pair_input, Duration::from_secs(5)));
+        wait_until(|| input.prompts_started() >= 1, "配对提示未激活");
+        wait_until(|| mock_clone.has_call("pair"), "未发起配对");
+        let _ = mock_clone.cancel_pair_prompt();
+        let error = handle.join().unwrap().unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Canceled);
+        tx.send("help\n".into()).unwrap();
+        wait_until(|| input.lines_issued() >= 1, "提示关闭后的 help 行未被读取");
+        assert_eq!(input.next_line().unwrap().unwrap().text.trim(), "help");
+    }
 }
