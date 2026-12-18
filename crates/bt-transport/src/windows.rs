@@ -300,7 +300,9 @@ impl Discovery for WinRtTransport {
         self.stop_watcher();
         let devices = self.devices.clone();
         let cancel = Arc::new(AtomicBool::new(false));
-        let paired = Arc::new(Self::paired_device_ids(Instant::now() + INCOMING_QUERY_TIMEOUT)?.ids);
+        let paired = Arc::new(crate::policy::scan_paired_ids(Self::paired_device_ids(
+            Instant::now() + INCOMING_QUERY_TIMEOUT,
+        )));
         let selector = BluetoothDevice::GetDeviceSelector().map_err(winrt_error)?;
         let watcher = DeviceInformation::CreateWatcherAqsFilter(&selector).map_err(winrt_error)?;
         let added_store = devices.clone();
@@ -1017,11 +1019,11 @@ fn query_system_paired_result(device: &DeviceId, deadline: Instant) -> Result<bo
     if pairing.IsPaired().map_err(pairing_error)? {
         return Ok(true);
     }
-    let live = WinRtTransport::paired_device_ids(deadline)?;
-    match crate::policy::target_pair_status(device, &live) {
-        Some(paired) => Ok(paired),
-        None => Err(pairing_incomplete_error()),
-    }
+    crate::policy::query_paired_status(
+        device,
+        WinRtTransport::paired_device_ids(deadline),
+        pairing_incomplete_error,
+    )
 }
 
 fn pairing_incomplete_error() -> BtError {

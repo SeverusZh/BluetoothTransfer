@@ -75,6 +75,7 @@ impl<'a> Transfer<'a> {
                 return self.send_frame(stream, WireKind::Empty, &[]);
             }
         };
+        self.ensure_authorized(stream, boundary)?;
         let kind = plan.kind;
         let total = plan.total;
         let count = plan.count.to_le_bytes();
@@ -600,8 +601,8 @@ impl<'a> Transfer<'a> {
             let _ = write_frame_raw(stream, WireKind::Abort, &[ABORT_CANCELED]);
             return Err(BtError::canceled("共享已停止"));
         }
-        self.emit_error(apply_failure_message(&error));
         write_frame_raw(stream, WireKind::Complete, &[COMPLETE_FAILED, COMPLETE_REASON_APPLY])?;
+        self.emit_error(apply_failure_message(&error));
         Ok(())
     }
 

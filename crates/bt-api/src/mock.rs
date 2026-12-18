@@ -320,26 +320,23 @@ impl Backend for MockBackend {
     }
 
     fn answer_prompt(&self, request: PinRequestId, accept: bool) -> Result<(), BtError> {
-        let pending = self
-            .pending_pair
-            .lock()
-            .map_err(|_| BtError::internal("配对应答被投毒"))?
-            .take();
-        let Some((id, kind, device)) = pending else {
-            return Err(BtError::not_found("没有待应答的配对请求"));
+        let device = {
+            let mut pending = self
+                .pending_pair
+                .lock()
+                .map_err(|_| BtError::internal("配对应答被投毒"))?;
+            let Some((id, kind, device)) = *pending else {
+                return Err(BtError::not_found("没有待应答的配对请求"));
+            };
+            if id != request {
+                return Err(BtError::not_found("配对请求编号不匹配"));
+            }
+            if kind == PinPromptKind::Pin && accept {
+                return Err(BtError::invalid("PIN 配对请使用 answer_pin"));
+            }
+            pending.take();
+            device
         };
-        if id != request {
-            if let Ok(mut slot) = self.pending_pair.lock() {
-                *slot = Some((id, kind, device));
-            }
-            return Err(BtError::not_found("配对请求编号不匹配"));
-        }
-        if kind == PinPromptKind::Pin && accept {
-            if let Ok(mut slot) = self.pending_pair.lock() {
-                *slot = Some((id, kind, device));
-            }
-            return Err(BtError::invalid("PIN 配对请使用 answer_pin"));
-        }
         self.push_call("answer_prompt", format!("{} accept={accept}", request.0));
         self.emit_pair_result(device, accept)
     }
@@ -352,26 +349,23 @@ impl Backend for MockBackend {
         if pin.chars().count() > 16 {
             return Err(BtError::invalid("PIN 最多 16 个字符"));
         }
-        let pending = self
-            .pending_pair
-            .lock()
-            .map_err(|_| BtError::internal("配对应答被投毒"))?
-            .take();
-        let Some((id, kind, device)) = pending else {
-            return Err(BtError::not_found("没有待应答的配对请求"));
+        let device = {
+            let mut pending = self
+                .pending_pair
+                .lock()
+                .map_err(|_| BtError::internal("配对应答被投毒"))?;
+            let Some((id, kind, device)) = *pending else {
+                return Err(BtError::not_found("没有待应答的配对请求"));
+            };
+            if id != request {
+                return Err(BtError::not_found("配对请求编号不匹配"));
+            }
+            if kind != PinPromptKind::Pin {
+                return Err(BtError::invalid("该配对请求不需要 PIN"));
+            }
+            pending.take();
+            device
         };
-        if id != request {
-            if let Ok(mut slot) = self.pending_pair.lock() {
-                *slot = Some((id, kind, device));
-            }
-            return Err(BtError::not_found("配对请求编号不匹配"));
-        }
-        if kind != PinPromptKind::Pin {
-            if let Ok(mut slot) = self.pending_pair.lock() {
-                *slot = Some((id, kind, device));
-            }
-            return Err(BtError::invalid("该配对请求不需要 PIN"));
-        }
         self.push_call("answer_pin", format!("{} len={}", request.0, pin.chars().count()));
         self.emit_pair_result(device, true)
     }

@@ -171,13 +171,31 @@ fn log_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-pub(crate) fn read_text(dir: &Path) -> Result<String, BtError> {
-    let mut text = String::new();
-    let mut remaining = MAX_DIAGNOSTIC_READ_BYTES;
-    for path in log_files(dir) {
-        if remaining == 0 {
-            break;
+fn trim_complete_lines(mut bytes: Vec<u8>) -> String {
+    let valid = match std::str::from_utf8(&bytes) {
+        Ok(_) => bytes.len(),
+        Err(error) => error.valid_up_to(),
+    };
+    bytes.truncate(valid);
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        if let Some(position) = bytes.iter().rposition(|byte| *byte == b'\n') {
+            bytes.truncate(position + 1);
+        } else {
+            bytes.clear();
         }
+    }
+    String::from_utf8(bytes).unwrap_or_default()
+}
+
+pub(crate) fn read_text(dir: &Path) -> Result<String, BtError> {
+    read_text_with_limit(dir, MAX_DIAGNOSTIC_READ_BYTES)
+}
+
+fn read_text_with_limit(dir: &Path, limit: u64) -> Result<String, BtError> {
+    let mut raw = Vec::new();
+    let mut remaining = limit;
+    let mut truncated = false;
+    for path in log_files(dir) {
         if path.is_dir() {
             continue;
         }
@@ -186,12 +204,34 @@ pub(crate) fn read_text(dir: &Path) -> Result<String, BtError> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
+        if remaining == 0 {
+            if file.metadata().map(|meta| meta.len() > 0).unwrap_or(false) {
+                truncated = true;
+                break;
+            }
+            continue;
+        }
         let mut bytes = Vec::new();
-        file.take(remaining).read_to_end(&mut bytes).map_err(BtError::from)?;
+        file.take(remaining + 1)
+            .read_to_end(&mut bytes)
+            .map_err(BtError::from)?;
+        if bytes.len() as u64 > remaining {
+            truncated = true;
+            bytes.truncate(remaining as usize);
+        }
         remaining -= bytes.len() as u64;
-        text.push_str(&String::from_utf8_lossy(&bytes));
+        raw.extend_from_slice(&bytes);
+        if truncated {
+            break;
+        }
     }
-    Ok(text)
+    if truncated {
+        return Ok(trim_complete_lines(raw));
+    }
+    match String::from_utf8(raw) {
+        Ok(text) => Ok(text),
+        Err(error) => Ok(trim_complete_lines(error.into_bytes())),
+    }
 }
 
 pub(crate) fn export(dir: &Path, destination: &Path) -> Result<u64, BtError> {
@@ -388,24 +428,43 @@ mod tests {
     }
 
     #[test]
-    fn oversized_log_read_and_export_are_bounded() {
+    fn oversized_log_read_and_export_are_bounded_and_keep_complete_utf8_lines() {
         let dir = scratch("bounded-read");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(LOG_FILE_NAME);
-        let huge = MAX_DIAGNOSTIC_READ_BYTES + 1024 * 1024;
-        let file = fs::File::create(&path).unwrap();
-        file.set_len(huge).unwrap();
+        let first = "2026-01-01T00:00:00Z role=listener stage=transfer reason=ok code=0 duration_ms=1 中文😀\n";
+        let second = "第二行仍然完整⏳\n";
+        let content = format!("{first}{second}{}", "尾部很长的一行".repeat(200_000));
+        fs::write(&path, content.as_bytes()).unwrap();
         let text = read_text(&dir).unwrap();
-        assert!(
-            text.len() as u64 <= MAX_DIAGNOSTIC_READ_BYTES,
-            "超限日志读取必须有界：{}",
-            text.len()
-        );
+        assert!(text.len() as u64 <= MAX_DIAGNOSTIC_READ_BYTES);
+        assert!(text.ends_with('\n'), "有界截断必须保留完整行边界");
+        assert!(text.is_char_boundary(text.len()));
+        assert!(text.contains(first));
+        assert!(!text.contains('\u{FFFD}'), "不得产生残缺 UTF-8 替换字符");
+        assert!(text.lines().all(|line| !line.is_empty()));
         let destination = dir.join("bounded-export.log");
         let written = export(&dir, &destination).unwrap();
         assert!(written <= MAX_DIAGNOSTIC_READ_BYTES);
         assert_eq!(fs::metadata(&destination).unwrap().len(), written);
         let _ = fs::remove_dir_all(&dir);
+
+        let small = scratch("bounded-utf8");
+        fs::create_dir_all(&small).unwrap();
+        let small_path = small.join(LOG_FILE_NAME);
+        let line = "第一行-中文-😀\n";
+        let cut_inside_char = line.len() + 1;
+        fs::write(&small_path, format!("{line}第二行-中文-😀\n").as_bytes()).unwrap();
+        let text = read_text_with_limit(&small, cut_inside_char as u64).unwrap();
+        assert_eq!(text, line, "多字节字符中间截断必须回退到上一完整行");
+        assert!(text.len() <= cut_inside_char);
+        let inside_char_limit = line.len() - 1;
+        let text = read_text_with_limit(&small, inside_char_limit as u64).unwrap();
+        assert!(text.is_empty() || text.ends_with('\n'));
+        assert!(std::str::from_utf8(text.as_bytes()).is_ok());
+        let partial_first = read_text_with_limit(&small, 2).unwrap();
+        assert!(partial_first.is_empty(), "首行多字节字符残缺时不得输出半行");
+        let _ = fs::remove_dir_all(&small);
     }
 
     #[test]

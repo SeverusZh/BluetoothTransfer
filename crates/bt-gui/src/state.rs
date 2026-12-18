@@ -359,6 +359,7 @@ pub struct UiState {
     pub scan_duration_s: u32,
     pub scan_paired_only: bool,
     pub pairing: Option<PairingState>,
+    pairing_target: Option<DeviceId>,
     pub pin_input: String,
     pub alias_edit: Option<(DeviceId, String)>,
     pub send: SendPage,
@@ -510,6 +511,7 @@ impl UiState {
             scan_duration_s: 15,
             scan_paired_only: false,
             pairing: None,
+            pairing_target: None,
             pin_input: String::new(),
             alias_edit: None,
             send: SendPage::default(),
@@ -815,6 +817,13 @@ impl UiState {
                 None => self.devices.push(device),
             },
             Event::PairPrompt { request, device, kind } => {
+                if let Some(target) = self.pairing_target {
+                    if request.device != target || device.id != target {
+                        let _ = self.backend.answer_prompt(request.id, false);
+                        self.warn("收到非目标设备的配对请求，已拒绝");
+                        return;
+                    }
+                }
                 if let Some(current) = &self.pairing {
                     if current.request.id == request.id {
                         return;
@@ -829,6 +838,12 @@ impl UiState {
                 self.status = "等待配对确认".to_string();
             }
             Event::PairResult { device_id, ok, error } => {
+                if self.pairing_target.is_some_and(|target| target != device_id) {
+                    return;
+                }
+                if self.pairing_target == Some(device_id) {
+                    self.pairing_target = None;
+                }
                 let matches_pending = self
                     .pairing
                     .as_ref()
@@ -1230,6 +1245,53 @@ mod tests {
             created_at: "2026-12-14T00:00:00Z".to_string(),
             updated_at: "2026-12-14T00:00:00Z".to_string(),
         }
+    }
+
+    #[test]
+    fn active_pair_target_rejects_wrong_device_prompt_before_target_arrives() {
+        let first = DeviceId::parse("AA:BB:CC:00:00:01").unwrap();
+        let second = DeviceId::parse("AA:BB:CC:00:00:02").unwrap();
+        let backend = Arc::new(MockBackend::new(vec![
+            Device::new(first, "目标设备"),
+            Device::new(second, "错设备"),
+        ]));
+        let config = backend.config();
+        let mut state = UiState::new(backend.clone(), None, None, config, bt_platform::SendRequest::default());
+        backend.set_pair_prompt(bt_api::PinPromptKind::Pin);
+        backend.set_pair_prompt_target(Some(second));
+        state.pair(&first);
+        state.poll();
+        assert!(state.pairing.is_none(), "错设备首个请求不得弹出配对框");
+        assert_eq!(state.pairing_target, Some(first), "仍应等待目标设备请求");
+        let calls = backend.take_calls();
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.method() == "answer_prompt" && call.detail().contains("accept=false")),
+            "错设备请求必须直接拒绝"
+        );
+        assert!(!backend.has_call("answer_pin"), "不得把 PIN 错答给错设备");
+
+        backend.set_pair_prompt_target(Some(first));
+        backend.pair(&first).unwrap();
+        state.poll();
+        let pairing = state.pairing.clone().expect("目标设备请求应弹出");
+        assert_eq!(pairing.device.id, first);
+        state.answer_pairing(false);
+        assert!(state.pairing.is_none());
+        assert_eq!(state.pairing_target, None, "拒绝/取消后应清理目标");
+        state.poll();
+
+        backend.set_pair_prompt_target(Some(first));
+        state.pair(&first);
+        state.poll();
+        assert_eq!(state.pairing_target, Some(first));
+        assert_eq!(state.pairing.as_ref().map(|pairing| pairing.device.id), Some(first));
+        let request_id = state.pairing.as_ref().unwrap().request.id;
+        assert!(backend.answer_prompt(request_id, false).is_ok());
+        state.poll();
+        assert!(state.pairing.is_none());
+        assert_eq!(state.pairing_target, None, "PairResult 完成后应清理目标");
     }
 
     #[test]

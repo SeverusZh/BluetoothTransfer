@@ -567,36 +567,30 @@ impl Inner {
     }
 
     fn answer_prompt(&self, request: PinRequestId, accept: bool) -> Result<(), BtError> {
-        let pending = self
+        let mut pending = self
             .prompt
             .pending
             .lock()
-            .map_err(|_| BtError::internal("配对应答被投毒"))?
-            .take();
-        match pending {
-            Some(pending) if pending.id == request.0 && pending.kind == PinPromptKind::Pin && accept => {
-                if let Ok(mut slot) = self.prompt.pending.lock() {
-                    *slot = Some(pending);
-                }
-                Err(BtError::invalid("PIN 配对请使用 answer_pin"))
-            }
-            Some(pending) if pending.id == request.0 => {
-                let reply = if accept {
-                    PromptReply::Accept
-                } else {
-                    PromptReply::Reject
-                };
-                let _ = pending.sender.send(reply);
-                Ok(())
-            }
-            Some(pending) => {
-                if let Ok(mut slot) = self.prompt.pending.lock() {
-                    *slot = Some(pending);
-                }
-                Err(BtError::not_found("配对请求编号不匹配"))
-            }
-            None => Err(BtError::not_found("没有待应答的配对请求")),
+            .map_err(|_| BtError::internal("配对应答被投毒"))?;
+        let Some(current) = pending.as_ref() else {
+            return Err(BtError::not_found("没有待应答的配对请求"));
+        };
+        if current.id != request.0 {
+            return Err(BtError::not_found("配对请求编号不匹配"));
         }
+        if current.kind == PinPromptKind::Pin && accept {
+            return Err(BtError::invalid("PIN 配对请使用 answer_pin"));
+        }
+        let Some(pending) = pending.take() else {
+            return Err(BtError::not_found("没有待应答的配对请求"));
+        };
+        let reply = if accept {
+            PromptReply::Accept
+        } else {
+            PromptReply::Reject
+        };
+        let _ = pending.sender.send(reply);
+        Ok(())
     }
 
     fn answer_pin(&self, request: PinRequestId, pin: &str) -> Result<(), BtError> {
@@ -607,31 +601,25 @@ impl Inner {
         if pin.chars().count() > 16 {
             return Err(BtError::invalid("PIN 最多 16 个字符"));
         }
-        let pending = self
+        let mut pending = self
             .prompt
             .pending
             .lock()
-            .map_err(|_| BtError::internal("配对应答被投毒"))?
-            .take();
-        match pending {
-            Some(pending) if pending.id == request.0 && pending.kind == PinPromptKind::Pin => {
-                let _ = pending.sender.send(PromptReply::Pin(pin.to_string()));
-                Ok(())
-            }
-            Some(pending) if pending.id == request.0 => {
-                if let Ok(mut slot) = self.prompt.pending.lock() {
-                    *slot = Some(pending);
-                }
-                Err(BtError::invalid("该配对请求不需要 PIN"))
-            }
-            Some(pending) => {
-                if let Ok(mut slot) = self.prompt.pending.lock() {
-                    *slot = Some(pending);
-                }
-                Err(BtError::not_found("配对请求编号不匹配"))
-            }
-            None => Err(BtError::not_found("没有待应答的配对请求")),
+            .map_err(|_| BtError::internal("配对应答被投毒"))?;
+        let Some(current) = pending.as_ref() else {
+            return Err(BtError::not_found("没有待应答的配对请求"));
+        };
+        if current.id != request.0 {
+            return Err(BtError::not_found("配对请求编号不匹配"));
         }
+        if current.kind != PinPromptKind::Pin {
+            return Err(BtError::invalid("该配对请求不需要 PIN"));
+        }
+        let Some(pending) = pending.take() else {
+            return Err(BtError::not_found("没有待应答的配对请求"));
+        };
+        let _ = pending.sender.send(PromptReply::Pin(pin.to_string()));
+        Ok(())
     }
 
     fn set_alias(&self, device: &DeviceId, alias: Option<&str>) -> Result<(), BtError> {

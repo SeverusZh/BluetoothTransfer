@@ -232,7 +232,7 @@ pub(crate) fn resolve_identity(
     resolve_sources(&sources, local_adapter)
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct PairedEnumeration {
     pub(crate) ids: HashSet<DeviceId>,
     pub(crate) unresolved: bool,
@@ -261,6 +261,21 @@ pub(crate) fn target_pair_status(device: &DeviceId, enumeration: &PairedEnumerat
     } else {
         Some(false)
     }
+}
+
+/// 普通扫描降级：整体配对枚举失败时返回空集合继续发现设备，不中止扫描。
+pub(crate) fn scan_paired_ids<T>(result: Result<PairedEnumeration, T>) -> HashSet<DeviceId> {
+    result.map(|enumeration| enumeration.ids).unwrap_or_default()
+}
+
+/// 共享剪贴板精确查询：整体枚举失败原样返回错误，结果不完整且未命中目标时返回指定的未知错误。
+pub(crate) fn query_paired_status<T>(
+    device: &DeviceId,
+    result: Result<PairedEnumeration, T>,
+    incomplete: impl FnOnce() -> T,
+) -> Result<bool, T> {
+    let enumeration = result?;
+    target_pair_status(device, &enumeration).ok_or_else(incomplete)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -624,6 +639,27 @@ mod tests {
         assert!(broken.ids.is_empty());
         assert!(broken.unresolved);
         assert_eq!(target_pair_status(&peer, &broken), None);
+
+        assert!(
+            scan_paired_ids::<()>(Err(())).is_empty(),
+            "普通扫描整体枚举失败应降级为空集"
+        );
+        assert!(scan_paired_ids(Ok::<_, ()>(collected.clone())).contains(&peer));
+        assert_eq!(
+            query_paired_status::<()>(&peer, Err(()), || ()),
+            Err(()),
+            "目标查询整体枚举失败必须返回错误进入 Unknown"
+        );
+        assert_eq!(
+            query_paired_status::<()>(&mac("AA:BB:CC:00:11:22"), Ok(collected), || ()),
+            Err(()),
+            "目标查询不完整未命中必须返回错误进入 Unknown"
+        );
+        assert_eq!(
+            query_paired_status::<()>(&other, Ok(complete.clone()), || ()),
+            Ok(false)
+        );
+        assert_eq!(query_paired_status::<()>(&peer, Ok(complete), || ()), Ok(true));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use bt_api::clipboard::{Clipboard, Content};
+use bt_api::clipboard::{Clipboard, Content, Snapshot};
 use bt_core::BtError;
 use bt_platform::{Clipboard as PlatformClipboard, ClipboardContent};
 
@@ -20,6 +20,27 @@ impl Clipboard for SystemClipboard {
 
     fn write_checked(&self, content: Content, check: &dyn Fn() -> Result<(), BtError>) -> Result<(), BtError> {
         bt_platform::clipboard::SystemClipboard.set_checked(platform_content(content), check)
+    }
+
+    fn write_checked_with_snapshot(
+        &self,
+        content: Content,
+        snapshot_needed: bool,
+        check: &dyn Fn(&Snapshot) -> Result<(), BtError>,
+    ) -> Result<(), BtError> {
+        bt_platform::clipboard::SystemClipboard.set_checked_with_snapshot(
+            platform_content(content),
+            snapshot_needed,
+            &|snapshot| {
+                let converted = match snapshot {
+                    None => Snapshot::Empty,
+                    Some(ClipboardContent::Text(text)) => Snapshot::Text(text.clone()),
+                    Some(ClipboardContent::Paths(paths)) => Snapshot::Files(paths.clone()),
+                    Some(ClipboardContent::Image(_)) => Snapshot::Other,
+                };
+                check(&converted)
+            },
+        )
     }
 
     fn revision(&self) -> Option<u64> {

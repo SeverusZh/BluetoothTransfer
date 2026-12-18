@@ -554,6 +554,22 @@ fn pin_prompt_reject_and_concurrent_prompt_do_not_overwrite() {
     let Event::PairPrompt { request, .. } = prompt else {
         unreachable!()
     };
+    assert!(
+        backend.answer_prompt(request.id, true).is_err(),
+        "PIN 请求禁止用 answer_prompt 接受"
+    );
+    assert!(
+        backend
+            .answer_prompt(bt_api::PinRequestId(request.id.0 + 100), false)
+            .is_err(),
+        "错请求编号不得消费悬挂请求"
+    );
+    assert!(
+        backend
+            .answer_pin(bt_api::PinRequestId(request.id.0 + 100), "1234")
+            .is_err(),
+        "错编号 PIN 不得消费悬挂请求"
+    );
     backend.pair(&second_device).unwrap();
     let second_result = drain_until(
         &events,

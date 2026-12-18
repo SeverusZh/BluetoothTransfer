@@ -378,7 +378,7 @@ fn authorization_is_rechecked_before_offer_after_allow_and_after_manifest_ok() {
     assert!(run.events.is_empty());
 
     let calls = AtomicUsize::new(0);
-    let authorized = || calls.fetch_add(1, Ordering::SeqCst) == 0;
+    let authorized = || calls.fetch_add(1, Ordering::SeqCst) < 2;
     let run = run_send_authorized(
         &st,
         encode_frame(WireKind::Allow, &[]).unwrap(),
@@ -389,14 +389,14 @@ fn authorization_is_rechecked_before_offer_after_allow_and_after_manifest_ok() {
     let kinds: Vec<WireKind> = run.outbound.iter().map(|frame| frame.kind).collect();
     assert_eq!(kinds, vec![WireKind::Offer, WireKind::Abort]);
     assert_eq!(run.outbound[1].payload, vec![ABORT_CANCELED]);
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert!(run.events.is_empty());
 
     let dir = TestDir::new("auth");
     let source_dir = dir.source_dir();
     let file_item = Content::Files(vec![write_source(&source_dir.join("note.txt"), b"data")]);
     let calls = AtomicUsize::new(0);
-    let authorized = || calls.fetch_add(1, Ordering::SeqCst) == 0;
+    let authorized = || calls.fetch_add(1, Ordering::SeqCst) < 2;
     let run = run_send_authorized(
         &st,
         encode_frame(WireKind::Allow, &[]).unwrap(),
@@ -407,11 +407,11 @@ fn authorization_is_rechecked_before_offer_after_allow_and_after_manifest_ok() {
     let kinds: Vec<WireKind> = run.outbound.iter().map(|frame| frame.kind).collect();
     assert_eq!(kinds, vec![WireKind::Offer, WireKind::Abort]);
     assert_eq!(run.outbound[1].payload, vec![ABORT_CANCELED]);
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert!(run.events.is_empty());
 
     let calls = AtomicUsize::new(0);
-    let authorized = || calls.fetch_add(1, Ordering::SeqCst) < 2;
+    let authorized = || calls.fetch_add(1, Ordering::SeqCst) < 3;
     let inbound = encode_all(&[(WireKind::Allow, Vec::new()), (WireKind::ManifestOk, Vec::new())]);
     let run = run_send_authorized(&st, inbound, Some(&file_item), authorized);
     assert_eq!(run.result.unwrap_err().kind(), BtErrorKind::Canceled);
@@ -422,7 +422,7 @@ fn authorization_is_rechecked_before_offer_after_allow_and_after_manifest_ok() {
         .outbound
         .iter()
         .all(|frame| frame.kind != WireKind::Data && frame.kind != WireKind::End));
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
     assert!(run.events.is_empty());
 }
 
@@ -558,7 +558,7 @@ fn transfer_pauses_and_aborts_when_boundary_denies_mid_data() {
     let boundary_counter = boundary_calls.clone();
     let boundary = move || {
         let current = boundary_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        current == 1
+        current <= 2
     };
     let authorized = {
         let calls = calls.clone();
@@ -616,7 +616,7 @@ fn file_send_rechecks_boundary_after_slow_read_before_data_frame() {
     let boundary_counter = boundary_calls.clone();
     let boundary = move || {
         let current = boundary_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        current < 3
+        current < 4
     };
     let authorized = move || {
         calls.fetch_add(1, Ordering::SeqCst);
@@ -647,7 +647,50 @@ fn file_send_rechecks_boundary_after_slow_read_before_data_frame() {
         "读文件后边界拒绝不得发送 Data：{kinds:?}"
     );
     assert!(!kinds.contains(&WireKind::End));
-    assert!(boundary_calls.load(Ordering::SeqCst) >= 3);
+    assert!(boundary_calls.load(Ordering::SeqCst) >= 4);
+}
+
+#[test]
+fn plan_source_completion_checks_boundary_before_offer() {
+    let dir = TestDir::new("slow-plan-boundary");
+    let cache = dir.cache();
+    let st = settings(1, 1);
+    let source_dir = dir.source_dir();
+    let path = write_source(&source_dir.join("slow-plan.txt"), b"planned");
+    let item = Content::Files(vec![path]);
+    let mut stream = MockStream::new(None, encode_frame(WireKind::Allow, &[]).unwrap());
+    let watcher = stream.clone();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let events_sink = events.clone();
+    let checked = Arc::new(AtomicUsize::new(0));
+    let authorized_counter = checked.clone();
+    let authorized = move || authorized_counter.fetch_add(1, Ordering::SeqCst) == 0;
+    let boundary_counter = checked.clone();
+    let boundary = move || boundary_counter.load(Ordering::SeqCst) == 0;
+    let emit = move |event: ShareEvent| {
+        events_sink.lock().unwrap().push(event);
+    };
+    let active = || true;
+    let transfer = Transfer {
+        settings: &st,
+        cache: &cache,
+        active: &active,
+        emit: &emit,
+    };
+    let error = transfer
+        .send_with_boundary(&mut stream, Some(&item), &authorized, &boundary)
+        .unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Canceled);
+    let kinds: Vec<WireKind> = parse_frames(&watcher.written())
+        .into_iter()
+        .map(|frame| frame.kind)
+        .collect();
+    assert!(
+        !kinds.contains(&WireKind::Offer),
+        "plan_source 后状态变化不得发送 Offer：{kinds:?}"
+    );
+    assert!(kinds.contains(&WireKind::Abort), "{kinds:?}");
+    assert_eq!(events.lock().unwrap().len(), 0);
 }
 
 #[test]

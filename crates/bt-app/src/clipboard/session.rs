@@ -4,7 +4,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use bt_api::clipboard::{Clipboard, Content, ShareEvent};
+use bt_api::clipboard::{Clipboard, Content, ShareEvent, Snapshot};
 use bt_core::{BtError, BtErrorKind, DeviceId};
 use bt_engine::clipboard::Transfer;
 use bt_transport::{BluetoothTransport, TransportStream};
@@ -527,6 +527,36 @@ impl SessionAuth {
         }
     }
 
+    /// 持锁写入前的非阻塞授权快照；撤权、停止或未知状态立即拒绝，不发起查询。
+    pub(super) fn fast_authorized(&self) -> Result<(), AuthFailure> {
+        if !self.active() {
+            return Err(AuthFailure::Stopped);
+        }
+        if self.is_revoked() {
+            self.set_failure(AuthFailure::Unpaired);
+            return Err(AuthFailure::Unpaired);
+        }
+        match self.monitor.current() {
+            PairState::Paired => match AuthFailure::from_code(self.failure.load(Ordering::Acquire)) {
+                AuthFailure::Unknown => Err(AuthFailure::Unknown),
+                AuthFailure::Unpaired => {
+                    self.set_failure(AuthFailure::Unpaired);
+                    Err(AuthFailure::Unpaired)
+                }
+                AuthFailure::Stopped => Err(AuthFailure::Stopped),
+                AuthFailure::None => Ok(()),
+            },
+            PairState::Unpaired => {
+                self.set_failure(AuthFailure::Unpaired);
+                Err(AuthFailure::Unpaired)
+            }
+            PairState::Unknown => {
+                self.set_failure(AuthFailure::Unknown);
+                Err(AuthFailure::Unknown)
+            }
+        }
+    }
+
     pub(super) fn force(&self, deadline: Duration) -> Result<(), AuthFailure> {
         if self.is_revoked() {
             self.set_failure(AuthFailure::Unpaired);
@@ -768,6 +798,7 @@ struct Watch {
     revision: Option<u64>,
     value: Option<Content>,
     echo: Option<(Content, Instant)>,
+    suppressed: Option<Content>,
 }
 
 impl Watch {
@@ -780,6 +811,7 @@ impl Watch {
             revision,
             value,
             echo: None,
+            suppressed: None,
         })
     }
 
@@ -817,6 +849,14 @@ impl Watch {
             self.value.clone_from(&content);
         }
         self.revision = revision;
+        if let Some(suppressed) = self.suppressed.as_ref() {
+            if Some(suppressed) == content.as_ref() {
+                self.suppressed = None;
+                self.echo = None;
+                return Ok(None);
+            }
+            self.suppressed = None;
+        }
         if self
             .echo
             .take()
@@ -827,22 +867,39 @@ impl Watch {
         Ok(content)
     }
 
-    fn apply(&mut self, item: Content, authorize: &dyn Fn() -> Result<(), BtError>) -> Result<(), BtError> {
-        let _guard = PUBLICATION.lock().map_err(|_| BtError::internal("更新剪贴板失败"))?;
+    fn apply(
+        &mut self,
+        item: Content,
+        authorize: &dyn Fn() -> Result<(), BtError>,
+        authorize_fast: &dyn Fn() -> Result<(), BtError>,
+    ) -> Result<(), BtError> {
         authorize()?;
         if self.changed()? {
             return Err(BtError::busy("本机有更新的复制，已保留本机剪贴板"));
         }
-        authorize()?;
+        let _guard = PUBLICATION.lock().map_err(|_| BtError::internal("更新剪贴板失败"))?;
+        let revision = self.revision;
+        let snapshot_needed = revision.is_none();
         let mut attempts = 0u32;
         loop {
-            let result = self.clipboard.write_checked(item.clone(), &|| {
-                if self.revision.is_some() && self.clipboard.revision() != self.revision {
-                    return Err(BtError::busy("剪贴板已更新"));
-                }
-                authorize()?;
-                Ok(())
-            });
+            let result = self
+                .clipboard
+                .write_checked_with_snapshot(item.clone(), snapshot_needed, &|snapshot| {
+                    authorize_fast()?;
+                    match revision {
+                        Some(revision) => {
+                            if self.clipboard.revision() != Some(revision) {
+                                return Err(BtError::busy("剪贴板已更新"));
+                            }
+                        }
+                        None => {
+                            if !snapshot_matches(&self.value, snapshot) {
+                                return Err(BtError::busy("剪贴板已更新"));
+                            }
+                        }
+                    }
+                    Ok(())
+                });
             match result {
                 Ok(()) => break,
                 Err(error)
@@ -853,9 +910,16 @@ impl Watch {
                     attempts += 1;
                     std::thread::sleep(WRITE_RETRY_DELAY);
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    if error.maybe_applied() {
+                        self.echo = Some((item.clone(), Instant::now()));
+                        self.suppressed = Some(item);
+                    }
+                    return Err(error);
+                }
             }
         }
+        self.suppressed = None;
         if self.revision.is_none() {
             self.value = Some(item);
         } else {
@@ -866,6 +930,15 @@ impl Watch {
             self.echo = Some((item, Instant::now()));
         }
         Ok(())
+    }
+}
+
+fn snapshot_matches(value: &Option<Content>, snapshot: &Snapshot) -> bool {
+    match (value, snapshot) {
+        (None, Snapshot::Empty) => true,
+        (Some(Content::Text(left)), Snapshot::Text(right)) => left == right,
+        (Some(Content::Files(left)), Snapshot::Files(right)) => left == right,
+        _ => false,
     }
 }
 
@@ -994,10 +1067,10 @@ fn clipboard_actor_loop(clipboard: Arc<dyn Clipboard>, logger: Option<Arc<Clipbo
 }
 
 fn apply_with_auth(watch: &mut Option<Watch>, content: Content, auth: &SessionAuth) -> Result<(), BtError> {
-    let authorize = || auth.force(PAIR_UNKNOWN_DEADLINE).map_err(AuthFailure::into_bt_error);
-    authorize()?;
     let watch = watch.as_mut().ok_or_else(|| BtError::internal("剪贴板观察未初始化"))?;
-    watch.apply(content, &authorize)
+    let authorize = || auth.force(PAIR_UNKNOWN_DEADLINE).map_err(AuthFailure::into_bt_error);
+    let authorize_fast = || auth.fast_authorized().map_err(AuthFailure::into_bt_error);
+    watch.apply(content, &authorize, &authorize_fast)
 }
 
 struct InterruptRegistration {
@@ -1355,12 +1428,16 @@ mod tests {
         let mut watch = Watch::baseline(board.clone()).unwrap();
         let remote = Content::Text("远端".into());
         board.before.store(true, Ordering::SeqCst);
-        assert!(watch.apply(remote.clone(), &|| Ok(())).is_err());
+        assert!(watch.apply(remote.clone(), &|| Ok(()), &|| Ok(())).is_err());
         assert_eq!(watch.next().unwrap(), Some(Content::Text("本地抢先".into())));
         board.after.store(true, Ordering::SeqCst);
-        watch.apply(remote.clone(), &|| Ok(())).unwrap();
+        watch.apply(remote.clone(), &|| Ok(()), &|| Ok(())).unwrap();
         assert_eq!(watch.next().unwrap(), Some(Content::Text("本地紧随".into())));
-        assert!(watch.apply(remote, &|| Err(BtError::canceled("共享已停止"))).is_err());
+        assert!(watch
+            .apply(remote, &|| Err(BtError::canceled("共享已停止")), &|| Err(
+                BtError::canceled("共享已停止")
+            ),)
+            .is_err());
         assert_eq!(board.read().unwrap(), Some(Content::Text("本地紧随".into())));
     }
 
@@ -1369,7 +1446,7 @@ mod tests {
         let board = Arc::new(Board::default());
         let value = Content::Text("x".into());
         let mut watch = Watch::baseline(board.clone()).unwrap();
-        watch.apply(value.clone(), &|| Ok(())).unwrap();
+        watch.apply(value.clone(), &|| Ok(()), &|| Ok(())).unwrap();
         board.serial.fetch_add(1, Ordering::SeqCst);
         assert_eq!(watch.next().unwrap(), None);
         board.write(value.clone()).unwrap();
@@ -1382,14 +1459,18 @@ mod tests {
         let board = Arc::new(Board::default());
         let mut watch = Watch::baseline(board.clone()).unwrap();
         board.occupied.store(2, Ordering::SeqCst);
-        watch.apply(Content::Text("远端".into()), &|| Ok(())).unwrap();
+        watch
+            .apply(Content::Text("远端".into()), &|| Ok(()), &|| Ok(()))
+            .unwrap();
         assert_eq!(board.written.load(Ordering::SeqCst), 3);
         assert_eq!(board.read().unwrap(), Some(Content::Text("远端".into())));
 
         let board = Arc::new(Board::default());
         let mut watch = Watch::baseline(board.clone()).unwrap();
         board.occupied.store(10, Ordering::SeqCst);
-        let error = watch.apply(Content::Text("远端".into()), &|| Ok(())).unwrap_err();
+        let error = watch
+            .apply(Content::Text("远端".into()), &|| Ok(()), &|| Ok(()))
+            .unwrap_err();
         assert_eq!(error.kind(), BtErrorKind::Busy);
         assert_eq!(board.written.load(Ordering::SeqCst), WRITE_RETRY_ATTEMPTS as u64 + 1);
         assert_eq!(board.read().unwrap(), None, "重试耗尽后不得写入");

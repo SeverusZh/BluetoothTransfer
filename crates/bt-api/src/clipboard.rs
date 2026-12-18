@@ -19,6 +19,25 @@ impl std::fmt::Debug for Content {
     }
 }
 
+/// 剪贴板当前内容快照；无序号平台在写入锁内重读后与基线比对。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Snapshot {
+    Empty,
+    Text(String),
+    Files(Vec<PathBuf>),
+    Other,
+}
+
+impl Snapshot {
+    pub fn from_content(content: Option<&Content>) -> Self {
+        match content {
+            None => Self::Empty,
+            Some(Content::Text(text)) => Self::Text(text.clone()),
+            Some(Content::Files(paths)) => Self::Files(paths.clone()),
+        }
+    }
+}
+
 pub trait Clipboard: Send + Sync {
     /// 在同一观察线程中标识复制操作，允许识别再次复制的相同内容。
     fn revision(&self) -> Option<u64> {
@@ -32,6 +51,21 @@ pub trait Clipboard: Send + Sync {
     fn write_checked(&self, content: Content, check: &dyn Fn() -> Result<(), BtError>) -> Result<(), BtError> {
         check()?;
         self.write(content)
+    }
+
+    /// 与 write_checked 相同，但在取得写入锁后提供当前剪贴板快照；无序号平台用它做最后本机变更核对。
+    fn write_checked_with_snapshot(
+        &self,
+        content: Content,
+        snapshot_needed: bool,
+        check: &dyn Fn(&Snapshot) -> Result<(), BtError>,
+    ) -> Result<(), BtError> {
+        let snapshot = if snapshot_needed {
+            Snapshot::from_content(self.read()?.as_ref())
+        } else {
+            Snapshot::Empty
+        };
+        self.write_checked(content, &|| check(&snapshot))
     }
 }
 

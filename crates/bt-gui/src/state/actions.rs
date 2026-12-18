@@ -130,8 +130,14 @@ impl UiState {
 
     pub fn pair(&mut self, device: &DeviceId) {
         match self.backend.pair(device) {
-            Ok(()) => self.status = "已请求配对，请确认两端提示".to_string(),
-            Err(error) => self.fail(error),
+            Ok(()) => {
+                self.pairing_target = Some(*device);
+                self.status = "已请求配对，请确认两端提示".to_string();
+            }
+            Err(error) => {
+                self.pairing_target = None;
+                self.fail(error);
+            }
         }
     }
 
@@ -157,6 +163,7 @@ impl UiState {
                 if accept {
                     self.info("已允许配对");
                 } else {
+                    self.pairing_target = None;
                     self.info("已拒绝配对");
                 }
             }

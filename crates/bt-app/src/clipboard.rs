@@ -88,13 +88,19 @@ impl EventStore {
                 return;
             }
             match &event {
-                ShareEvent::Progress { .. } => {
-                    if let Some(index) = state
-                        .queue
-                        .iter()
-                        .position(|queued| matches!(queued, ShareEvent::Progress { .. }))
-                    {
-                        state.queue[index] = event;
+                ShareEvent::Progress { sending, kind, .. } => {
+                    let same_series = matches!(
+                        state.queue.back(),
+                        Some(ShareEvent::Progress {
+                            sending: queued_sending,
+                            kind: queued_kind,
+                            ..
+                        }) if *queued_sending == *sending && *queued_kind == *kind
+                    );
+                    if same_series {
+                        if let Some(last) = state.queue.back_mut() {
+                            *last = event;
+                        }
                     } else if state.queue.len() < EVENT_QUEUE_CAPACITY {
                         state.queue.push_back(event);
                     }
@@ -307,6 +313,25 @@ fn event_channel() -> (EventSink, ShareEventReceiver, EventQueueGuard) {
     )
 }
 
+struct GenerationControl {
+    active: Arc<AtomicBool>,
+    wake: Sender<()>,
+    interrupt: Arc<Mutex<Option<session::InterruptFn>>>,
+    events: Arc<EventStore>,
+}
+
+impl GenerationControl {
+    fn cancel(&self) {
+        self.active.store(false, Ordering::Release);
+        let _ = self.wake.try_send(());
+        let interrupt = self.interrupt.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(interrupt) = interrupt {
+            interrupt();
+        }
+        self.events.close();
+    }
+}
+
 struct GenerationGate {
     state: Mutex<GenerationState>,
     cv: Condvar,
@@ -315,16 +340,25 @@ struct GenerationGate {
 struct GenerationState {
     latest: u64,
     active: bool,
+    active_control: Option<Arc<GenerationControl>>,
 }
 
 struct GenerationLease {
     gate: Arc<GenerationGate>,
+    control: Arc<GenerationControl>,
 }
 
 impl Drop for GenerationLease {
     fn drop(&mut self) {
         if let Ok(mut state) = self.gate.state.lock() {
             state.active = false;
+            if state
+                .active_control
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &self.control))
+            {
+                state.active_control = None;
+            }
         }
         self.gate.cv.notify_all();
     }
@@ -337,11 +371,14 @@ impl GenerationGate {
         };
         state.latest = state.latest.saturating_add(1);
         let id = state.latest;
+        if let Some(active) = state.active_control.as_ref() {
+            active.cancel();
+        }
         self.cv.notify_all();
         id
     }
 
-    fn acquire(self: &Arc<Self>, id: u64) -> Option<GenerationLease> {
+    fn acquire(self: &Arc<Self>, id: u64, control: Arc<GenerationControl>) -> Option<GenerationLease> {
         let Ok(mut state) = self.state.lock() else {
             return None;
         };
@@ -351,7 +388,11 @@ impl GenerationGate {
             }
             if !state.active {
                 state.active = true;
-                return Some(GenerationLease { gate: Arc::clone(self) });
+                state.active_control = Some(control.clone());
+                return Some(GenerationLease {
+                    gate: Arc::clone(self),
+                    control,
+                });
             }
             state = self.cv.wait(state).ok()?;
         }
@@ -369,6 +410,7 @@ fn generation_gate(key: &Path) -> Arc<GenerationGate> {
                 state: Mutex::new(GenerationState {
                     latest: 0,
                     active: false,
+                    active_control: None,
                 }),
                 cv: Condvar::new(),
             })
@@ -428,7 +470,13 @@ pub(crate) fn start_with_factory(
     let (wake, stop) = bounded(1);
     let active = Arc::new(AtomicBool::new(true));
     let interrupt: Arc<Mutex<Option<session::InterruptFn>>> = Arc::new(Mutex::new(None));
-    let logger = Arc::new(ClipboardLog::open(&paths.clipboard_log_dir));
+    let log_dir = paths.clipboard_log_dir.clone();
+    let control = Arc::new(GenerationControl {
+        active: active.clone(),
+        wake: wake.clone(),
+        interrupt: interrupt.clone(),
+        events: event_queue.store.clone(),
+    });
     let gate = generation_gate(&paths.data_dir);
     let generation = gate.register();
     let worker = Worker {
@@ -440,14 +488,17 @@ pub(crate) fn start_with_factory(
         active: active.clone(),
         stop,
         interrupt: interrupt.clone(),
-        logger: Some(logger),
+        logger: None,
+        log_dir,
         factory,
         actor: OnceLock::new(),
     };
     let handle = std::thread::Builder::new().name("bt-clipboard".into()).spawn(move || {
-        let Some(lease) = gate.acquire(generation) else {
+        let Some(lease) = gate.acquire(generation, control) else {
             return;
         };
+        let mut worker = worker;
+        worker.logger = Some(Arc::new(ClipboardLog::open(&worker.log_dir)));
         worker.run();
         drop(worker);
         drop(lease);
@@ -472,6 +523,7 @@ struct Worker {
     stop: Receiver<()>,
     interrupt: Arc<Mutex<Option<session::InterruptFn>>>,
     logger: Option<Arc<ClipboardLog>>,
+    log_dir: PathBuf,
     factory: TransportFactory,
     actor: OnceLock<ClipboardActor>,
 }
