@@ -1105,3 +1105,54 @@ fn share_waiting_recovers_and_closes_before_or_after_connected() {
     drop(state);
     harness.cleanup();
 }
+
+#[test]
+fn share_unsupported_error_sets_error_status_and_never_connected() {
+    let (mut state, harness) = share_state("unsupported-event");
+    let message = "平台不支持：Linux 剪贴板当前需要 X11/XWayland（未检测到 DISPLAY）";
+    state.apply_share_event(ShareEvent::Error(message.to_string()));
+    assert_eq!(state.share.status, ShareStatus::Error);
+    assert!(state.share.error.as_deref().is_some_and(|text| text.contains(message)));
+    assert!(!state.share.session_connected);
+    assert!(state
+        .share
+        .log
+        .entries()
+        .any(|entry| entry.level == ShareLogLevel::Error && entry.message.contains("X11/XWayland")));
+    drop(state);
+    harness.cleanup();
+}
+
+#[test]
+fn share_unsupported_start_reason_is_reported_without_generic_wrapper() {
+    let root = temp_root("unsupported-start");
+    let paths = bt_app::AppPaths::under(&root);
+    paths.create_dirs().unwrap();
+    let backend = Arc::new(bt_api::MockBackend::default());
+    let config = backend.config();
+    let peer = DeviceId::parse("AA:BB:CC:DD:EE:2F").unwrap();
+    let saved = ClipboardSettings {
+        enabled: true,
+        peer: Some(peer),
+        ..ClipboardSettings::default()
+    };
+    bt_app::clipboard::save_settings(&paths, &saved).unwrap();
+    let reason = "Linux 剪贴板当前需要 X11/XWayland（未检测到 DISPLAY）";
+    let state = UiState::new_with_share_block(
+        backend,
+        Some(root.clone()),
+        Some(paths),
+        config,
+        bt_platform::SendRequest::default(),
+        Some(reason.to_string()),
+    );
+    assert!(!state.share.sharing_active());
+    assert_eq!(state.share.status, ShareStatus::Error);
+    assert_eq!(state.share.error.as_deref(), Some(reason));
+    assert!(state
+        .share
+        .log
+        .entries()
+        .any(|entry| entry.level == ShareLogLevel::Error && entry.message == reason));
+    let _ = std::fs::remove_dir_all(&root);
+}

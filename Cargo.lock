@@ -527,6 +527,7 @@ dependencies = [
  "crossbeam-channel",
  "image",
  "ksni",
+ "libc",
  "notify-rust",
  "rfd",
  "serde",

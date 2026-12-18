@@ -68,6 +68,7 @@ impl Role {
 
 pub(super) enum SessionFailure {
     BeforeOnline(String),
+    Unsupported(BtError),
     Online(BtError),
 }
 
@@ -833,6 +834,7 @@ impl Watch {
         let (value, baseline_snapshot) = if revision.is_none() {
             match clipboard.snapshot() {
                 Ok(snapshot) => (content_from_snapshot(&snapshot), Some(snapshot)),
+                Err(error) if error.kind() == BtErrorKind::Unsupported => return Err(error),
                 Err(_) => (None, None),
             }
         } else {
@@ -861,6 +863,7 @@ impl Watch {
         let content = if revision.is_none() {
             let snapshot = match self.clipboard.snapshot() {
                 Ok(snapshot) => snapshot,
+                Err(error) if error.kind() == BtErrorKind::Unsupported => return Err(error),
                 Err(_) => return Ok(None),
             };
             if self.baseline_snapshot.is_none() {
@@ -1237,10 +1240,11 @@ impl Worker {
             let reason = match &result {
                 Ok(()) => "stopped",
                 Err(SessionFailure::BeforeOnline(_)) => "before_online",
+                Err(SessionFailure::Unsupported(_)) => "unsupported",
                 Err(SessionFailure::Online(error)) => error_reason(error),
             };
             let code = match &result {
-                Err(SessionFailure::Online(error)) => numeric_code(error),
+                Err(SessionFailure::Unsupported(error)) | Err(SessionFailure::Online(error)) => numeric_code(error),
                 _ => 0,
             };
             logger.record(role.log_label(), "session", reason, code, duration_ms(started));
@@ -1285,9 +1289,13 @@ impl Worker {
             .clipboard_actor()
             .map_err(|error| SessionFailure::BeforeOnline(baseline_issue(role, &error)))?;
         let baseline_started = Instant::now();
-        actor
-            .reset()
-            .map_err(|error| SessionFailure::BeforeOnline(baseline_issue(role, &error)))?;
+        actor.reset().map_err(|error| {
+            if error.kind() == BtErrorKind::Unsupported {
+                SessionFailure::Unsupported(error)
+            } else {
+                SessionFailure::BeforeOnline(baseline_issue(role, &error))
+            }
+        })?;
         if let Some(logger) = self.logger.as_ref() {
             logger.record(role.log_label(), "baseline", "ok", 0, duration_ms(baseline_started));
         }
@@ -1315,6 +1323,9 @@ impl Worker {
                         read_failed = false;
                         item
                     }
+                    Err(error) if error.kind() == BtErrorKind::Unsupported => {
+                        return Err(SessionFailure::Unsupported(error));
+                    }
                     Err(_) => {
                         if !read_failed {
                             self.emit(ShareEvent::Error("暂时无法读取剪贴板，将自动重试".into()));
@@ -1325,8 +1336,23 @@ impl Worker {
                 };
                 transfer.send_with_boundary(stream, item.as_ref(), &authorized, &boundary)
             } else {
-                let mut apply = |item: Content| actor.apply(item, auth.clone(), role.log_label());
-                transfer.receive_with_boundary(stream, &mut apply, &authorized, &boundary)
+                let apply_error: Arc<Mutex<Option<BtError>>> = Arc::new(Mutex::new(None));
+                let mut apply = |item: Content| {
+                    let result = actor.apply(item, auth.clone(), role.log_label());
+                    if let Err(error) = &result {
+                        if error.kind() == BtErrorKind::Unsupported {
+                            if let Ok(mut slot) = apply_error.lock() {
+                                *slot = Some(error.clone());
+                            }
+                        }
+                    }
+                    result
+                };
+                let outcome = transfer.receive_with_boundary(stream, &mut apply, &authorized, &boundary);
+                if let Some(error) = apply_error.lock().ok().and_then(|mut slot| slot.take()) {
+                    return Err(SessionFailure::Unsupported(error));
+                }
+                outcome
             };
             if let Err(error) = outcome {
                 let failure = auth.failure();
@@ -2361,5 +2387,63 @@ mod tests {
             "Watch 的读取与序号查询必须在同一固定线程"
         );
         drop(actor);
+    }
+    struct UnsupportedWatchBoard {
+        snapshot: Mutex<Result<Snapshot, BtError>>,
+        prepare_unsupported: bool,
+    }
+
+    impl Clipboard for UnsupportedWatchBoard {
+        fn read(&self) -> Result<Option<Content>, BtError> {
+            Err(BtError::unsupported(
+                "Linux 剪贴板当前需要 X11/XWayland（未检测到 DISPLAY）",
+            ))
+        }
+
+        fn snapshot(&self) -> Result<Snapshot, BtError> {
+            self.snapshot.lock().unwrap().clone()
+        }
+
+        fn write(&self, _content: Content) -> Result<(), BtError> {
+            Err(BtError::unsupported(
+                "Linux 剪贴板当前需要 X11/XWayland（未检测到 DISPLAY）",
+            ))
+        }
+
+        fn prepare_write(&self, content: Content) -> Result<Box<dyn bt_api::clipboard::PreparedWrite + '_>, BtError> {
+            if self.prepare_unsupported {
+                return Err(BtError::unsupported(
+                    "Linux 剪贴板当前需要 X11/XWayland（未检测到 DISPLAY）",
+                ));
+            }
+            Ok(bt_api::clipboard::legacy_prepared(self, content))
+        }
+    }
+
+    #[test]
+    fn watch_propagates_unsupported_snapshot_and_write_errors() {
+        let board = Arc::new(UnsupportedWatchBoard {
+            snapshot: Mutex::new(Err(BtError::unsupported(
+                "Linux 剪贴板当前需要 X11/XWayland（未检测到 DISPLAY）",
+            ))),
+            prepare_unsupported: true,
+        });
+        let error = match Watch::baseline(board.clone()) {
+            Ok(_) => panic!("Unsupported 快照不得被吞成空基线"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), BtErrorKind::Unsupported);
+        *board.snapshot.lock().unwrap() = Ok(Snapshot::Empty);
+        let mut watch = Watch::baseline(board.clone()).unwrap();
+        *board.snapshot.lock().unwrap() = Err(BtError::unsupported(
+            "Linux 剪贴板当前需要 X11/XWayland（未检测到 DISPLAY）",
+        ));
+        let error = watch.next().unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Unsupported);
+        *board.snapshot.lock().unwrap() = Ok(Snapshot::Empty);
+        let error = watch
+            .apply(Content::Text("远端".into()), &|| Ok(()), &|| Ok(()))
+            .unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Unsupported);
     }
 }

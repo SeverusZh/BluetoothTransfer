@@ -461,6 +461,11 @@ pub(crate) fn start_with_factory(
     factory: TransportFactory,
 ) -> Result<Sharing, BtError> {
     settings.validate()?;
+    if let Err(error) = clipboard.snapshot() {
+        if error.kind() == BtErrorKind::Unsupported {
+            return Err(error);
+        }
+    }
     let peer = settings
         .peer
         .filter(|_| settings.enabled)
@@ -854,6 +859,17 @@ impl Worker {
             Err(SessionFailure::BeforeOnline(reason)) => {
                 self.log(role.log_label(), "session", "before_online", 0, duration_ms(started));
                 self.emit(ShareEvent::ConnectionIssue(reason));
+            }
+            Err(SessionFailure::Unsupported(error)) => {
+                self.log(
+                    role.log_label(),
+                    "session",
+                    "unsupported",
+                    numeric_code(&error),
+                    duration_ms(started),
+                );
+                self.active.store(false, Ordering::Release);
+                self.emit(ShareEvent::Error(format!("平台不支持：{}", error.message())));
             }
             Err(SessionFailure::Online(error)) => {
                 if !matches!(error.kind(), BtErrorKind::Io | BtErrorKind::Timeout) {

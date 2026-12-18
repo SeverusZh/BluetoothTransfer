@@ -2799,3 +2799,83 @@ fn lock_wait_external_update_caught_by_final_revision_or_snapshot_check() {
         });
     }
 }
+
+struct UnsupportedClipboard;
+
+impl Clipboard for UnsupportedClipboard {
+    fn snapshot(&self) -> Result<Snapshot, BtError> {
+        Err(BtError::unsupported(
+            "Linux 剪贴板当前需要 X11/XWayland（未检测到 DISPLAY）",
+        ))
+    }
+
+    fn read(&self) -> Result<Option<Content>, BtError> {
+        Err(BtError::unsupported(
+            "Linux 剪贴板当前需要 X11/XWayland（未检测到 DISPLAY）",
+        ))
+    }
+
+    fn write(&self, _content: Content) -> Result<(), BtError> {
+        Err(BtError::unsupported(
+            "Linux 剪贴板当前需要 X11/XWayland（未检测到 DISPLAY）",
+        ))
+    }
+
+    fn prepare_write(&self, content: Content) -> Result<Box<dyn bt_api::clipboard::PreparedWrite + '_>, BtError> {
+        Ok(bt_api::clipboard::legacy_prepared(self, content))
+    }
+}
+
+#[test]
+fn unsupported_clipboard_fails_start_before_creating_session() {
+    let root = Scratch::new();
+    let paths = AppPaths::under(&root.0);
+    let settings = ClipboardSettings {
+        enabled: true,
+        peer: Some(A),
+        ..Default::default()
+    };
+    let factory: TransportFactory = Arc::new(|| Err(BtError::unsupported("测试不应启动传输")));
+    let error = match start_with_factory(&paths, settings, Arc::new(UnsupportedClipboard), factory) {
+        Ok(_) => panic!("Unsupported 剪贴板不得启动共享会话"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), BtErrorKind::Unsupported);
+    assert!(error.message().contains("X11/XWayland"));
+}
+
+#[test]
+fn unsupported_clipboard_runtime_emits_error_and_never_connected() {
+    let root = Scratch::new();
+    let board = Arc::new(UnsupportedClipboard);
+    let (worker, share) = endpoint(A, board, &root);
+    let radio = transport(A);
+    let (mut peer, stream) = pipe_pair();
+    peer.set_timeouts(Some(Duration::from_secs(2)), None).unwrap();
+    thread::scope(|scope| {
+        scope.spawn(|| worker.handle(&radio, Box::new(Link(stream, A)), false));
+        peer.write_all(b"BTCLIP\x01?").unwrap();
+        let mut ack = [0u8; 8];
+        peer.read_exact(&mut ack).unwrap();
+        let error = wait(&share, |event| matches!(event, ShareEvent::Error(_)));
+        match error {
+            ShareEvent::Error(message) => {
+                assert!(message.contains("平台不支持："), "{message}");
+                assert!(message.contains("X11/XWayland"), "{message}");
+            }
+            other => panic!("应为 Error 事件，实际 {other:?}"),
+        }
+        let deadline = Instant::now() + Duration::from_millis(300);
+        loop {
+            match share.events.recv_deadline(deadline) {
+                Ok(ShareEvent::Connected) => panic!("Unsupported 剪贴板绝不得发出 Connected"),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(
+            !share.active.load(Ordering::SeqCst),
+            "运行期 Unsupported 必须立即中止共享"
+        );
+    });
+}

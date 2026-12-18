@@ -491,6 +491,11 @@ impl UiState {
             }
             ShareEvent::Error(message) => {
                 self.share.progress = None;
+                if message.starts_with("平台不支持：") {
+                    self.share.status = ShareStatus::Error;
+                    self.share.connection_issue = None;
+                    self.share.session_connected = false;
+                }
                 let text = format!("共享剪贴板出错：{message}");
                 self.share.error = Some(text.clone());
                 self.share.log.push(ShareLogLevel::Error, text);

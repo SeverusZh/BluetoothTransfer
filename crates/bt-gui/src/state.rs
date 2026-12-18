@@ -11,7 +11,8 @@ use bt_api::{
     ReceiveAsk, RecordQuery, ScanOptions, SelftestReport, SendItem, SharedBackend, Stats,
 };
 use bt_core::{
-    now_rfc3339, BtError, Channel, Config, DeviceId, Direction, Record, RecordKind, RecordStatus, SendSource,
+    now_rfc3339, BtError, BtErrorKind, Channel, Config, DeviceId, Direction, Record, RecordKind, RecordStatus,
+    SendSource,
 };
 use crossbeam_channel::{Receiver, Sender};
 
@@ -423,8 +424,26 @@ impl UiState {
                 share::blocked_share_starter(reason),
             );
         }
-        // 提前在界面线程初始化剪贴板对象，Linux 上选区所有权依赖常驻对象。
-        let _ = bt_platform::clipboard::warmup();
+        // Linux 平台在缺少 X11 DISPLAY 时会在 warmup 返回 Unsupported，必须透传到共享页面而不是吞掉。
+        if let Err(error) = bt_platform::clipboard::warmup() {
+            if error.kind() == BtErrorKind::Unsupported {
+                let message = error.message().to_string();
+                let mut state = Self::build(
+                    backend,
+                    data_dir,
+                    app_paths,
+                    default_config,
+                    own_request,
+                    crate::clipboard::system_clipboard(),
+                    share::blocked_share_starter(message.clone()),
+                );
+                if !state.share.saved.enabled {
+                    state.share.error = Some(message.clone());
+                    state.share.log.push(share::ShareLogLevel::Error, message);
+                }
+                return state;
+            }
+        }
         Self::new_with_clipboard(
             backend,
             data_dir,
