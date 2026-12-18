@@ -47,6 +47,7 @@ $BT_HOME/.config/BluetoothTransfer/
 $BT_HOME/.local/share/BluetoothTransfer/
   records.db
   logs/
+  clipboard-logs/            共享剪贴板独立诊断日志
   journal/send-journal.bin   BTJ1 续传索引
   pending/
   auth.token    OPP 认证密码，权限 0600
@@ -131,7 +132,7 @@ JSON：
 bt devices pair <ADDR> [--pin <PIN>] [--json]
 ```
 
-发起配对并等待结果。确认类请求在非交互环境自动接受；PIN 类请求用 `--pin` 回填，未提供时在交互终端提示输入，非交互环境返回用法错误。PIN 经 `answer_pin` 传到传输层，不写入日志、JSON 与记录；值仍会出现在进程参数中，敏感场合避免在共享主机上使用。
+发起配对并等待结果。确认类请求（确认与匹配口令）必须由用户在交互终端明确确认；非交互环境不会自动接受，`--pin` 也不能用于自动核码并返回用法错误。只有 PIN 类请求使用 `--pin` 回填，未提供时在交互终端提示输入，非交互环境返回用法错误。PIN 经 `answer_pin` 传到传输层，不写入日志、JSON 与记录；值仍会出现在进程参数中，敏感场合避免在共享主机上使用。交互终端会显示六位匹配口令供核对。
 
 JSON：
 
@@ -411,7 +412,7 @@ bt --help
 | `scan_finished` | `count` |
 | `device_list` | `devices` |
 | `device_updated` | `device` |
-| `pair_prompt` | `request`、`device`、`kind` |
+| `pair_prompt` | `request`、`device`、`kind`；`request.kind` 与顶层 `kind` 的匹配口令只输出 `passkey`，不含六位数值 |
 | `pair_result` | `device_id`、`ok`、`error` |
 | `assistant_state_changed` | `device_id`、`state` |
 | `job_added` | `job` |

@@ -165,12 +165,19 @@ pub fn event_to_json(event: &bt_api::Event) -> Value {
         Event::ScanFinished { count } => json!({ "type": "scan_finished", "count": count }),
         Event::DeviceList(devices) => json!({ "type": "device_list", "devices": devices }),
         Event::DeviceUpdated(device) => json!({ "type": "device_updated", "device": device }),
-        Event::PairPrompt { request, device, kind } => json!({
-            "type": "pair_prompt",
-            "request": request,
-            "device": device,
-            "kind": kind,
-        }),
+        Event::PairPrompt { request, device, kind } => {
+            let kind = redacted_prompt_kind(kind);
+            json!({
+                "type": "pair_prompt",
+                "request": {
+                    "id": request.id,
+                    "device": request.device,
+                    "kind": kind,
+                },
+                "device": device,
+                "kind": kind,
+            })
+        }
         Event::PairResult { device_id, ok, error } => json!({
             "type": "pair_result",
             "device_id": device_id,
@@ -225,9 +232,38 @@ pub fn event_to_json(event: &bt_api::Event) -> Value {
     }
 }
 
+fn redacted_prompt_kind(kind: &bt_api::PinPromptKind) -> &'static str {
+    match kind {
+        bt_api::PinPromptKind::Pin => "pin",
+        bt_api::PinPromptKind::Confirm => "confirm",
+        bt_api::PinPromptKind::Passkey(_) => "passkey",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pair_prompt_event_redacts_passkey_in_both_kind_fields() {
+        let device_id = bt_core::DeviceId::parse("AA:BB:CC:DD:EE:01").unwrap();
+        let request = bt_api::PinRequest {
+            id: bt_api::PinRequestId(7),
+            device: device_id,
+            kind: bt_api::PinPromptKind::Passkey(123456),
+        };
+        let event = bt_api::Event::PairPrompt {
+            request,
+            device: bt_api::Device::new(device_id, "Peer"),
+            kind: bt_api::PinPromptKind::Passkey(123456),
+        };
+        let value = event_to_json(&event);
+        let text = value.to_string();
+        assert!(!text.contains("123456"), "配对事件不得包含匹配口令：{text}");
+        assert_eq!(value["kind"], "passkey");
+        assert_eq!(value["request"]["kind"], "passkey");
+        assert_eq!(value["request"]["id"], 7);
+    }
 
     #[test]
     fn output_mode_is_detected_before_parsing() {

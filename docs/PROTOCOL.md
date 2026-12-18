@@ -114,6 +114,12 @@ HELLO 之后发生连接中断、协议错误、读取超时、对端 ERROR 或�
 
 `Reject` 的原因 0、1、2 依次表示请求无效、文件数过多和缓存不可用。`Complete` 的状态和原因组合为 `0,0` 表示成功，`1,1` 表示无法应用。`Abort` 的原因 0、1、2 依次表示业务错误、取消和协议错误。拒收、超限、写入失败或业务中止后可以继续下一轮。取消、连接中断、协议或帧错误会终止当前连接。
 
+线协议版本仍固定为 v1，帧头、类型编号与字节布局不变。配对状态按代由单线程实时刷新：空闲间隔约 5 秒，建立会话后约 1 秒；查询失败按未知处理，不视为已取消配对，未知期间暂停敏感操作并限时重试，明确未配对立即中止。握手前后、发送 Offer 前、收到 Allow 后、收到或发出 ManifestOk 后以及写回系统剪贴板前都会强制重新查询，不能依赖缓存绕过撤权。
+
+超时预算按阶段区分：SDP 查询 5 秒、RFCOMM 拨号 8 秒、握手读写各 10 秒、在线读取 20 秒、在线写入 15 秒、空闲总预算 30 秒；保留 400 毫秒 Empty 往返节奏。读取超时后继续保留已读的半帧偏移并基于空闲预算重试，避免把剩余半帧误当成新帧；写入超时直接终止连接，不重发整帧，避免重复写入对端。写回在真实写入回执（Windows 含写入后复核）返回后才保留接收缓存并发送 `Complete`，剪贴板被占用类失败才有限重试。
+
+共享诊断日志与协议无关：写入 `AppPaths` 下的独立 `clipboard-logs/` 目录，单文件约 1 MiB、轮转三代，只记录固定阶段、原因、耗时、角色与数值码，不记录原始错误文本、蓝牙地址、文件路径、口令或剪贴板/文件内容。
+
 ## 接收半成品 sidecar
 
 文件名为清洗后的文件名加 .btpart，sidecar 为同名加 .meta，二进制定长 53 字节，小端。
@@ -211,7 +217,8 @@ CONNECT 收到 0x41 时解析 AuthChallenge 的 nonce 标签 0x00，长度 16。
 | 配对提示 | Agent1 回调 | PairingRequested 回调 | 回调 |
 | 按 UUID 查通道 | L2CAP SDP 查询 | GetRfcommServicesForIdAsync | 可配置 |
 | RFCOMM 连接 | AF_BLUETOOTH 加 BTPROTO_RFCOMM | StreamSocket | 内存流 |
-| 连接保护级别 | BT_SECURITY socket 选项 | SocketProtectionLevel | 忽略 |
+| 连接保护级别 | BT_SECURITY socket 选项，剪贴板拨号 HIGH | SocketProtectionLevel，剪贴板双向认证加密 | 忽略 |
+| 配对状态查询 | Device1.Paired 实时属性，失败返回未知 | IsPaired 加实时已配对列表，失败返回未知 | 可配置三态 |
 | 连接超时 | 非阻塞 connect 加 poll | 后台线程等待加超时 | 忽略 |
 | 服务注册 | ProfileManager1 加 Profile1.NewConnection | RfcommServiceProvider 加 StreamSocketListener | 内存 handler |
 | 读超时 | SO_RCVTIMEO | 无 API，依赖上层空闲超时 | 可配置 |
@@ -229,6 +236,8 @@ CONNECT 收到 0x41 时解析 AuthChallenge 的 nonce 标签 0x00，长度 16。
 - OPP 与真实 Android、Windows、车机接收端的互操作。
 
 验收这些路径需要一台有蓝牙适配器的 Linux 主机与一台 Windows 主机，并记录设备型号与操作步骤。
+
+共享剪贴板平台安全边界：Windows 入站优先采用套接字系统地址，仅对明确 Bluetooth 类型的主机名接受严格整串地址，经典复合 ID 仅在验证本机段匹配后兜底，地址冲突、指向本机或未知格式一律拒绝；应用内配对包含 `ConfirmPinMatch`，复用六位匹配口令弹窗并只接受明确同意。Linux 标准 `DisplayYesNo` Agent 的 `request_confirmation` 传递 passkey，剪贴板角色不注册配对 Agent；拨号侧保持 `BT_SECURITY_HIGH`。BlueZ 配置文件监听把 `RequireAuthentication` 映射为 `MEDIUM`，且已连接 RFCOMM 套接字的 getsockopt 返回继承的监听等级而非实际链路等级，因此 Linux 监听侧保持拒绝低于 `MEDIUM` 的连接，不以“只收 HIGH”的伪检查替代；拨号侧 HIGH 与握手权限复核共同约束安全等级，该监听侧限制仍需真机验证实际链路等级与拒绝行为。Linux Profile1 各拒绝路径通过固定阶段与原因码回调诊断，不依赖拨号端握手失败推断。
 
 ## 体积实测
 

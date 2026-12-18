@@ -423,3 +423,122 @@ fn authorization_is_rechecked_before_offer_after_allow_and_after_manifest_ok() {
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert!(run.events.is_empty());
 }
+
+#[test]
+fn partial_frame_reads_preserve_offset_across_would_block() {
+    struct Chunked {
+        chunks: Vec<Result<Vec<u8>, std::io::ErrorKind>>,
+    }
+    impl std::io::Read for Chunked {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self.chunks.is_empty() {
+                return Ok(0);
+            }
+            match self.chunks.remove(0) {
+                Ok(bytes) => {
+                    let count = buffer.len().min(bytes.len());
+                    buffer[..count].copy_from_slice(&bytes[..count]);
+                    if count < bytes.len() {
+                        self.chunks.insert(0, Ok(bytes[count..].to_vec()));
+                    }
+                    Ok(count)
+                }
+                Err(kind) => Err(std::io::Error::from(kind)),
+            }
+        }
+    }
+    let frame = encode_frame(WireKind::Data, b"half-frame-body").unwrap();
+    let chunks = vec![
+        Ok(frame[..3].to_vec()),
+        Err(std::io::ErrorKind::WouldBlock),
+        Ok(frame[3..9].to_vec()),
+        Err(std::io::ErrorKind::TimedOut),
+        Ok(frame[9..].to_vec()),
+    ];
+    let mut reader = Chunked { chunks };
+    let decoded = read_frame(&mut reader, &|| true).unwrap();
+    assert_eq!(decoded.kind, WireKind::Data);
+    assert_eq!(decoded.payload, b"half-frame-body");
+}
+
+#[test]
+fn write_timeout_does_not_resend_partial_frame() {
+    use crate::clipboard::wire::write_all_active;
+    use bt_transport::{TransportResult, TransportStream};
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    struct TimeoutStream {
+        state: Arc<Mutex<(Vec<u8>, usize)>>,
+    }
+    impl Read for TimeoutStream {
+        fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+    impl Write for TimeoutStream {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            let mut state = self.state.lock().unwrap();
+            state.1 += 1;
+            if state.1 == 1 {
+                let count = buffer.len().min(4);
+                state.0.extend_from_slice(&buffer[..count]);
+                Ok(count)
+            } else {
+                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "模拟写超时"))
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl TransportStream for TimeoutStream {
+        fn set_timeouts(
+            &mut self,
+            _: Option<std::time::Duration>,
+            _: Option<std::time::Duration>,
+        ) -> TransportResult<()> {
+            Ok(())
+        }
+        fn peer(&self) -> Option<bt_core::DeviceId> {
+            None
+        }
+        fn close_stream(&mut self) -> TransportResult<()> {
+            Ok(())
+        }
+    }
+    let state = Arc::new(Mutex::new((Vec::new(), 0usize)));
+    let mut stream = TimeoutStream { state: state.clone() };
+    let bytes = encode_frame(WireKind::Data, b"payload").unwrap();
+    let error = write_all_active(&mut stream, &|| true, &bytes).unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Timeout);
+    let (written, calls) = state.lock().unwrap().clone();
+    assert_eq!(written.len(), 4, "只保留首次部分写入的字节");
+    assert_eq!(calls, 2, "写超时后不得重新发送整帧");
+    assert_eq!(written, bytes[..4]);
+}
+
+#[test]
+fn partial_frame_stalled_beyond_idle_budget_reports_timeout() {
+    struct PrefixThenStall {
+        sent: bool,
+    }
+    impl std::io::Read for PrefixThenStall {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if !self.sent {
+                let prefix = [7u8, 0, 0];
+                let count = buffer.len().min(prefix.len());
+                buffer[..count].copy_from_slice(&prefix[..count]);
+                self.sent = true;
+                return Ok(count);
+            }
+            Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "模拟半帧后停顿"))
+        }
+    }
+    let mut reader = PrefixThenStall { sent: false };
+    let started = std::time::Instant::now();
+    let error = read_frame(&mut reader, &|| true).unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Timeout);
+    assert!(started.elapsed() >= crate::clipboard::wire::IDLE_TIMEOUT / 2);
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}

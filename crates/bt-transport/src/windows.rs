@@ -31,6 +31,10 @@ use crate::{
     RfcommConnector, RfcommService, ServiceOptions, TransportResult, TransportStream,
 };
 
+use crate::policy::{
+    accepts_confirmation, parse_six_digit_passkey, passkey_prompt_kind, windows_clipboard_protection,
+    WindowsClipboardProtection,
+};
 use clipboard::ClipboardStream;
 
 use diagnostics::{
@@ -39,6 +43,7 @@ use diagnostics::{
 };
 
 const INCOMING_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+const SDP_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct ScanSession {
     watcher: DeviceWatcher,
@@ -216,11 +221,30 @@ impl WinRtTransport {
         service_id: &RfcommServiceId,
     ) -> Result<RfcommDeviceServicesResult, SdpLookupError> {
         // 远端服务可能在配对后才启动；SDP 缓存会漏掉新服务，服务发现必须实时查询。
-        let result = bluetooth
+        let operation = bluetooth
             .GetRfcommServicesForIdWithCacheModeAsync(service_id, BluetoothCacheMode::Uncached)
-            .map_err(|error| SdpLookupError::winrt("服务发现", "GetRfcommServicesForIdWithCacheModeAsync", error))?
-            .join()
             .map_err(|error| SdpLookupError::winrt("服务发现", "GetRfcommServicesForIdWithCacheModeAsync", error))?;
+        let cancel = operation.clone();
+        let deadline = Instant::now() + SDP_TIMEOUT;
+        let result = match clipboard::await_winrt(
+            operation.into_future(),
+            || {
+                let _ = cancel.Cancel();
+            },
+            deadline,
+        )
+        .map_err(|_| SdpLookupError::Timeout)?
+        {
+            Some(Ok(result)) => result,
+            Some(Err(error)) => {
+                return Err(SdpLookupError::winrt(
+                    "服务发现",
+                    "GetRfcommServicesForIdWithCacheModeAsync",
+                    error,
+                ))
+            }
+            None => return Err(SdpLookupError::Timeout),
+        };
         let status = result
             .Error()
             .map_err(|error| SdpLookupError::winrt("服务发现", "RfcommDeviceServicesResult.Error", error))?;
@@ -361,8 +385,8 @@ impl Discovery for WinRtTransport {
         (address != 0).then(|| u64_to_device_id(address))
     }
 
-    fn is_paired(&self, device: &DeviceId) -> bool {
-        query_system_paired(device)
+    fn query_paired(&self, device: &DeviceId) -> TransportResult<bool> {
+        query_system_paired_result(device, Instant::now() + INCOMING_QUERY_TIMEOUT)
     }
 }
 
@@ -384,7 +408,7 @@ impl Pairing for WinRtTransport {
                 },
             ))
             .map_err(winrt_error)?;
-        let kinds = DevicePairingKinds::ConfirmOnly | DevicePairingKinds::ProvidePin | DevicePairingKinds::DisplayPin;
+        let kinds = pairing_kinds();
         let result = custom
             .PairAsync(kinds)
             .map_err(winrt_error)?
@@ -432,6 +456,13 @@ impl Pairing for WinRtTransport {
     }
 }
 
+fn pairing_kinds() -> DevicePairingKinds {
+    DevicePairingKinds::ConfirmOnly
+        | DevicePairingKinds::ProvidePin
+        | DevicePairingKinds::DisplayPin
+        | DevicePairingKinds::ConfirmPinMatch
+}
+
 fn handle_pairing_request(
     args: &DevicePairingRequestedEventArgs,
     device: DeviceId,
@@ -450,15 +481,19 @@ fn handle_pairing_request(
     };
     match pairing_kind {
         DevicePairingKinds::ConfirmOnly => {
-            if ask(PairPromptKind::Confirm).accepted() {
+            if accepts_confirmation(&ask(PairPromptKind::Confirm)) {
                 let _ = args.Accept();
             }
         }
-        DevicePairingKinds::DisplayPin => {
-            if let Ok(pin) = args.Pin() {
-                let _ = ask(PairPromptKind::Passkey(parse_passkey(&pin.to_string())));
-            }
-            if ask(PairPromptKind::Confirm).accepted() {
+        DevicePairingKinds::DisplayPin | DevicePairingKinds::ConfirmPinMatch => {
+            let passkey = args
+                .Pin()
+                .ok()
+                .and_then(|pin| parse_six_digit_passkey(&pin.to_string()));
+            let Some(prompt_kind) = passkey_prompt_kind(passkey) else {
+                return;
+            };
+            if accepts_confirmation(&ask(prompt_kind)) {
                 let _ = args.Accept();
             }
         }
@@ -469,7 +504,7 @@ fn handle_pairing_request(
             _ => {}
         },
         _ => {
-            if ask(PairPromptKind::Confirm).accepted() {
+            if accepts_confirmation(&ask(PairPromptKind::Confirm)) {
                 let _ = args.Accept();
             }
         }
@@ -492,8 +527,16 @@ impl RfcommConnector for WinRtTransport {
         uuid: &str,
         options: ServiceOptions,
     ) -> TransportResult<Box<dyn TransportStream>> {
-        if self.clipboard && !self.is_paired(device) {
-            return Err(BtError::permission("剪贴板通道要求设备已在系统中配对"));
+        if self.clipboard {
+            match self.query_paired(device) {
+                Ok(true) => {}
+                Ok(false) => return Err(BtError::permission("剪贴板通道要求设备已在系统中配对")),
+                Err(_) => {
+                    return Err(BtError::permission(
+                        "无法确认共享主机配对状态；请确认蓝牙服务正常后重试",
+                    ))
+                }
+            }
         }
         let clipboard = self.clipboard;
         let map_error = |stage: &'static str, method: &'static str, error: windows::core::Error| {
@@ -514,11 +557,11 @@ impl RfcommConnector for WinRtTransport {
             .GetAt(0)
             .map_err(|error| map_error("服务枚举", "RfcommDeviceServicesResult.GetAt", error))?;
         let protection = if self.clipboard {
-            match options.protection {
-                ProtectionLevel::Plain => return Err(BtError::permission("剪贴板通道要求蓝牙认证加密")),
-                ProtectionLevel::Auto | ProtectionLevel::Encrypt => {
+            match windows_clipboard_protection(options.protection) {
+                Ok(WindowsClipboardProtection::EncryptedAuthenticated) => {
                     SocketProtectionLevel::BluetoothEncryptionWithAuthentication
                 }
+                Err(()) => return Err(BtError::permission("剪贴板通道要求蓝牙认证加密")),
             }
         } else {
             match options.protection {
@@ -888,6 +931,7 @@ enum SdpLookupError {
         error: windows::core::Error,
     },
     Status(BluetoothError),
+    Timeout,
 }
 
 impl SdpLookupError {
@@ -903,6 +947,8 @@ impl SdpLookupError {
                 format!("WinRT 连接失败：服务发现（BluetoothError {status:?}）"),
             ),
             Self::Status(status) => BtError::new(BtErrorKind::Io, format!("WinRT SDP 查询失败：{status:?}")),
+            Self::Timeout if clipboard => BtError::new(BtErrorKind::Io, "WinRT 连接失败：服务发现（超时）"),
+            Self::Timeout => BtError::timeout("WinRT SDP 查询超时"),
         }
     }
 }
@@ -914,6 +960,11 @@ fn map_connect_error(
     error: windows::core::Error,
 ) -> BtError {
     if clipboard {
+        if matches!(stage, "连接" | "连接请求") && error.code().0 as u32 == 0x8007_0005 {
+            return BtError::permission(
+                "剪贴板通道未满足认证加密要求：旧配对可能未启用认证加密，请在系统蓝牙设置中核对配对码并重新配对（原因码 4）",
+            );
+        }
         connect_stage_error(stage, method, error)
     } else {
         winrt_error(error)
@@ -936,10 +987,6 @@ fn parse_uuid(text: &str) -> Result<u128, BtError> {
         return Err(BtError::invalid(format!("UUID 长度非法 {text}")));
     }
     u128::from_str_radix(&digits, 16).map_err(|_| BtError::invalid(format!("UUID 解析失败 {text}")))
-}
-
-fn parse_passkey(pin: &str) -> u32 {
-    pin.trim().parse().unwrap_or(0)
 }
 
 fn socket_protection(socket: &StreamSocket) -> Result<SocketProtectionLevel, BtError> {
@@ -972,10 +1019,6 @@ fn query_system_paired_result(device: &DeviceId, deadline: Instant) -> Result<bo
 
 fn live_paired_contains(device: &DeviceId, live: Result<HashSet<DeviceId>, BtError>) -> Result<bool, BtError> {
     live.map(|paired| paired.contains(device))
-}
-
-fn query_system_paired(device: &DeviceId) -> bool {
-    query_system_paired_result(device, Instant::now() + INCOMING_QUERY_TIMEOUT).unwrap_or(false)
 }
 
 fn pairing_error(error: windows::core::Error) -> BtError {
@@ -1092,6 +1135,17 @@ mod tests {
             0x8007_0005u32 as i32,
         )));
         assert!(live_paired_contains(&peer, Err(error)).is_err());
+    }
+
+    #[test]
+    fn pairing_kinds_include_numeric_comparison() {
+        let kinds = pairing_kinds();
+        assert_eq!(
+            kinds & DevicePairingKinds::ConfirmPinMatch,
+            DevicePairingKinds::ConfirmPinMatch
+        );
+        assert_eq!(kinds & DevicePairingKinds::DisplayPin, DevicePairingKinds::DisplayPin);
+        assert_eq!(kinds & DevicePairingKinds::ProvidePin, DevicePairingKinds::ProvidePin);
     }
 
     #[test]

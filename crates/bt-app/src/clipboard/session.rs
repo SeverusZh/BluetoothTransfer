@@ -1,18 +1,42 @@
-use std::cell::Cell;
 use std::io::ErrorKind;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bt_api::clipboard::{Clipboard, Content, ShareEvent};
-use bt_core::{BtError, BtErrorKind};
+use bt_core::{BtError, BtErrorKind, DeviceId};
 use bt_engine::clipboard::Transfer;
 use bt_transport::{BluetoothTransport, TransportStream};
+use crossbeam_channel::{unbounded, Receiver, Sender};
 
+use super::log::{duration_ms, error_reason, numeric_code, ClipboardLog};
 use super::Worker;
 
 const HELLO: &[u8] = b"BTCLIP\x01?";
 const ACCEPT: &[u8] = b"BTCLIP\x01!";
-const TIMEOUT: Duration = Duration::from_secs(12);
+pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const READ_TIMEOUT: Duration = Duration::from_secs(20);
+pub(super) const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) const DIAL_TIMEOUT: Duration = Duration::from_secs(8);
+#[cfg(not(test))]
+const PAIR_IDLE_INTERVAL: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const PAIR_IDLE_INTERVAL: Duration = Duration::from_millis(200);
+#[cfg(not(test))]
+const PAIR_FAST_INTERVAL: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const PAIR_FAST_INTERVAL: Duration = Duration::from_millis(20);
+#[cfg(not(test))]
+pub(super) const PAIR_UNKNOWN_DEADLINE: Duration = Duration::from_secs(3);
+#[cfg(test)]
+pub(super) const PAIR_UNKNOWN_DEADLINE: Duration = Duration::from_millis(250);
+#[cfg(not(test))]
+const REVOKE_INTERRUPT_GRACE: Duration = Duration::from_millis(500);
+#[cfg(test)]
+const REVOKE_INTERRUPT_GRACE: Duration = Duration::from_millis(100);
+pub(super) const WRITE_RETRY_ATTEMPTS: u32 = 3;
+pub(super) const WRITE_RETRY_DELAY: Duration = Duration::from_millis(20);
 // 新会话的观察基线必须晚于旧会话已提交给系统的写入。
 static PUBLICATION: Mutex<()> = Mutex::new(());
 #[cfg(not(test))]
@@ -31,6 +55,13 @@ impl Role {
         match self {
             Self::Initiator => "主动连接",
             Self::Listener => "监听",
+        }
+    }
+
+    pub(super) const fn log_label(self) -> &'static str {
+        match self {
+            Self::Initiator => "initiator",
+            Self::Listener => "listener",
         }
     }
 }
@@ -94,8 +125,10 @@ fn classify(error: &BtError) -> String {
     let message = error.message();
     match error.kind() {
         BtErrorKind::NotFound => "对端服务不存在".to_string(),
+        BtErrorKind::Permission if message.contains("认证加密") => {
+            "蓝牙连接未满足认证加密要求；旧配对可能未启用认证加密，请在系统蓝牙设置中核对配对码并重新配对".to_string()
+        }
         BtErrorKind::Permission if message.contains("配对") => "共享主机未配对或配对状态无法确认".to_string(),
-        BtErrorKind::Permission if message.contains("认证加密") => "蓝牙连接未满足认证加密要求".to_string(),
         BtErrorKind::Permission => "权限不足".to_string(),
         BtErrorKind::Protocol => "协议不匹配".to_string(),
         BtErrorKind::Unsupported | BtErrorKind::NotImplemented => "平台不支持".to_string(),
@@ -130,10 +163,15 @@ pub(super) fn listener_diagnostic_issue(error: &BtError) -> String {
     if message.is_empty() {
         return "监听：服务异常".to_string();
     }
-    if message.starts_with("监听") {
+    let base = if message.starts_with("监听") {
         message.to_string()
     } else {
         format!("监听：{message}")
+    };
+    if message.starts_with("WinRT 连接失败：") && message.contains("认证加密") {
+        format!("{base}；旧配对可能未启用认证加密，请在系统蓝牙设置中核对配对码并重新配对")
+    } else {
+        base
     }
 }
 
@@ -153,12 +191,400 @@ fn io_reason(error: &std::io::Error) -> String {
     }
 }
 
-fn handshake(stream: &mut dyn TransportStream, role: Role) -> Result<(), String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PairState {
+    Paired,
+    Unpaired,
+    Unknown,
+}
+
+pub(super) type InterruptFn = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Clone)]
+pub(super) struct PairMonitor {
+    shared: Arc<PairMonitorShared>,
+}
+
+struct PairMonitorShared {
+    active: Arc<AtomicBool>,
+    stop: AtomicBool,
+    fast: AtomicBool,
+    state: Mutex<PairMonitorState>,
+    cv: Condvar,
+    logger: Option<Arc<ClipboardLog>>,
+    interrupt: Arc<Mutex<Option<InterruptFn>>>,
+}
+
+struct PairMonitorState {
+    status: PairState,
+    last_query_at: Instant,
+    request: u64,
+    served: u64,
+}
+
+impl Drop for PairMonitor {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.shared) == 1 {
+            self.shared.stop.store(true, Ordering::SeqCst);
+            self.shared.cv.notify_all();
+        }
+    }
+}
+
+impl PairMonitor {
+    pub(super) fn spawn<'scope>(
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        transport: &'scope dyn BluetoothTransport,
+        peer: DeviceId,
+        active: Arc<AtomicBool>,
+        logger: Option<Arc<ClipboardLog>>,
+        interrupt: Arc<Mutex<Option<InterruptFn>>>,
+    ) -> Self {
+        let now = Instant::now();
+        let shared = Arc::new(PairMonitorShared {
+            active,
+            stop: AtomicBool::new(false),
+            fast: AtomicBool::new(false),
+            state: Mutex::new(PairMonitorState {
+                status: PairState::Unknown,
+                last_query_at: now.checked_sub(PAIR_IDLE_INTERVAL).unwrap_or(now),
+                request: 0,
+                served: 0,
+            }),
+            cv: Condvar::new(),
+            logger,
+            interrupt,
+        });
+        let thread_shared = shared.clone();
+        scope.spawn(move || monitor_loop(thread_shared, transport, peer));
+        Self { shared }
+    }
+
+    pub(super) fn stop(&self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.cv.notify_all();
+    }
+
+    pub(super) fn set_busy(&self, busy: bool) {
+        if self.shared.fast.swap(busy, Ordering::SeqCst) != busy {
+            self.shared.cv.notify_all();
+        }
+    }
+
+    pub(super) fn current(&self) -> PairState {
+        self.shared
+            .state
+            .lock()
+            .map(|state| state.status)
+            .unwrap_or(PairState::Unknown)
+    }
+
+    pub(super) fn force_refresh(&self, active: &dyn Fn() -> bool, timeout: Duration) -> PairState {
+        let deadline = Instant::now() + timeout;
+        let seq = {
+            let Ok(mut state) = self.shared.state.lock() else {
+                return PairState::Unknown;
+            };
+            state.request = state.request.saturating_add(1);
+            let seq = state.request;
+            self.shared.cv.notify_all();
+            seq
+        };
+        let Ok(mut state) = self.shared.state.lock() else {
+            return PairState::Unknown;
+        };
+        loop {
+            if !active() || self.shared.stop.load(Ordering::SeqCst) {
+                return PairState::Unknown;
+            }
+            if state.served >= seq {
+                return state.status;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return PairState::Unknown;
+            }
+            let wait = (deadline - now).min(Duration::from_millis(50));
+            match self.shared.cv.wait_timeout(state, wait) {
+                Ok((guard, _)) => state = guard,
+                Err(_) => return PairState::Unknown,
+            }
+        }
+    }
+}
+
+fn monitor_loop(shared: Arc<PairMonitorShared>, transport: &dyn BluetoothTransport, peer: DeviceId) {
+    enum Action {
+        Query(Option<u64>),
+        Revoke(InterruptFn),
+    }
+    let mut revoke_at: Option<Instant> = None;
+    let mut interrupted = false;
+    loop {
+        let action = {
+            let Ok(mut state) = shared.state.lock() else {
+                return;
+            };
+            loop {
+                if shared.stop.load(Ordering::SeqCst) || !shared.active.load(Ordering::Acquire) {
+                    return;
+                }
+                let now = Instant::now();
+                if state.status == PairState::Unpaired && !interrupted {
+                    let deadline = *revoke_at.get_or_insert(now + REVOKE_INTERRUPT_GRACE);
+                    if now >= deadline {
+                        let interrupt = shared.interrupt.lock().ok().and_then(|slot| slot.clone());
+                        if let Some(interrupt) = interrupt {
+                            interrupted = true;
+                            break Action::Revoke(interrupt);
+                        }
+                    }
+                } else if state.status != PairState::Unpaired {
+                    revoke_at = None;
+                    interrupted = false;
+                }
+                if state.request > state.served {
+                    break Action::Query(Some(state.request));
+                }
+                let interval = if shared.fast.load(Ordering::Acquire) {
+                    PAIR_FAST_INTERVAL
+                } else {
+                    PAIR_IDLE_INTERVAL
+                };
+                let elapsed = now.saturating_duration_since(state.last_query_at);
+                if elapsed >= interval {
+                    break Action::Query(None);
+                }
+                let mut wait = (interval - elapsed).min(Duration::from_millis(100));
+                if !interrupted {
+                    if let Some(deadline) = revoke_at {
+                        let remaining = deadline.saturating_duration_since(now);
+                        if remaining.is_zero() {
+                            continue;
+                        }
+                        wait = wait.min(remaining);
+                    }
+                }
+                match shared.cv.wait_timeout(state, wait) {
+                    Ok((guard, _)) => state = guard,
+                    Err(_) => return,
+                }
+            }
+        };
+        let target = match action {
+            Action::Revoke(interrupt) => {
+                interrupt();
+                continue;
+            }
+            Action::Query(target) => target,
+        };
+        let started = Instant::now();
+        let result = transport.query_paired(&peer);
+        let new_status = match &result {
+            Ok(true) => PairState::Paired,
+            Ok(false) => PairState::Unpaired,
+            Err(_) => PairState::Unknown,
+        };
+        let changed = {
+            let Ok(mut state) = shared.state.lock() else {
+                return;
+            };
+            let previous = state.status;
+            state.status = new_status;
+            state.last_query_at = Instant::now();
+            if let Some(target) = target {
+                state.served = state.served.max(target);
+            }
+            shared.cv.notify_all();
+            previous != new_status
+        };
+        if changed {
+            if new_status == PairState::Unpaired {
+                revoke_at = Some(Instant::now() + REVOKE_INTERRUPT_GRACE);
+                interrupted = false;
+            } else {
+                revoke_at = None;
+                interrupted = false;
+            }
+            if let Some(logger) = shared.logger.as_ref() {
+                match &result {
+                    Ok(true) => logger.record("service", "pairing", "paired", 0, duration_ms(started)),
+                    Ok(false) => logger.record("service", "pairing", "unpaired", 0, duration_ms(started)),
+                    Err(error) => logger.record(
+                        "service",
+                        "pairing",
+                        "unknown_pairing",
+                        numeric_code(error),
+                        duration_ms(started),
+                    ),
+                }
+            }
+        }
+    }
+}
+
+const AUTH_OK: u8 = 0;
+const AUTH_UNPAIRED: u8 = 1;
+const AUTH_UNKNOWN: u8 = 2;
+const AUTH_STOPPED: u8 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AuthFailure {
+    None,
+    Unpaired,
+    Unknown,
+    Stopped,
+}
+
+impl AuthFailure {
+    const fn code(self) -> u8 {
+        match self {
+            Self::None => AUTH_OK,
+            Self::Unpaired => AUTH_UNPAIRED,
+            Self::Unknown => AUTH_UNKNOWN,
+            Self::Stopped => AUTH_STOPPED,
+        }
+    }
+
+    const fn from_code(code: u8) -> Self {
+        match code {
+            AUTH_UNPAIRED => Self::Unpaired,
+            AUTH_UNKNOWN => Self::Unknown,
+            AUTH_STOPPED => Self::Stopped,
+            _ => Self::None,
+        }
+    }
+
+    pub(super) const fn log_reason(self) -> &'static str {
+        match self {
+            Self::None => "ok",
+            Self::Unpaired => "revoked",
+            Self::Unknown => "unknown_pairing",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    pub(super) fn into_bt_error(self) -> BtError {
+        match self {
+            Self::Unpaired => BtError::canceled("共享主机已取消配对"),
+            Self::Unknown => BtError::canceled("无法确认共享主机配对状态，已暂停并重试"),
+            Self::Stopped => BtError::canceled("共享已停止"),
+            Self::None => BtError::internal("授权状态异常"),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct SessionAuth {
+    active: Arc<AtomicBool>,
+    monitor: PairMonitor,
+    failure: Arc<AtomicU8>,
+}
+
+impl SessionAuth {
+    pub(super) fn new(active: Arc<AtomicBool>, monitor: PairMonitor) -> Self {
+        Self {
+            active,
+            monitor,
+            failure: Arc::new(AtomicU8::new(AUTH_OK)),
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub(super) fn failure(&self) -> AuthFailure {
+        AuthFailure::from_code(self.failure.load(Ordering::Acquire))
+    }
+
+    fn set_failure(&self, failure: AuthFailure) {
+        self.failure.store(failure.code(), Ordering::Release);
+    }
+
+    pub(super) fn quick(&self) -> bool {
+        if !self.active() {
+            return false;
+        }
+        if self.monitor.current() == PairState::Unpaired {
+            self.set_failure(AuthFailure::Unpaired);
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn force(&self, deadline: Duration) -> Result<(), AuthFailure> {
+        let until = Instant::now() + deadline;
+        loop {
+            if !self.active() {
+                self.set_failure(AuthFailure::Stopped);
+                return Err(AuthFailure::Stopped);
+            }
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.set_failure(AuthFailure::Unknown);
+                return Err(AuthFailure::Unknown);
+            }
+            match self.monitor.force_refresh(&|| self.active(), remaining) {
+                PairState::Paired => {
+                    self.set_failure(AuthFailure::None);
+                    return Ok(());
+                }
+                PairState::Unpaired => {
+                    self.set_failure(AuthFailure::Unpaired);
+                    return Err(AuthFailure::Unpaired);
+                }
+                PairState::Unknown => {
+                    if !self.active() {
+                        self.set_failure(AuthFailure::Stopped);
+                        return Err(AuthFailure::Stopped);
+                    }
+                    let now = Instant::now();
+                    if now >= until {
+                        self.set_failure(AuthFailure::Unknown);
+                        return Err(AuthFailure::Unknown);
+                    }
+                    let pause = (until - now).min(Duration::from_millis(10));
+                    std::thread::sleep(pause);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn check_pairing(
+    monitor: &PairMonitor,
+    active: &Arc<AtomicBool>,
+    deadline: Duration,
+) -> Result<(), AuthFailure> {
+    let auth = SessionAuth::new(active.clone(), monitor.clone());
+    auth.force(deadline)
+}
+
+pub(super) fn auth_issue(role: Role, failure: AuthFailure) -> String {
+    let reason = match failure {
+        AuthFailure::Unpaired => "共享主机已取消配对",
+        AuthFailure::Unknown => "配对状态无法确认，已暂停并重试",
+        AuthFailure::Stopped => "共享已停止",
+        AuthFailure::None => "配对状态异常",
+    };
+    issue(role, "核对配对状态失败", reason)
+}
+
+fn handshake(
+    stream: &mut dyn TransportStream,
+    role: Role,
+    auth: &SessionAuth,
+    logger: Option<&ClipboardLog>,
+) -> Result<(), String> {
+    auth.force(PAIR_UNKNOWN_DEADLINE)
+        .map_err(|failure| auth_issue(role, failure))?;
+    let started = Instant::now();
     stream
-        .set_timeouts(Some(TIMEOUT), Some(TIMEOUT))
+        .set_timeouts(Some(HANDSHAKE_TIMEOUT), Some(HANDSHAKE_TIMEOUT))
         .map_err(|error| error_issue(role, "设置握手超时失败", &error))?;
     let fail = |step: &str, error: std::io::Error| issue(role, step, &io_reason(&error));
-    match role {
+    let result = match role {
         Role::Initiator => {
             stream.write_all(HELLO).map_err(|error| fail("写握手请求失败", error))?;
             stream.flush().map_err(|error| fail("写握手请求失败", error))?;
@@ -167,7 +593,9 @@ fn handshake(stream: &mut dyn TransportStream, role: Role) -> Result<(), String>
                 .read_exact(&mut response)
                 .map_err(|error| fail("等待握手应答失败", error))?;
             if response != ACCEPT {
-                return Err(issue(role, "等待握手应答失败", "协议版本或握手内容不匹配"));
+                Err(issue(role, "等待握手应答失败", "协议版本或握手内容不匹配"))
+            } else {
+                Ok(())
             }
         }
         Role::Listener => {
@@ -182,21 +610,31 @@ fn handshake(stream: &mut dyn TransportStream, role: Role) -> Result<(), String>
                 .write_all(ACCEPT)
                 .map_err(|error| fail("写握手应答失败", error))?;
             stream.flush().map_err(|error| fail("写握手应答失败", error))?;
+            Ok(())
         }
+    };
+    if let Some(logger) = logger {
+        logger.record(
+            role.log_label(),
+            "handshake",
+            if result.is_ok() { "ok" } else { "failed" },
+            0,
+            duration_ms(started),
+        );
     }
-    Ok(())
+    result
 }
 
 /// 没有系统变更序号时只保留当前快照，断开后立即释放。
-struct Watch<'a> {
-    clipboard: &'a dyn Clipboard,
+struct Watch {
+    clipboard: Arc<dyn Clipboard>,
     revision: Option<u64>,
     value: Option<Content>,
     echo: Option<(Content, Instant)>,
 }
 
-impl<'a> Watch<'a> {
-    fn baseline(clipboard: &'a dyn Clipboard) -> Result<Self, BtError> {
+impl Watch {
+    fn baseline(clipboard: Arc<dyn Clipboard>) -> Result<Self, BtError> {
         let _guard = PUBLICATION.lock().map_err(|_| BtError::internal("更新剪贴板失败"))?;
         let revision = clipboard.revision();
         let value = if revision.is_none() { clipboard.read()? } else { None };
@@ -228,7 +666,7 @@ impl<'a> Watch<'a> {
             return Ok(None);
         }
         if revision.is_some() != self.revision.is_some() {
-            *self = Self::baseline(self.clipboard)?;
+            *self = Self::baseline(self.clipboard.clone())?;
             return Ok(None);
         }
         let content = self.clipboard.read()?;
@@ -257,15 +695,30 @@ impl<'a> Watch<'a> {
         if self.changed()? {
             return Err(BtError::busy("本机有更新的复制，已保留本机剪贴板"));
         }
-        self.clipboard.write_checked(item.clone(), &|| {
-            if self.revision.is_some() && self.clipboard.revision() != self.revision {
-                return Err(BtError::busy("剪贴板已更新"));
+        let mut attempts = 0u32;
+        loop {
+            let result = self.clipboard.write_checked(item.clone(), &|| {
+                if self.revision.is_some() && self.clipboard.revision() != self.revision {
+                    return Err(BtError::busy("剪贴板已更新"));
+                }
+                if !active() {
+                    return Err(BtError::canceled("已停止共享"));
+                }
+                Ok(())
+            });
+            match result {
+                Ok(()) => break,
+                Err(error)
+                    if error.kind() == BtErrorKind::Busy
+                        && error.message() == "剪贴板被占用"
+                        && attempts < WRITE_RETRY_ATTEMPTS =>
+                {
+                    attempts += 1;
+                    std::thread::sleep(WRITE_RETRY_DELAY);
+                }
+                Err(error) => return Err(error),
             }
-            if !active() {
-                return Err(BtError::canceled("已停止共享"));
-            }
-            Ok(())
-        })?;
+        }
         if self.revision.is_none() {
             self.value = Some(item);
         } else {
@@ -279,14 +732,195 @@ impl<'a> Watch<'a> {
     }
 }
 
+pub(super) struct ClipboardActor {
+    tx: Option<Sender<ClipCommand>>,
+    handle: Arc<Mutex<Option<JoinHandle<()>>>>,
+}
+
+enum ClipCommand {
+    Reset {
+        reply: Sender<Result<(), BtError>>,
+    },
+    Next {
+        reply: Sender<Result<Option<Content>, BtError>>,
+    },
+    Apply {
+        content: Content,
+        auth: SessionAuth,
+        role: &'static str,
+        reply: Sender<Result<(), BtError>>,
+    },
+}
+
+impl ClipboardActor {
+    pub(super) fn start(clipboard: Arc<dyn Clipboard>, logger: Option<Arc<ClipboardLog>>) -> Result<Self, BtError> {
+        let (tx, rx) = unbounded();
+        let handle = std::thread::Builder::new()
+            .name("bt-clipboard-copy".into())
+            .spawn(move || clipboard_actor_loop(clipboard, logger, rx))?;
+        Ok(Self {
+            tx: Some(tx),
+            handle: Arc::new(Mutex::new(Some(handle))),
+        })
+    }
+
+    fn send(&self, command: ClipCommand) -> Result<(), BtError> {
+        self.tx
+            .as_ref()
+            .ok_or_else(|| BtError::internal("剪贴板观察线程已停止"))?
+            .send(command)
+            .map_err(|_| BtError::internal("剪贴板观察线程已停止"))
+    }
+
+    fn reset(&self) -> Result<(), BtError> {
+        let (reply, rx) = unbounded();
+        self.send(ClipCommand::Reset { reply })?;
+        rx.recv().map_err(|_| BtError::internal("剪贴板观察线程已停止"))?
+    }
+
+    fn next(&self) -> Result<Option<Content>, BtError> {
+        let (reply, rx) = unbounded();
+        self.send(ClipCommand::Next { reply })?;
+        rx.recv().map_err(|_| BtError::internal("剪贴板观察线程已停止"))?
+    }
+
+    fn apply(&self, content: Content, auth: SessionAuth, role: &'static str) -> Result<(), BtError> {
+        let (reply, rx) = unbounded();
+        self.send(ClipCommand::Apply {
+            content,
+            auth,
+            role,
+            reply,
+        })?;
+        rx.recv().map_err(|_| BtError::internal("剪贴板观察线程已停止"))?
+    }
+}
+
+impl Drop for ClipboardActor {
+    fn drop(&mut self) {
+        self.tx.take();
+        let handle = self.handle.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn clipboard_actor_loop(clipboard: Arc<dyn Clipboard>, logger: Option<Arc<ClipboardLog>>, rx: Receiver<ClipCommand>) {
+    let mut watch: Option<Watch> = None;
+    while let Ok(command) = rx.recv() {
+        match command {
+            ClipCommand::Reset { reply } => {
+                let result = Watch::baseline(clipboard.clone());
+                match result {
+                    Ok(initialized) => {
+                        watch = Some(initialized);
+                        let _ = reply.send(Ok(()));
+                    }
+                    Err(error) => {
+                        watch = None;
+                        let _ = reply.send(Err(error));
+                    }
+                }
+            }
+            ClipCommand::Next { reply } => {
+                let result = match watch.as_mut() {
+                    Some(watch) => watch.next(),
+                    None => Err(BtError::internal("剪贴板观察未初始化")),
+                };
+                let _ = reply.send(result);
+            }
+            ClipCommand::Apply {
+                content,
+                auth,
+                role,
+                reply,
+            } => {
+                let started = Instant::now();
+                let result = apply_with_auth(&mut watch, content, &auth);
+                if let Some(logger) = logger.as_ref() {
+                    match &result {
+                        Ok(()) => logger.record(role, "writeback", "ok", 0, duration_ms(started)),
+                        Err(error) => logger.record(
+                            role,
+                            "writeback",
+                            error_reason(error),
+                            numeric_code(error),
+                            duration_ms(started),
+                        ),
+                    }
+                }
+                let _ = reply.send(result);
+            }
+        }
+    }
+}
+
+fn apply_with_auth(watch: &mut Option<Watch>, content: Content, auth: &SessionAuth) -> Result<(), BtError> {
+    auth.force(PAIR_UNKNOWN_DEADLINE).map_err(AuthFailure::into_bt_error)?;
+    let watch = watch.as_mut().ok_or_else(|| BtError::internal("剪贴板观察未初始化"))?;
+    watch.apply(content, &|| auth.quick())
+}
+
+struct InterruptRegistration {
+    slot: Arc<Mutex<Option<InterruptFn>>>,
+    token: Option<InterruptFn>,
+}
+
+impl InterruptRegistration {
+    fn new(slot: Arc<Mutex<Option<InterruptFn>>>, token: Option<InterruptFn>) -> Self {
+        if let Ok(mut current) = slot.lock() {
+            *current = token.clone();
+        }
+        Self { slot, token }
+    }
+}
+
+impl Drop for InterruptRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut current) = self.slot.lock() {
+            let same = current
+                .as_ref()
+                .is_some_and(|existing| self.token.as_ref().is_some_and(|token| Arc::ptr_eq(existing, token)));
+            if same || self.token.is_none() {
+                *current = None;
+            }
+        }
+    }
+}
+
 impl Worker {
+    #[cfg(test)]
     pub(super) fn session(
         &self,
         transport: &dyn BluetoothTransport,
         stream: &mut dyn TransportStream,
         initiator: bool,
     ) -> Result<(), SessionFailure> {
+        std::thread::scope(|scope| {
+            let monitor = PairMonitor::spawn(
+                scope,
+                transport,
+                self.peer,
+                self.active.clone(),
+                self.logger.clone(),
+                self.interrupt.clone(),
+            );
+            let result = self.session_monitored(transport, stream, initiator, &monitor);
+            monitor.stop();
+            result
+        })
+    }
+
+    pub(super) fn session_monitored(
+        &self,
+        transport: &dyn BluetoothTransport,
+        stream: &mut dyn TransportStream,
+        initiator: bool,
+        monitor: &PairMonitor,
+    ) -> Result<(), SessionFailure> {
         let role = if initiator { Role::Initiator } else { Role::Listener };
+        let started = Instant::now();
         if !self.active() {
             return Ok(());
         }
@@ -299,43 +933,80 @@ impl Worker {
             };
             return Err(SessionFailure::BeforeOnline(issue(role, "核对对端身份失败", reason)));
         }
-        if !transport.is_paired(&self.peer) {
-            return Err(SessionFailure::BeforeOnline(issue(
-                role,
-                "核对配对状态失败",
-                "共享主机未配对或配对状态已失效",
-            )));
+        let _interrupt_guard = InterruptRegistration::new(self.interrupt.clone(), stream.interrupt_handle());
+        let auth = SessionAuth::new(self.active.clone(), monitor.clone());
+        monitor.set_busy(true);
+        let result = self.run_session(transport, stream, role, initiator, monitor, &auth, started);
+        monitor.set_busy(false);
+        if let Some(logger) = self.logger.as_ref() {
+            let reason = match &result {
+                Ok(()) => "stopped",
+                Err(SessionFailure::BeforeOnline(_)) => "before_online",
+                Err(SessionFailure::Online(error)) => error_reason(error),
+            };
+            let code = match &result {
+                Err(SessionFailure::Online(error)) => numeric_code(error),
+                _ => 0,
+            };
+            logger.record(role.log_label(), "session", reason, code, duration_ms(started));
         }
-        handshake(stream, role).map_err(SessionFailure::BeforeOnline)?;
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_session(
+        &self,
+        _transport: &dyn BluetoothTransport,
+        stream: &mut dyn TransportStream,
+        role: Role,
+        initiator: bool,
+        monitor: &PairMonitor,
+        auth: &SessionAuth,
+        started: Instant,
+    ) -> Result<(), SessionFailure> {
         if !self.active() {
             return Ok(());
         }
-        let mut watch = Watch::baseline(self.clipboard.as_ref())
+        auth.force(PAIR_UNKNOWN_DEADLINE)
+            .map_err(|failure| SessionFailure::BeforeOnline(auth_issue(role, failure)))?;
+        handshake(stream, role, auth, self.logger.as_deref()).map_err(SessionFailure::BeforeOnline)?;
+        if !self.active() {
+            return Ok(());
+        }
+        auth.force(PAIR_UNKNOWN_DEADLINE)
+            .map_err(|failure| SessionFailure::BeforeOnline(auth_issue(role, failure)))?;
+        stream
+            .set_timeouts(Some(READ_TIMEOUT), Some(WRITE_TIMEOUT))
+            .map_err(|error| SessionFailure::BeforeOnline(error_issue(role, "设置传输超时失败", &error)))?;
+        let actor = self
+            .clipboard_actor()
             .map_err(|error| SessionFailure::BeforeOnline(baseline_issue(role, &error)))?;
+        let baseline_started = Instant::now();
+        actor
+            .reset()
+            .map_err(|error| SessionFailure::BeforeOnline(baseline_issue(role, &error)))?;
+        if let Some(logger) = self.logger.as_ref() {
+            logger.record(role.log_label(), "baseline", "ok", 0, duration_ms(baseline_started));
+        }
         if !self.active() {
             return Ok(());
         }
-        let checked = Cell::new(Instant::now());
-        let authorize_now = || {
-            if !self.active() || !transport.is_paired(&self.peer) {
-                return false;
-            }
-            checked.set(Instant::now());
-            self.active()
-        };
-        let active = || self.active() && (checked.get().elapsed() < Duration::from_secs(1) || authorize_now());
         let transfer = Transfer {
             cache: &self.cache,
             settings: &self.settings,
-            active: &active,
+            active: &|| auth.quick(),
             emit: &|event| self.emit(event),
         };
         self.emit(ShareEvent::Connected);
+        if let Some(logger) = self.logger.as_ref() {
+            logger.record(role.log_label(), "session", "online", 0, duration_ms(started));
+        }
+        let authorized = || auth.force(PAIR_UNKNOWN_DEADLINE).is_ok();
         let mut read_failed = false;
         let mut sending = initiator;
         while self.active() {
-            if sending {
-                let item = match watch.next() {
+            let outcome = if sending {
+                let item = match actor.next() {
                     Ok(item) => {
                         read_failed = false;
                         item
@@ -348,24 +1019,26 @@ impl Worker {
                         None
                     }
                 };
-                transfer
-                    .send(stream, item.as_ref(), &authorize_now)
-                    .map_err(SessionFailure::Online)?;
+                transfer.send(stream, item.as_ref(), &authorized)
             } else {
-                transfer
-                    .receive(stream, &mut |item| {
-                        if !authorize_now() {
-                            return Err(BtError::canceled("共享主机已取消配对"));
-                        }
-                        watch.apply(item, &|| self.active())
-                    })
-                    .map_err(SessionFailure::Online)?;
-                if initiator && self.stop.recv_timeout(POLL_INTERVAL).is_ok() {
-                    break;
+                let mut apply = |item: Content| actor.apply(item, auth.clone(), role.log_label());
+                transfer.receive_with(stream, &mut apply, &authorized)
+            };
+            if let Err(error) = outcome {
+                let failure = auth.failure();
+                if error.kind() == BtErrorKind::Canceled && failure == AuthFailure::Unknown {
+                    return Err(SessionFailure::Online(BtError::permission(
+                        "无法确认共享主机配对状态，已暂停并重试后中止",
+                    )));
                 }
+                return Err(SessionFailure::Online(error));
             }
             sending = !sending;
+            if !sending && initiator && self.stop.recv_timeout(POLL_INTERVAL).is_ok() {
+                break;
+            }
         }
+        let _ = monitor;
         Ok(())
     }
 }
@@ -373,7 +1046,7 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[derive(Default)]
     struct Board {
@@ -381,6 +1054,8 @@ mod tests {
         serial: AtomicU64,
         before: AtomicBool,
         after: AtomicBool,
+        occupied: AtomicU64,
+        written: AtomicU64,
     }
 
     impl Clipboard for Board {
@@ -393,6 +1068,11 @@ mod tests {
         }
 
         fn write(&self, content: Content) -> Result<(), BtError> {
+            self.written.fetch_add(1, Ordering::SeqCst);
+            if self.occupied.load(Ordering::SeqCst) > 0 {
+                self.occupied.fetch_sub(1, Ordering::SeqCst);
+                return Err(BtError::busy("剪贴板被占用"));
+            }
             *self.value.lock().unwrap() = Some(content);
             self.serial.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -413,8 +1093,8 @@ mod tests {
 
     #[test]
     fn pending_or_concurrent_local_copies_survive_remote_publication() {
-        let board = Board::default();
-        let mut watch = Watch::baseline(&board).unwrap();
+        let board = Arc::new(Board::default());
+        let mut watch = Watch::baseline(board.clone()).unwrap();
         let remote = Content::Text("远端".into());
         board.before.store(true, Ordering::SeqCst);
         assert!(watch.apply(remote.clone(), &|| true).is_err());
@@ -428,14 +1108,98 @@ mod tests {
 
     #[test]
     fn delayed_notification_is_not_forwarded_and_user_can_copy_again() {
-        let board = Board::default();
+        let board = Arc::new(Board::default());
         let value = Content::Text("x".into());
-        let mut watch = Watch::baseline(&board).unwrap();
+        let mut watch = Watch::baseline(board.clone()).unwrap();
         watch.apply(value.clone(), &|| true).unwrap();
         board.serial.fetch_add(1, Ordering::SeqCst);
         assert_eq!(watch.next().unwrap(), None);
         board.write(value.clone()).unwrap();
         assert_eq!(watch.next().unwrap(), Some(value));
         assert_eq!(watch.next().unwrap(), None);
+    }
+
+    #[test]
+    fn clipboard_occupied_failures_retry_limited_times_only() {
+        let board = Arc::new(Board::default());
+        let mut watch = Watch::baseline(board.clone()).unwrap();
+        board.occupied.store(2, Ordering::SeqCst);
+        watch.apply(Content::Text("远端".into()), &|| true).unwrap();
+        assert_eq!(board.written.load(Ordering::SeqCst), 3);
+        assert_eq!(board.read().unwrap(), Some(Content::Text("远端".into())));
+
+        let board = Arc::new(Board::default());
+        let mut watch = Watch::baseline(board.clone()).unwrap();
+        board.occupied.store(10, Ordering::SeqCst);
+        let error = watch.apply(Content::Text("远端".into()), &|| true).unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Busy);
+        assert_eq!(board.written.load(Ordering::SeqCst), WRITE_RETRY_ATTEMPTS as u64 + 1);
+        assert_eq!(board.read().unwrap(), None, "重试耗尽后不得写入");
+    }
+
+    #[test]
+    fn snapshot_merges_rapid_local_copies_to_latest() {
+        let board = Arc::new(Board::default());
+        let mut watch = Watch::baseline(board.clone()).unwrap();
+        board.write(Content::Text("一".into())).unwrap();
+        board.write(Content::Text("二".into())).unwrap();
+        board.write(Content::Text("三".into())).unwrap();
+        assert_eq!(watch.next().unwrap(), Some(Content::Text("三".into())));
+        assert_eq!(watch.next().unwrap(), None);
+    }
+
+    struct ThreadBoard {
+        value: Mutex<Option<Content>>,
+        serial: AtomicU64,
+        threads: Mutex<Vec<std::thread::ThreadId>>,
+    }
+
+    impl ThreadBoard {
+        fn note(&self) {
+            self.threads.lock().unwrap().push(std::thread::current().id());
+        }
+    }
+
+    impl Clipboard for ThreadBoard {
+        fn revision(&self) -> Option<u64> {
+            self.note();
+            Some(self.serial.load(Ordering::SeqCst))
+        }
+
+        fn read(&self) -> Result<Option<Content>, BtError> {
+            self.note();
+            Ok(self.value.lock().unwrap().clone())
+        }
+
+        fn write(&self, content: Content) -> Result<(), BtError> {
+            self.note();
+            *self.value.lock().unwrap() = Some(content);
+            self.serial.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn clipboard_actor_executes_on_one_fixed_thread() {
+        let board = Arc::new(ThreadBoard {
+            value: Mutex::new(Some(Content::Text("基线".into()))),
+            serial: AtomicU64::new(1),
+            threads: Mutex::new(Vec::new()),
+        });
+        let actor = ClipboardActor::start(board.clone(), None).unwrap();
+        actor.reset().unwrap();
+        board.threads.lock().unwrap().clear();
+        *board.value.lock().unwrap() = Some(Content::Text("本地".into()));
+        board.serial.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(actor.next().unwrap(), Some(Content::Text("本地".into())));
+        let observed = board.threads.lock().unwrap().clone();
+        assert!(!observed.is_empty());
+        let actor_thread = observed[0];
+        assert_ne!(actor_thread, std::thread::current().id());
+        assert!(
+            observed.iter().all(|thread| *thread == actor_thread),
+            "Watch 的读取与序号查询必须在同一固定线程"
+        );
+        drop(actor);
     }
 }

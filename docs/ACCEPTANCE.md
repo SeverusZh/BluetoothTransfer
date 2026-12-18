@@ -28,13 +28,13 @@ CLI e2e 用例位于 `crates/bt-cli/tests/e2e.rs` 与 `crates/bt-cli/tests/pair_
 | DEV-01 | 扫描设备并展示名称、地址、配对状态 | `bt devices scan --seconds 1 --json`；e2e `devices_scan_reports_devices_and_events` | 契约已验证；真实蓝牙未验证 |
 | DEV-02 | 仅已配对过滤 | `bt devices scan --paired-only --json` | 契约已验证 |
 | DEV-03 | 设备缓存列表与三种排序 | `bt devices list --json --sort last\\|name\\|favorite`；e2e `devices_list_and_sort` | 契约已验证 |
-| DEV-04 | 配对与配对交互 | `bt devices pair <ADDR> --pin <PIN>`；e2e `devices_alias_favorite_and_pair_work_in_one_session`、`pair_pin.rs`；bt-app e2e `pin_pairing_reaches_the_transport_handler` | 契约已验证：PIN 经 answer_pin 到传输层；真实蓝牙 PIN 未验证 |
+| DEV-04 | 配对与配对交互 | `bt devices pair <ADDR> --pin <PIN>`；e2e `devices_alias_favorite_and_noninteractive_pair_requires_confirmation`、`pair_pin.rs`；bt-app e2e `pin_pairing_reaches_the_transport_handler`；传输层确认/匹配口令与脱敏单测 | 契约已验证：PIN 经 answer_pin 到传输层；确认类请求非交互或用 `--pin` 均拒绝自动核码，事件 JSON 两处 kind 脱敏；Windows ConfirmPinMatch 与 Linux DisplayYesNo passkey 传递由纯函数/单元测试验证；真实蓝牙 PIN 未验证 |
 | DEV-05 | 收藏与取消收藏 | `bt devices favorite <ADDR> [--unset]` | 契约已验证 |
 | DEV-06 | 别名设置与清除 | `bt devices alias <ADDR> [ALIAS...]` | 契约已验证 |
 | DEV-07 | 助手通道三态探测与退出码 | `bt devices detect <ADDR>`；e2e `devices_detect_uses_three_state_exit_codes`；单元测试 `detect_maps_three_states_to_exit_codes` | 契约已验证；absent 为单元验证，真实探测未验证 |
 | DEV-08 | 打开系统蓝牙设置 | GUI/平台能力，非 CLI 命令 | 入口已接线；无显示环境未验证 |
 
-`--pin` 或 GUI 对话框输入的 PIN 经 bt-api 的 `answer_pin` 传到 bt-app 与 bt-transport；Linux BlueZ 的 RequestPinCode 与 Windows ProvidePin 使用该值，不再固定回填 0000。PIN 不进入日志、记录与 JSON。
+`--pin` 或 GUI 对话框输入的 PIN 经 bt-api 的 `answer_pin` 传到 bt-app 与 bt-transport；Linux BlueZ 的 RequestPinCode 与 Windows ProvidePin 使用该值，不再固定回填 0000。PIN 不进入日志、记录与 JSON。确认与数字比较类配对只接受用户交互明确同意，非交互环境不会自动接受；Linux `request_confirmation` 传递 passkey，Windows 应用内配对支持 `ConfirmPinMatch` 并复用六位口令对话框和 `answer_prompt`。
 
 ## 发送
 
@@ -61,10 +61,20 @@ CLI e2e 用例位于 `crates/bt-cli/tests/e2e.rs` 与 `crates/bt-cli/tests/pair_
 | CLP-02 | 连接前复制、双向新复制、有系统变更序号时重复复制、离线修改和重连 | 初次连接与重连都不覆盖本地内容，联机后新复制只写入对端一次。写回后一秒内首个同内容通知按回传处理 |
 | CLP-03 | 中文文本、单文件、多文件、空文件、两端大小设置不同 | 允许等于上限，任一端超限弹窗拒传，随后仍能在同一会话复制粘贴 |
 | CLP-04 | 传输中改选、停用、中断、接收方再次复制、非法文件名 | 不写入不完整的批次，不覆盖接收期间本机的新复制，不越出缓存目录 |
-| CLP-05 | 专页和其他页超限、托盘状态、普通接收并行 | 可见的超限提示，进度与简要日志只在专页显示，普通任务、历史和落盘日志不增加共享条目 |
+| CLP-05 | 专页和其他页超限、托盘状态、普通接收并行、独立诊断日志 | 可见的超限提示，进度与简要日志只在专页显示，普通任务、历史和普通落盘日志不增加共享条目；共享诊断写入 `clipboard-logs/` 独立目录，约 1 MiB 轮转三代，只含固定阶段、原因、耗时、角色与数值码，专页可查看并导出，普通日志隔离 |
 | CLP-06 | 握手前后状态与未上线失败诊断、恢复及上线后断线 | 握手完成前（未上线）失败通过 `ConnectionIssue(String)` 单独诊断，不发送 `Connected` 或 `Disconnected`；相同原因重复出现合并为一条，恢复联机后清除；只有真正建立连接后的中断才发送 `Disconnected`；原协议 v1 与已配对、互选等共享授权条件不变 |
 
-自动验证入口为 `cargo test -p bt-app -p bt-engine clipboard`、`cargo test -p bt-gui -p bt-transport` 和 `cargo run -p bt-gui -- --selftest`。双端内存流和模拟设备用于验证应用逻辑。仅在隔离的 Xvfb 显示器中可运行 `BT_TEST_XVFB="$DISPLAY" cargo test -p bt-platform isolated_x11_copy_and_paste -- --ignored`，该项测试会写入虚拟桌面的剪贴板。真机需分 Windows 与 Linux 双向验证系统配对、蓝牙监听、断开重连、文件管理器粘贴、托盘提示和普通接收并行。
+自动验证入口为 `cargo test -p bt-app -p bt-engine clipboard`、`cargo test -p bt-gui -p bt-transport` 和 `cargo run -p bt-gui -- --selftest`。双端内存流、MockTransport/pipe_pair、Probe、模拟三态配对查询、伪时钟超时与假剪贴板用于验证应用逻辑；Windows 身份解析、ConfirmPinMatch、保护级别与占用重试策略抽成可在 Linux 运行的纯函数测试。仅在隔离的 Xvfb 显示器中可运行 `BT_TEST_XVFB="$DISPLAY" cargo test -p bt-platform isolated_x11_copy_and_paste -- --ignored`，该项测试会写入虚拟桌面的剪贴板。
+
+共享剪贴板真机验证清单（需 Windows 与 Linux 各一台，记录系统版本、蓝牙芯片与设备名称，不复述地址）：
+
+1. 两系统互换拨号/监听角色：Linux 地址较小与 Windows 地址较小各跑一轮，确认独立监听、双向新复制、文件管理器粘贴和重连不补发。
+2. 安全等级：确认连接满足认证加密（Windows 双向 `BluetoothEncryptionWithAuthentication`，Linux 拨号 `BT_SECURITY_HIGH`）；旧配对未启用认证加密时应出现“在系统蓝牙设置中核对配对码并重新配对”的引导，不得静默降级。
+3. 应用内配对：Windows `ConfirmPinMatch` 与 Linux `DisplayYesNo` 的 `request_confirmation` 均弹出六位口令确认，只有用户明确点击允许才接受，拒绝或超时不接受；Linux 剪贴板会话不得重复注册配对 Agent。
+4. 旧版配对与撤权：使用未认证加密的旧配对、系统撤权或在会话中取消配对，确认握手、Offer、Allow/ManifestOk 与写回前都会重新查询并中止；查询失败显示为未知并限时重试，不当作已撤权。
+5. 断连与超时：连接后关闭对端蓝牙/应用、拔插适配器、制造长时停顿，确认按 SDP 5s、拨号 8s、握手 10s、读 20s、写 15s、空闲 30s 的超时预算收敛，写超时不重发，半帧偏移不导致后续帧错位。
+6. 长传与并发复制：传输大文本/多文件期间在本机继续复制，确认只发送最新快照、不覆盖本地新复制、接收失败不保留不完整批次，在用缓存不被 24 小时清理删除。
+7. 并行与日志：与普通接收并行运行，确认普通任务、记录、普通日志无共享条目；共享专页能查看并导出独立诊断日志，日志中不出现地址、路径、口令、原始错误文本或剪贴板/文件内容。
 
 2.2.0 本地验证中，两个独立 Xvfb 桌面通过模拟连接完成了跨进程中文与表情同步、反向多文件粘贴、空文件接收、超限 1 字节拒传和同一会话后续同步。Windows 原生运行了应用、引擎、传输和图形界面的单元测试。蓝牙设备之间的无线链路未在这两组测试中覆盖。
 

@@ -14,6 +14,7 @@ pub struct AppPaths {
     pub journal_file: PathBuf,
     pub pending_dir: PathBuf,
     pub password_file: PathBuf,
+    pub clipboard_log_dir: PathBuf,
 }
 
 impl AppPaths {
@@ -37,6 +38,7 @@ impl AppPaths {
             journal_file: app_data.join("journal").join("send-journal.bin"),
             pending_dir: app_data.join("pending"),
             password_file: app_data.join("auth.token"),
+            clipboard_log_dir: app_data.join("clipboard-logs"),
             data_dir: app_data,
             receive_dir,
         })
@@ -54,6 +56,7 @@ impl AppPaths {
             journal_file: app_data.join("journal").join("send-journal.bin"),
             pending_dir: app_data.join("pending"),
             password_file: app_data.join("auth.token"),
+            clipboard_log_dir: app_data.join("clipboard-logs"),
             receive_dir: root.join("Downloads").join("BluetoothReceive"),
             data_dir: app_data,
         }
@@ -71,6 +74,7 @@ impl AppPaths {
             journal_file: app.join("journal").join("send-journal.bin"),
             pending_dir: app.join("pending"),
             password_file: app.join("auth.token"),
+            clipboard_log_dir: app.join("clipboard-logs"),
             data_dir: app,
         }
     }
@@ -82,6 +86,7 @@ impl AppPaths {
             self.receive_dir.as_path(),
             self.journal_dir.as_path(),
             self.pending_dir.as_path(),
+            self.clipboard_log_dir.as_path(),
         ] {
             std::fs::create_dir_all(dir)?;
         }
@@ -173,6 +178,7 @@ mod tests {
         assert!(paths.receive_dir.is_dir());
         assert!(paths.journal_dir.is_dir());
         assert!(paths.pending_dir.is_dir());
+        assert!(paths.clipboard_log_dir.is_dir());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

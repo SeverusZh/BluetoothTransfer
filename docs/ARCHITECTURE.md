@@ -105,9 +105,11 @@ MockBackend 提供内存实现：可预置设备、事件脚本与配对交互�
 普通接收服务占用一个监听槽，普通任务会落盘历史和续传信息。剪贴板使用独立的 RFCOMM 服务实例，Linux 使用单独的 BlueZ 配置文件对象，不重复注册配对代理。共享开关不依赖普通接收开关，发起端不走 OPP 或助手文件队列。
 
 - `bt-core::ClipboardSettings` 由 `bt-store` 写入配置目录的 `clipboard.toml`。配置缺失时关闭共享，地址与普通发送目标独立。旧配置、数据库与 CLI 契约不变。
-- `bt-api::clipboard` 定义剪贴板读写接口、内容和专用事件。`bt-app::clipboard` 只在图形助手启用共享时启动后台会话。切换或停用共享会撤销旧会话，断线后重新确认身份并建立新的观察起点。
-- `bt-transport` 提供连接身份、本机地址、配对状态和独立服务。`bt-engine::clipboard` 负责分片、双方限额、文件清单和按批次暂存。线格式见 `PROTOCOL.md`。
-- `bt-platform` 复用常驻系统剪贴板，Windows 使用系统序号，Linux 使用 XFixes 观察 CLIPBOARD 选区。无法取得变更序号时按内容变化判断，此时连续复制相同内容无法区分。`bt-gui` 只把共享事件送到专页和超限弹窗，不向普通事件总线或日志文件转发。
+- `bt-api::clipboard` 定义剪贴板读写接口、内容和专用事件。`bt-app::clipboard` 只在图形助手启用共享时启动后台会话。切换或停用共享会撤销旧会话、唤醒并中断阻塞流，注销并 join 旧线程后由 GUI 启动最新一代；断线后重新确认身份并建立新的观察起点。
+- `bt-transport` 提供连接身份、本机地址、配对状态查询（返回 `Result<bool>` 三态）和独立服务。`bt-engine::clipboard` 负责分片、双方限额、文件清单和按批次暂存。线格式见 `PROTOCOL.md`。
+- `bt-app::clipboard` 为每代会话启动单线程配对刷新（空闲约 5s、传输约 1s），查询失败视为未知并限时重试；握手、Offer、Allow/ManifestOk 与写回前强制重新查询。固定剪贴板观察线程持 `Watch` 并合并快照，写回等待真实回执后才保留批次与发送完成；Windows 写入后复核且只对剪贴板被占用类失败有限重试，其他失败不重试。
+- `bt-transport` Windows 入站身份优先使用套接字系统地址，严格整串地址只在明确 Bluetooth 类型下接受，经典复合 ID 校验本机段后兜底；应用内配对支持 `ConfirmPinMatch` 并只接受明确同意，剪贴板双向使用认证加密。Linux `DisplayYesNo` Agent 的 `request_confirmation` 传递 passkey，剪贴板不注册配对 Agent，拨号保持 `BT_SECURITY_HIGH`；Profile1 拒绝路径输出固定阶段与原因码诊断。
+- `bt-platform` 复用常驻系统剪贴板，Windows 使用系统序号并复核写入，Linux 使用 XFixes 观察 CLIPBOARD 选区。无法取得变更序号时按内容变化判断，此时连续复制相同内容无法区分。`bt-gui` 只把共享事件送到专页和超限弹窗，不向普通事件总线转发；共享诊断日志独立写入 `clipboard-logs/`，单文件约 1 MiB、轮转三代，仅含固定字段与数值码，可由专页查看并导出。
 
 ## 结果文件轻量化指标
 
@@ -193,7 +195,7 @@ Windows：
 - CI 矩阵覆盖 ubuntu-latest 与 windows-latest，执行格式化、静态检查、测试、发布构建与 GUI 自检。
 - 发布产物：cli-only 压缩包、GUI 单文件可执行、NSIS 安装器、deb 与 AppImage；发布流程只允许在 CI 里执行。
 - 预发布产物文件名保留完整 SemVer；Windows 文件资源数值版本为 `x.y.z.0`，Linux `.deb` 包内版本使用 `~` 形式，例如 `x.y.z-alpha.N` 对应 `x.y.z~alpha.N`。
-- CLI 的 --version、GUI 标题版本、安装器脚本与 CI 版本校验都读取同一份 workspace.package.version；变更记录写入 CHANGELOG.md。
+- CLI 的 --version、GUI 标题版本、安装器脚本与 CI 版本校验都读取同一份 workspace.package.version；变更记录写入 CHANGELOG.md。CLI 配对禁止非交互或用 `--pin` 自动核码，确认类请求必须交互确认；配对事件 JSON 中 `request.kind` 与顶层 `kind` 两处均对匹配口令脱敏。
 - 契约版本记在 bt-api 的 CONTRACT_VERSION，当前为 4；经 bt-api 暴露的公开结构新增或删除字段属于不兼容变更，必须同时递增版本并在本节记录。
 - 版本 4：ShareEvent 新增 ConnectionIssue(String)，未进入联机状态（握手完成前）的连接失败单独诊断，不发送 Connected 或 Disconnected；相同原因重复出现合并为一条，恢复联机后清除；只有真正建立连接后的中断才发送 Disconnected。公开枚举的穷尽匹配需要补充分支；原协议 v1 与共享授权条件不变。
 - 版本 3：Config 与 ConfigPatch 新增 notify_enabled、close_to_tray；Config 旧配置文件缺键时取默认 true，ConfigPatch 缺键时保持原值。
@@ -204,7 +206,7 @@ Windows：
 - 设备页：扫描与取消、设备列表、收藏、别名、配对、助手通道探测、发起发送
 - 发送页：单文件、多文件、文本、文件夹与 zip 队列，单文件 zip 选项与待发送列表整体 zip，批量 zip 按钮右侧可填写压缩包名，留空时生成带时间戳的默认名；逐任务暂停恢复取消重试移除，总进度与速率；单文件 zip 选项只对单个文件生效，多文件时提示后按原样发送，整体 zip 与单文件 zip 选项并存时优先生效
 - 队列页：任务列表、状态与错误、暂停恢复取消重试移除、总进度
-- 共享剪贴板页提供共享开关、单台已配对主机、文本与文件上限、状态、进度和专属日志。
+- 共享剪贴板页提供共享开关、单台已配对主机、文本与文件上限、状态、进度、专属内存日志与独立持久诊断日志的查看和导出。
 - 接收页：启停接收、落盘目录、接收询问开关、待决询问、接收进度
 - 记录页：按方向、通道、状态、设备与关键字筛选，复制、删除、清空、导出
 - 设置页：14 项配置、OPP 认证密码、迁移入口、自检入口

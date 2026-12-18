@@ -4,6 +4,7 @@
 //! 两侧共用本 crate 的 trait，引擎与上层不感知平台差异。
 
 pub mod mock;
+pub(crate) mod policy;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -77,6 +78,11 @@ pub trait TransportStream: Read + Write + Send {
     fn peer(&self) -> Option<DeviceId>;
 
     fn close_stream(&mut self) -> TransportResult<()>;
+
+    /// 返回可跨线程调用的中断句柄；停止共享时用它唤醒阻塞中的读写。
+    fn interrupt_handle(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        None
+    }
 }
 
 /// 设备发现。
@@ -92,11 +98,19 @@ pub trait Discovery: Send + Sync {
         None
     }
 
-    /// 查询设备是否已在系统中配对；默认使用扫描快照，平台实现应实时查询。
-    fn is_paired(&self, device: &DeviceId) -> bool {
-        self.devices()
+    /// 实时查询设备配对状态：`Ok(true)` 已配对、`Ok(false)` 明确未配对，`Err` 视为未知。
+    ///
+    /// 默认实现读取扫描快照，平台实现应覆盖为系统实时查询。
+    fn query_paired(&self, device: &DeviceId) -> TransportResult<bool> {
+        Ok(self
+            .devices()
             .into_iter()
-            .any(|entry| entry.id == *device && entry.paired)
+            .any(|entry| entry.id == *device && entry.paired))
+    }
+
+    /// 兼容布尔查询；查询失败按未配对处理，权限敏感路径应直接使用 `query_paired`。
+    fn is_paired(&self, device: &DeviceId) -> bool {
+        self.query_paired(device).unwrap_or(false)
     }
 }
 

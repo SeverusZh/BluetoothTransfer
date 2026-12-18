@@ -127,6 +127,10 @@ impl TransportStream for Link {
     fn close_stream(&mut self) -> Result<(), BtError> {
         self.0.close_stream()
     }
+
+    fn interrupt_handle(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.0.interrupt_handle()
+    }
 }
 
 fn transport(peer: DeviceId) -> MockTransport {
@@ -144,6 +148,7 @@ fn endpoint(peer: DeviceId, board: Arc<dyn Clipboard>, root: &Scratch) -> (Worke
     let (events, rx) = bounded(128);
     let (wake, stop) = bounded(1);
     let active = Arc::new(AtomicBool::new(true));
+    let interrupt = Arc::new(Mutex::new(None));
     let worker = Worker {
         settings: ClipboardSettings {
             enabled: true,
@@ -156,6 +161,10 @@ fn endpoint(peer: DeviceId, board: Arc<dyn Clipboard>, root: &Scratch) -> (Worke
         events,
         active: active.clone(),
         stop,
+        interrupt: interrupt.clone(),
+        logger: None,
+        factory: Arc::new(|| Err(BtError::unsupported("测试未配置传输工厂"))),
+        actor: std::sync::OnceLock::new(),
     };
     (
         worker,
@@ -163,6 +172,8 @@ fn endpoint(peer: DeviceId, board: Arc<dyn Clipboard>, root: &Scratch) -> (Worke
             events: rx,
             active,
             wake,
+            interrupt,
+            worker: None,
         },
     )
 }
@@ -488,6 +499,8 @@ fn expect_issue(share: &Sharing, parts: &[&str]) -> String {
 struct Probe {
     local: Option<DeviceId>,
     paired: bool,
+    paired_results: Mutex<std::collections::VecDeque<Result<bool, BtError>>>,
+    paired_queries: AtomicUsize,
     listening: AtomicBool,
     attempts: AtomicUsize,
     connect_error: Option<BtError>,
@@ -512,8 +525,12 @@ impl Discovery for Probe {
         self.local
     }
 
-    fn is_paired(&self, _: &DeviceId) -> bool {
-        self.paired
+    fn query_paired(&self, _: &DeviceId) -> TransportResult<bool> {
+        self.paired_queries.fetch_add(1, Ordering::SeqCst);
+        if let Some(result) = self.paired_results.lock().ok().and_then(|mut queue| queue.pop_front()) {
+            return result;
+        }
+        Ok(self.paired)
     }
 }
 
@@ -763,6 +780,8 @@ fn winrt_errors_keep_code_without_exposing_raw_text() {
     let protection = BtError::permission("剪贴板通道未能建立认证加密连接（实际保护级别 明文）");
     let issue = session::error_issue(Role::Initiator, "查找或连接对端服务失败", &protection);
     assert!(issue.contains("认证加密"));
+    assert!(issue.contains("系统蓝牙设置"));
+    assert!(issue.contains("重新配对"));
     assert!(!issue.contains("权限不足"));
     let pairing = BtError::permission("剪贴板通道要求设备已在系统中配对");
     assert!(session::error_issue(Role::Initiator, "查找或连接对端服务失败", &pairing).contains("配对"));
@@ -888,4 +907,328 @@ fn invalid_peer_during_online_session_does_not_drop_existing_connection() {
         worker_thread.join().unwrap();
         assert!(events.try_iter().next().is_none(), "停用后不应再发事件");
     });
+}
+
+#[test]
+fn pairing_query_unknown_retries_until_recovered_and_unpaired_aborts_immediately() {
+    let root = Scratch::new();
+    let board = Arc::new(Desktop::default());
+    let (worker, share) = endpoint(B, board.clone(), &root);
+    let radio = transport(B);
+    radio.set_paired_unknown("查询失败 AA:BB:CC:DD:EE:FF /secret");
+    let (mut peer, server) = pipe_pair();
+    peer.set_timeouts(Some(Duration::from_millis(30)), None).unwrap();
+    let errors: Vec<_> = radio.devices();
+    assert!(!errors.is_empty());
+    thread::scope(|scope| {
+        scope.spawn(|| worker.handle(&radio, Box::new(Link(server, B)), true));
+        let mut probe = [0u8; 8];
+        let error = peer.read(&mut probe).unwrap_err();
+        assert!(
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+            "未知配对状态时不得提前握手"
+        );
+        radio.set_paired_result(Some(Ok(true)));
+        peer.set_timeouts(Some(Duration::from_secs(2)), None).unwrap();
+        let mut hello = [0u8; 8];
+        peer.read_exact(&mut hello).unwrap();
+        assert_eq!(&hello, b"BTCLIP\x01?");
+        peer.write_all(b"BTCLIP\x01!").unwrap();
+        wait(&share, |event| *event == ShareEvent::Connected);
+        drop(share);
+    });
+    let _ = errors;
+    assert_eq!(board.writes.load(Ordering::SeqCst), 0);
+
+    let root = Scratch::new();
+    let (worker, share) = endpoint(B, Arc::new(Desktop::default()), &root);
+    let radio = transport(B);
+    radio.set_paired_result(Some(Ok(false)));
+    let started = Instant::now();
+    worker.handle(&radio, Box::new(MockStream::new(Some(B), Vec::new())), true);
+    assert!(started.elapsed() < Duration::from_millis(150), "明确撤权必须立即中止");
+    expect_issue(&share, &["主动连接：", "核对配对状态失败", "已取消配对"]);
+}
+
+#[test]
+fn pairing_query_unknown_times_out_without_handshake() {
+    let root = Scratch::new();
+    let board = Arc::new(Desktop::default());
+    let (worker, share) = endpoint(B, board.clone(), &root);
+    let radio = transport(B);
+    radio.set_paired_unknown("查询失败 AA:BB:CC:DD:EE:FF /secret");
+    let stream = MockStream::new(Some(B), Vec::new());
+    worker.handle(&radio, Box::new(stream.clone()), true);
+    assert!(stream.written().is_empty(), "未知超时前不得写握手");
+    expect_issue(&share, &["主动连接：", "核对配对状态失败", "配对状态无法确认"]);
+    assert_eq!(board.writes.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn pairing_query_unknown_blocks_offer_and_writeback_until_resolved() {
+    let root = Scratch::new();
+    let board = Arc::new(Desktop::default());
+    let (worker, share) = endpoint(A, board.clone(), &root);
+    let radio = transport(A);
+    let (mut peer, stream) = pipe_pair();
+    peer.set_timeouts(Some(Duration::from_secs(2)), None).unwrap();
+    radio.set_paired_unknown("查询失败");
+    thread::scope(|scope| {
+        scope.spawn(|| worker.handle(&radio, Box::new(Link(stream, A)), false));
+        peer.write_all(b"BTCLIP\x01?").unwrap();
+        let mut ack = [0u8; 8];
+        // 握手前的强制查询未知：暂停重试，期间不返回握手应答。
+        peer.set_timeouts(Some(Duration::from_millis(30)), None).unwrap();
+        assert!(peer.read_exact(&mut ack).is_err());
+        radio.set_paired_result(Some(Ok(true)));
+        peer.set_timeouts(Some(Duration::from_secs(2)), None).unwrap();
+        peer.read_exact(&mut ack).unwrap();
+        assert_eq!(&ack, b"BTCLIP\x01!");
+        wait(&share, |event| *event == ShareEvent::Connected);
+        board.text("本机复制");
+        peer.write_all(&[7, 0, 0, 0, 0x43, 1, 1]).unwrap();
+        let offer = read_wire_frame(&mut peer);
+        assert_eq!(offer.0, 2, "Offer 帧");
+        radio.set_paired_unknown("查询失败");
+        // Allow 之后未知：发送端暂停，不继续发送数据。
+        peer.write_all(&[7, 0, 0, 0, 0x43, 1, 3]).unwrap();
+        peer.set_timeouts(Some(Duration::from_millis(40)), None).unwrap();
+        let mut probe = [0u8; 1];
+        assert!(peer.read(&mut probe).is_err());
+        drop(share);
+    });
+}
+
+#[test]
+fn sharing_stop_interrupts_blocked_stream_and_joins_before_restart() {
+    let root = Scratch::new();
+    let board = Arc::new(Desktop::default());
+    let (worker, share) = endpoint(A, board, &root);
+    let radio = transport(A);
+    let (mut peer, stream) = pipe_pair();
+    peer.set_timeouts(Some(Duration::from_secs(2)), None).unwrap();
+    let worker_thread = thread::spawn(move || {
+        worker.handle(&radio, Box::new(Link(stream, A)), false);
+    });
+    peer.write_all(b"BTCLIP\x01?").unwrap();
+    let mut ack = [0u8; 8];
+    peer.read_exact(&mut ack).unwrap();
+    let started = Instant::now();
+    drop(share);
+    worker_thread.join().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1), "停止应中断阻塞读并快速退出");
+    let _ = peer.close_stream();
+
+    let root = Scratch::new();
+    let paths = AppPaths::under(&root.0);
+    let settings = ClipboardSettings {
+        enabled: true,
+        peer: Some(A),
+        ..Default::default()
+    };
+    let first = Arc::new(transport(A));
+    first.set_local_address(Some(B));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let factory = {
+        let first = first.clone();
+        let calls = calls.clone();
+        let order = order.clone();
+        Arc::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            order.lock().unwrap().push("start");
+            Ok(first.clone() as Arc<dyn BluetoothTransport>)
+        })
+    };
+    let sharing = start_with_factory(&paths, settings.clone(), Arc::new(Desktop::default()), factory).unwrap();
+    wait_listening(&first);
+    assert!(first.is_listening());
+    drop(sharing);
+    assert!(!first.is_listening(), "旧线程必须先注销并 join 后才能复用监听");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let second = Arc::new(transport(A));
+    second.set_local_address(Some(B));
+    let factory2 = {
+        let second = second.clone();
+        Arc::new(move || Ok(second.clone() as Arc<dyn BluetoothTransport>))
+    };
+    let sharing2 = start_with_factory(&paths, settings, Arc::new(Desktop::default()), factory2).unwrap();
+    wait_listening(&second);
+    assert!(second.is_listening(), "最新一代应成功注册监听");
+    drop(sharing2);
+    assert!(!second.is_listening());
+}
+
+#[test]
+fn full_event_queue_never_blocks_worker_shutdown() {
+    let root = Scratch::new();
+    let (worker, share) = endpoint(A, Arc::new(Desktop::default()), &root);
+    for _ in 0..128 {
+        worker.events.try_send(ShareEvent::Waiting).expect("填满事件队列");
+    }
+    let started = Instant::now();
+    for _ in 0..64 {
+        worker.emit(ShareEvent::ConnectionIssue("监听：测试".to_string()));
+    }
+    worker.emit(ShareEvent::Disconnected);
+    assert!(started.elapsed() < Duration::from_millis(100), "满事件队列不得阻塞");
+    drop(share);
+}
+
+#[test]
+fn worker_diagnostics_are_sanitized_and_isolated() {
+    let root = Scratch::new();
+    let paths = AppPaths::under(&root.0);
+    let settings = ClipboardSettings {
+        enabled: true,
+        peer: Some(A),
+        ..Default::default()
+    };
+    let factory = Arc::new(|| {
+        Err(BtError::new(
+            BtErrorKind::Io,
+            "AA:BB:CC:DD:EE:FF /secret/clip.txt password=hunter2 raw-error",
+        ))
+    });
+    let sharing = start_with_factory(&paths, settings, Arc::new(Desktop::default()), factory).unwrap();
+    let log_path = paths.clipboard_log_dir.join("clipboard.log");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !log_path.is_file() || std::fs::metadata(&log_path).map(|meta| meta.len()).unwrap_or(0) == 0 {
+        assert!(Instant::now() < deadline, "未写入诊断日志");
+        thread::sleep(Duration::from_millis(5));
+    }
+    drop(sharing);
+    let text = track_text(&paths);
+    assert!(text.contains("role=service"), "{text}");
+    assert!(text.contains("stage=lifecycle"), "{text}");
+    assert!(text.contains("stage=transport"), "{text}");
+    for forbidden in ["AA:BB", "/secret", "hunter2", "raw-error", "clip.txt"] {
+        assert!(!text.contains(forbidden), "诊断日志泄露 {forbidden}：{text}");
+    }
+    assert!(!paths.log_dir.join("clipboard.log").exists());
+}
+
+fn track_text(paths: &AppPaths) -> String {
+    crate::clipboard::read_diagnostics(paths).unwrap()
+}
+
+fn read_wire_frame(stream: &mut PipeStream) -> (u8, Vec<u8>) {
+    let mut header = [0u8; 7];
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match stream.read(&mut header) {
+            Ok(7) => break,
+            Ok(_) => assert!(Instant::now() < deadline),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                assert!(Instant::now() < deadline, "等待帧头超时");
+            }
+            Err(error) => panic!("读取帧头失败：{error}"),
+        }
+    }
+    let total = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+    let payload_len = total - 7;
+    let mut payload = vec![0u8; payload_len];
+    let mut offset = 0;
+    while offset < payload_len {
+        match stream.read(&mut payload[offset..]) {
+            Ok(0) => panic!("流提前关闭"),
+            Ok(count) => offset += count,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                assert!(Instant::now() < deadline, "等待帧载荷超时");
+            }
+            Err(error) => panic!("读取帧载荷失败：{error}"),
+        }
+    }
+    (header[6], payload)
+}
+
+type TimeoutLog = Arc<Mutex<Vec<(Option<Duration>, Option<Duration>)>>>;
+
+struct RecordingStream {
+    inner: PipeStream,
+    peer: DeviceId,
+    recorded: TimeoutLog,
+}
+
+impl Read for RecordingStream {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(bytes)
+    }
+}
+
+impl Write for RecordingStream {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl TransportStream for RecordingStream {
+    fn set_timeouts(&mut self, read: Option<Duration>, write: Option<Duration>) -> Result<(), BtError> {
+        self.recorded.lock().unwrap().push((read, write));
+        self.inner.set_timeouts(read, write)
+    }
+
+    fn peer(&self) -> Option<DeviceId> {
+        Some(self.peer)
+    }
+
+    fn close_stream(&mut self) -> Result<(), BtError> {
+        self.inner.close_stream()
+    }
+
+    fn interrupt_handle(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.inner.interrupt_handle()
+    }
+}
+
+#[test]
+fn session_applies_split_timeout_budgets() {
+    assert_eq!(super::session::DIAL_TIMEOUT, Duration::from_secs(8));
+    let root = Scratch::new();
+    let board = Arc::new(Desktop::default());
+    let (worker, share) = endpoint(B, board, &root);
+    let radio = transport(B);
+    let (client, mut peer) = pipe_pair();
+    peer.set_timeouts(Some(Duration::from_secs(2)), None).unwrap();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let stream = RecordingStream {
+        inner: client,
+        peer: B,
+        recorded: recorded.clone(),
+    };
+    thread::scope(|scope| {
+        scope.spawn(|| worker.handle(&radio, Box::new(stream), true));
+        let mut hello = [0u8; 8];
+        peer.read_exact(&mut hello).unwrap();
+        peer.write_all(b"BTCLIP\x01!").unwrap();
+        wait(&share, |event| *event == ShareEvent::Connected);
+        drop(share);
+    });
+    let recorded = recorded.lock().unwrap().clone();
+    assert!(
+        recorded.contains(&(Some(Duration::from_secs(10)), Some(Duration::from_secs(10)))),
+        "握手阶段应使用 10s 超时：{recorded:?}"
+    );
+    assert!(
+        recorded.contains(&(Some(Duration::from_secs(20)), Some(Duration::from_secs(15)))),
+        "在线阶段应使用 20s 读 / 15s 写超时：{recorded:?}"
+    );
+    let _ = peer.close_stream();
 }

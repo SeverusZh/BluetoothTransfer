@@ -522,6 +522,8 @@ fn clipboard_check(state: &mut UiState, ctx: &egui::Context) -> (bool, String) {
         "share-save",
         "share-clear-log",
         "share-status",
+        "share-logs-refresh",
+        "share-logs-export",
     ]
     .iter()
     .all(|key| crate::pages::control_state(ctx, key).is_some());

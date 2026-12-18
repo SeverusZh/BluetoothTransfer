@@ -365,25 +365,39 @@ enum PairReply {
 }
 
 fn decide_pair(kind: &PinPromptKind, pin: Option<&str>, interactive: bool) -> Result<PairReply, CliError> {
-    if let Some(pin) = pin {
-        let pin = validate_pin(pin)?;
-        return Ok(match kind {
-            PinPromptKind::Pin => PairReply::Pin(pin),
-            _ => PairReply::Accept,
-        });
+    match kind {
+        PinPromptKind::Pin => {
+            if let Some(pin) = pin {
+                return Ok(PairReply::Pin(validate_pin(pin)?));
+            }
+            if !interactive {
+                return Err(CliError::usage("对端要求 PIN，请用 --pin 提供")
+                    .with_hint("示例：bt devices pair AA:BB:CC:DD:EE:FF --pin 1234 --json"));
+            }
+            prompt_and_read("输入对端显示的 PIN：", true)
+        }
+        PinPromptKind::Confirm | PinPromptKind::Passkey(_) => {
+            if pin.is_some() {
+                return Err(CliError::usage("--pin 仅用于 PIN 配对请求，确认类请求不能自动核码")
+                    .with_hint("请在终端交互运行 bt devices pair，或先在系统蓝牙设置中完成配对"));
+            }
+            if !interactive {
+                return Err(
+                    CliError::usage("该配对请求需要用户明确交互确认，非交互环境不会自动核码")
+                        .with_hint("请在终端交互运行 bt devices pair，或先在系统蓝牙设置中完成配对"),
+                );
+            }
+            let prompt = match kind {
+                PinPromptKind::Pin => unreachable!(),
+                PinPromptKind::Passkey(code) => format!("核对对端匹配口令 {code:06} 一致后确认配对？[y/N] "),
+                PinPromptKind::Confirm => "确认配对请求？[y/N] ".to_string(),
+            };
+            prompt_and_read(&prompt, false)
+        }
     }
-    if !interactive {
-        return match kind {
-            PinPromptKind::Pin => Err(CliError::usage("对端要求 PIN，请用 --pin 提供")
-                .with_hint("示例：bt devices pair AA:BB:CC:DD:EE:FF --pin 1234 --json")),
-            _ => Ok(PairReply::Accept),
-        };
-    }
-    let prompt = match kind {
-        PinPromptKind::Pin => "输入对端显示的 PIN：".to_string(),
-        PinPromptKind::Passkey(code) => format!("对端匹配口令 {code}，确认配对？[y/N] "),
-        PinPromptKind::Confirm => "确认配对请求？[y/N] ".to_string(),
-    };
+}
+
+fn prompt_and_read(prompt: &str, pin_prompt: bool) -> Result<PairReply, CliError> {
     eprint!("{prompt}");
     let _ = std::io::stderr().flush();
     let mut answer = String::new();
@@ -392,7 +406,7 @@ fn decide_pair(kind: &PinPromptKind, pin: Option<&str>, interactive: bool) -> Re
         return Ok(PairReply::Reject);
     }
     let answer = answer.trim();
-    if matches!(kind, PinPromptKind::Pin) {
+    if pin_prompt {
         if answer.is_empty() {
             return Ok(PairReply::Reject);
         }
@@ -401,7 +415,6 @@ fn decide_pair(kind: &PinPromptKind, pin: Option<&str>, interactive: bool) -> Re
     let accepted = answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes");
     Ok(if accepted { PairReply::Accept } else { PairReply::Reject })
 }
-
 fn validate_pin(pin: &str) -> Result<String, CliError> {
     let pin = pin.trim();
     if pin.is_empty() {
@@ -417,7 +430,7 @@ fn prompt_label(kind: &PinPromptKind) -> String {
     match kind {
         PinPromptKind::Pin => "需要 PIN".to_string(),
         PinPromptKind::Confirm => "需要确认".to_string(),
-        PinPromptKind::Passkey(code) => format!("匹配口令 {code}"),
+        PinPromptKind::Passkey(code) => format!("匹配口令 {code:06}"),
     }
 }
 
@@ -511,19 +524,19 @@ mod tests {
             decide_pair(&PinPromptKind::Pin, Some("1234"), false).unwrap(),
             PairReply::Pin(pin) if pin == "1234"
         ));
+        assert!(decide_pair(&PinPromptKind::Pin, Some("   "), false).is_err());
+        assert!(decide_pair(&PinPromptKind::Pin, Some("12345678901234567"), false).is_err());
     }
 
     #[test]
-    fn pin_flag_does_not_override_confirm_prompts() {
-        assert!(matches!(
-            decide_pair(&PinPromptKind::Confirm, Some("1234"), false).unwrap(),
-            PairReply::Accept
-        ));
-        assert!(matches!(
-            decide_pair(&PinPromptKind::Passkey(123456), None, false).unwrap(),
-            PairReply::Accept
-        ));
-        assert!(decide_pair(&PinPromptKind::Pin, Some("   "), false).is_err());
-        assert!(decide_pair(&PinPromptKind::Pin, Some("12345678901234567"), false).is_err());
+    fn confirm_and_passkey_prompts_never_auto_accept() {
+        for kind in [PinPromptKind::Confirm, PinPromptKind::Passkey(123456)] {
+            let error = decide_pair(&kind, None, false).unwrap_err();
+            assert_eq!(error.exit_code(), EXIT_USAGE);
+            assert!(error.message().contains("交互确认"));
+            let error = decide_pair(&kind, Some("123456"), false).unwrap_err();
+            assert_eq!(error.exit_code(), EXIT_USAGE);
+            assert!(error.message().contains("--pin"));
+        }
     }
 }

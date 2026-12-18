@@ -72,6 +72,14 @@ impl MockStream {
             state.stall = stall;
         }
     }
+
+    /// 模拟链路被另一个线程关闭，使阻塞读取立即返回错误。
+    pub fn interrupt(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+            state.fail_reads = true;
+        }
+    }
 }
 
 impl Read for MockStream {
@@ -125,6 +133,16 @@ impl TransportStream for MockStream {
             state.closed = true;
         }
         Ok(())
+    }
+
+    fn interrupt_handle(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let state = self.state.clone();
+        Some(Arc::new(move || {
+            if let Ok(mut state) = state.lock() {
+                state.closed = true;
+                state.fail_reads = true;
+            }
+        }))
     }
 }
 
@@ -189,6 +207,8 @@ pub struct MockTransport {
     gate: Mutex<Option<Arc<ConnectGate>>>,
     stall: AtomicBool,
     local_address: Mutex<Option<DeviceId>>,
+    paired_result: Mutex<Option<Result<bool, BtError>>>,
+    paired_queries: AtomicUsize,
 }
 
 impl Default for MockTransport {
@@ -213,6 +233,8 @@ impl Default for MockTransport {
             gate: Mutex::new(None),
             stall: AtomicBool::new(false),
             local_address: Mutex::new(None),
+            paired_result: Mutex::new(None),
+            paired_queries: AtomicUsize::new(0),
         }
     }
 }
@@ -235,6 +257,21 @@ impl MockTransport {
         if let Ok(mut current) = self.local_address.lock() {
             *current = address;
         }
+    }
+
+    /// 覆盖实时配对查询结果；`None` 恢复按设备快照推断。
+    pub fn set_paired_result(&self, result: Option<Result<bool, BtError>>) {
+        if let Ok(mut current) = self.paired_result.lock() {
+            *current = result;
+        }
+    }
+
+    pub fn set_paired_unknown(&self, message: &str) {
+        self.set_paired_result(Some(Err(BtError::new(BtErrorKind::Io, message))));
+    }
+
+    pub fn paired_queries(&self) -> usize {
+        self.paired_queries.load(Ordering::SeqCst)
     }
 
     pub fn set_inbound(&self, bytes: Vec<u8>) {
@@ -399,6 +436,18 @@ impl Discovery for MockTransport {
 
     fn local_address(&self) -> Option<DeviceId> {
         self.local_address.lock().ok().and_then(|address| *address)
+    }
+
+    fn query_paired(&self, device: &DeviceId) -> TransportResult<bool> {
+        self.paired_queries.fetch_add(1, Ordering::SeqCst);
+        if let Some(result) = self.paired_result.lock().ok().and_then(|current| current.clone()) {
+            return result;
+        }
+        Ok(self
+            .devices
+            .lock()
+            .ok()
+            .is_some_and(|devices| devices.iter().any(|entry| entry.id == *device && entry.paired)))
     }
 }
 
@@ -649,6 +698,19 @@ impl TransportStream for PipeStream {
         self.outbound.changed.notify_all();
         Ok(())
     }
+
+    fn interrupt_handle(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let inbound = self.inbound.clone();
+        let outbound = self.outbound.clone();
+        Some(Arc::new(move || {
+            for side in [&inbound, &outbound] {
+                if let Ok(mut state) = side.state.lock() {
+                    state.closed = true;
+                }
+                side.changed.notify_all();
+            }
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -733,6 +795,27 @@ mod tests {
         assert!(transport.find_service(&device(), "uuid").is_err());
         transport.set_service_channel(7);
         assert_eq!(transport.find_service(&device(), "uuid").unwrap(), Some(7));
+    }
+
+    #[test]
+    fn query_paired_reports_three_states_and_counts_queries() {
+        let transport = MockTransport::new(vec![DiscoveredDevice {
+            id: device(),
+            name: "peer".into(),
+            rssi: None,
+            paired: true,
+            connected: false,
+            channels: vec![],
+        }]);
+        assert!(transport.query_paired(&device()).unwrap());
+        assert_eq!(transport.paired_queries(), 1);
+        transport.set_paired_result(Some(Ok(false)));
+        assert!(!transport.query_paired(&device()).unwrap());
+        transport.set_paired_unknown("查询失败");
+        assert!(transport.query_paired(&device()).is_err());
+        assert_eq!(transport.paired_queries(), 3);
+        transport.set_paired_result(None);
+        assert!(transport.query_paired(&device()).unwrap());
     }
 
     #[test]

@@ -231,7 +231,7 @@ fn devices_scan_reports_devices_and_events() {
 }
 
 #[test]
-fn devices_alias_favorite_and_pair_work_in_one_session() {
+fn devices_alias_favorite_and_noninteractive_pair_requires_confirmation() {
     let env = Env::new();
     let outputs = repl(
         &env,
@@ -250,8 +250,11 @@ fn devices_alias_favorite_and_pair_work_in_one_session() {
     assert_eq!(phone["alias"], "工作机");
     assert_eq!(outputs[2]["favorite"], true);
     assert_eq!(outputs[3]["favorite"], false);
-    assert_eq!(outputs[4]["ok"], true);
-    assert_eq!(outputs[4]["paired"], true);
+    assert_eq!(outputs[4]["ok"], false);
+    assert_eq!(outputs[4]["error"]["kind"], "invalid_argument");
+    assert!(outputs[4]["error"]["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("非交互环境不会自动核码")));
 
     let cleared = run(&env, "bt", &["devices", "alias", PHONE, "--json"]);
     assert_eq!(code(&cleared), 0);

@@ -124,6 +124,17 @@ impl<'a> Transfer<'a> {
         stream: &mut dyn TransportStream,
         apply: &mut dyn FnMut(Content) -> Result<(), BtError>,
     ) -> Result<(), BtError> {
+        let authorized = || self.is_active();
+        self.receive_with(stream, apply, &authorized)
+    }
+
+    /// 接收轮次并在许可与写回前调用额外授权检查；返回 false 时发送取消并终止当前连接。
+    pub fn receive_with(
+        &self,
+        stream: &mut dyn TransportStream,
+        apply: &mut dyn FnMut(Content) -> Result<(), BtError>,
+        authorized: &dyn Fn() -> bool,
+    ) -> Result<(), BtError> {
         if !self.is_active() {
             let _ = write_frame_raw(stream, WireKind::Abort, &[ABORT_CANCELED]);
             return Err(BtError::canceled("共享已停止"));
@@ -136,7 +147,7 @@ impl<'a> Transfer<'a> {
                 }
                 Ok(())
             }
-            WireKind::Offer => self.receive_offer(stream, &frame.payload, apply),
+            WireKind::Offer => self.receive_offer(stream, &frame.payload, apply, authorized),
             WireKind::Abort => self.handle_abort(&frame.payload),
             _ => Err(self.protocol_fail(stream, "等待共享请求时收到意外帧")),
         }
@@ -307,6 +318,7 @@ impl<'a> Transfer<'a> {
         stream: &mut dyn TransportStream,
         payload: &[u8],
         apply: &mut dyn FnMut(Content) -> Result<(), BtError>,
+        authorized: &dyn Fn() -> bool,
     ) -> Result<(), BtError> {
         if payload.len() != 13 {
             return Err(self.protocol_fail(stream, "请求帧载荷非法"));
@@ -339,8 +351,9 @@ impl<'a> Transfer<'a> {
                     });
                     return Ok(());
                 }
+                self.ensure_authorized(stream, authorized)?;
                 self.send_frame(stream, WireKind::Allow, &[])?;
-                self.receive_text(stream, total, apply)
+                self.receive_text(stream, total, apply, authorized)
             }
             Kind::Files => {
                 if count == 0 {
@@ -361,8 +374,9 @@ impl<'a> Transfer<'a> {
                     });
                     return Ok(());
                 }
+                self.ensure_authorized(stream, authorized)?;
                 self.send_frame(stream, WireKind::Allow, &[])?;
-                self.receive_files(stream, total, count, apply)
+                self.receive_files(stream, total, count, apply, authorized)
             }
         }
     }
@@ -372,6 +386,7 @@ impl<'a> Transfer<'a> {
         stream: &mut dyn TransportStream,
         total: u64,
         apply: &mut dyn FnMut(Content) -> Result<(), BtError>,
+        authorized: &dyn Fn() -> bool,
     ) -> Result<(), BtError> {
         let mut data = Vec::new();
         let mut received = 0u64;
@@ -413,6 +428,7 @@ impl<'a> Transfer<'a> {
             return Err(self.protocol_fail(stream, "文本不是合法 UTF-8"));
         };
         self.check_active_or_abort(stream)?;
+        self.ensure_authorized(stream, authorized)?;
         match apply(Content::Text(text)) {
             Ok(()) => self.confirm_received(stream, Kind::Text, total),
             Err(error) => self.apply_failed(stream, error),
@@ -425,6 +441,7 @@ impl<'a> Transfer<'a> {
         total: u64,
         count: u32,
         apply: &mut dyn FnMut(Content) -> Result<(), BtError>,
+        authorized: &dyn Fn() -> bool,
     ) -> Result<(), BtError> {
         let frame = self.read_frame_checked(stream)?;
         let entries = match frame.kind {
@@ -450,7 +467,9 @@ impl<'a> Transfer<'a> {
                 return self.reject_round(stream, REJECT_STORAGE, "缓存目录不可用");
             }
         };
+        self.ensure_authorized(stream, authorized)?;
         self.send_frame(stream, WireKind::ManifestOk, &[])?;
+        self.ensure_authorized(stream, authorized)?;
         let mut received = 0u64;
         let mut file_index = 0usize;
         let mut file_written = 0u64;
@@ -517,6 +536,7 @@ impl<'a> Transfer<'a> {
         }
         drop(files);
         self.check_active_or_abort(stream)?;
+        self.ensure_authorized(stream, authorized)?;
         let paths: Vec<PathBuf> = entries.iter().map(|entry| batch.path().join(&entry.name)).collect();
         match apply(Content::Files(paths)) {
             Ok(()) => {

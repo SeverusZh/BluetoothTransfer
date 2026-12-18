@@ -248,6 +248,15 @@ impl TransportStream for ClipboardStream {
         let _ = self.socket.Close();
         Ok(())
     }
+
+    fn interrupt_handle(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let socket = self.socket.clone();
+        let wake = self.wake.clone();
+        Some(Arc::new(move || {
+            let _ = socket.Close();
+            wake.wake_by_ref();
+        }))
+    }
 }
 
 impl Drop for ClipboardStream {

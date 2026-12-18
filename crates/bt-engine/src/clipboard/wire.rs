@@ -1,6 +1,7 @@
 //! 共享剪贴板线协议：小端帧头、帧类型与受限读写。
 
 use std::io::{ErrorKind, Read};
+use std::time::{Duration, Instant};
 
 use bt_core::{BtError, BtErrorKind};
 use bt_transport::TransportStream;
@@ -11,6 +12,11 @@ pub(crate) const HEADER_LEN: usize = 7;
 pub(crate) const MAX_FRAME_SIZE: usize = 256 * 1024;
 pub(crate) const MAX_PAYLOAD: usize = MAX_FRAME_SIZE - HEADER_LEN;
 pub(crate) const CHUNK_SIZE: usize = 64 * 1024;
+#[cfg(not(test))]
+pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_millis(250);
+const READ_RETRY_DELAY: Duration = Duration::from_millis(10);
 
 pub(crate) const REJECT_INVALID: u8 = 0;
 pub(crate) const REJECT_TOO_MANY_FILES: u8 = 1;
@@ -110,20 +116,37 @@ fn read_exact_active<R: Read + ?Sized>(
     active: &dyn Fn() -> bool,
     buffer: &mut [u8],
 ) -> Result<(), BtError> {
+    read_exact_until(reader, active, buffer, Instant::now() + IDLE_TIMEOUT)
+}
+
+fn read_exact_until<R: Read + ?Sized>(
+    reader: &mut R,
+    active: &dyn Fn() -> bool,
+    buffer: &mut [u8],
+    deadline: Instant,
+) -> Result<(), BtError> {
     let mut offset = 0usize;
+    let mut deadline = deadline;
     while offset < buffer.len() {
         if !active() {
             return Err(BtError::canceled("共享已停止"));
         }
         match reader.read(&mut buffer[offset..]) {
             Ok(0) => return Err(BtError::new(BtErrorKind::Io, "连接已关闭")),
-            Ok(read) => offset += read,
+            Ok(read) => {
+                offset += read;
+                deadline = Instant::now() + IDLE_TIMEOUT;
+            }
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
                 if !active() {
                     return Err(BtError::canceled("共享已停止"));
                 }
-                return Err(BtError::timeout("等待对端超时"));
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(BtError::timeout("等待对端超时"));
+                }
+                std::thread::sleep(READ_RETRY_DELAY.min(deadline.saturating_duration_since(now)));
             }
             Err(_) => return Err(BtError::new(BtErrorKind::Io, "读取对端数据失败")),
         }

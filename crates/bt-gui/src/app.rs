@@ -528,6 +528,33 @@ mod tests {
     }
 
     #[test]
+    fn passkey_dialog_requires_explicit_accept_and_uses_answer_prompt() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        pages::enable_probe();
+        let device_id = bt_core::DeviceId::parse("AA:BB:CC:DD:EE:01").unwrap();
+        let backend = Arc::new(MockBackend::new(vec![bt_api::Device::new(device_id, "对端")]));
+        let config = backend.config();
+        let mut state = UiState::new(backend.clone(), None, None, config, bt_platform::SendRequest::default());
+        backend.set_pair_prompt(bt_api::PinPromptKind::Passkey(123456));
+        backend.pair(&device_id).unwrap();
+        state.poll();
+        assert!(matches!(
+            state.pairing.as_ref().map(|pairing| pairing.kind),
+            Some(bt_api::PinPromptKind::Passkey(123456))
+        ));
+        let output = ctx.run_ui(egui::RawInput::default(), |_ui| {
+            show_pairing_dialog(&mut state, &ctx);
+        });
+        output.drop_without_applying_deltas();
+        assert!(state.pairing.is_some(), "渲染对话框不得自动接受配对");
+        assert!(!backend.has_call("answer_prompt"));
+        state.answer_pairing(true);
+        assert!(backend.has_call("answer_prompt"));
+        assert!(state.pairing.is_none());
+    }
+
+    #[test]
     fn dismissing_notice_restores_latest_info_status() {
         let mut state = headless_state();
         state.info("已加入 3 项待发送内容");

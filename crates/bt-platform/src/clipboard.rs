@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use bt_core::BtError;
 
@@ -72,6 +73,9 @@ fn shared() -> Result<&'static Mutex<arboard::Clipboard>, BtError> {
     }
 }
 
+const OCCUPIED_RETRIES: u32 = 3;
+const OCCUPIED_RETRY_DELAY: Duration = Duration::from_millis(20);
+
 impl SystemClipboard {
     /// 在常驻剪贴板锁内复核会话和系统序号，防止排队等待期间发生改选或新复制。
     pub fn set_checked(
@@ -81,37 +85,134 @@ impl SystemClipboard {
     ) -> Result<(), BtError> {
         let clipboard = shared()?;
         let mut clipboard = clipboard.lock().map_err(|_| BtError::internal("剪贴板锁被投毒"))?;
+        validate_content(&content)?;
+        write_with_retry(
+            &content,
+            check,
+            |value| {
+                set_platform(&mut clipboard, value)?;
+                verify_platform(&mut clipboard, value)
+            },
+            |_| Ok(()),
+        )
+    }
+}
+
+fn validate_content(content: &ClipboardContent) -> Result<(), BtError> {
+    match content {
+        ClipboardContent::Paths(paths) if paths.is_empty() => Err(BtError::invalid("待复制文件列表为空")),
+        ClipboardContent::Image(image)
+            if image.width == 0 || image.height == 0 || image.rgba.len() != image.width * image.height * 4 =>
+        {
+            Err(BtError::invalid("图片尺寸与像素数据不一致"))
+        }
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn is_clipboard_occupied(error: &arboard::Error) -> bool {
+    match error {
+        arboard::Error::ClipboardOccupied => true,
+        arboard::Error::Unknown { description } => {
+            let lower = description.to_ascii_lowercase();
+            lower.contains("access is denied")
+                || lower.contains("access denied")
+                || lower.contains("os error 5")
+                || description.contains("拒绝访问")
+                || description.contains("错误 5")
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn clipboard_error(action: &str, error: arboard::Error) -> BtError {
+    if is_clipboard_occupied(&error) {
+        BtError::busy("剪贴板被占用")
+    } else {
+        BtError::new(bt_core::BtErrorKind::Io, format!("剪贴板{action}失败：{error}"))
+    }
+}
+
+pub(crate) fn write_with_retry<W, V>(
+    content: &ClipboardContent,
+    check: &dyn Fn() -> Result<(), BtError>,
+    mut write: W,
+    mut verify: V,
+) -> Result<(), BtError>
+where
+    W: FnMut(&ClipboardContent) -> Result<(), arboard::Error>,
+    V: FnMut(&ClipboardContent) -> Result<(), arboard::Error>,
+{
+    let mut attempts = 0u32;
+    loop {
         check()?;
-        match content {
-            ClipboardContent::Text(text) => clipboard
-                .set()
-                .text(text)
-                .map_err(|error| clipboard_error("写入文本", error)),
-            ClipboardContent::Paths(paths) => {
-                if paths.is_empty() {
-                    return Err(BtError::invalid("待复制文件列表为空"));
-                }
-                clipboard
-                    .set()
-                    .file_list(&paths)
-                    .map_err(|error| clipboard_error("写入文件列表", error))
+        let outcome = write(content).and_then(|()| verify(content));
+        match outcome {
+            Ok(()) => return Ok(()),
+            Err(error) if is_clipboard_occupied(&error) && attempts < OCCUPIED_RETRIES => {
+                attempts += 1;
+                std::thread::sleep(OCCUPIED_RETRY_DELAY);
             }
-            ClipboardContent::Image(image) => {
-                if image.width == 0 || image.height == 0 || image.rgba.len() != image.width * image.height * 4 {
-                    return Err(BtError::invalid("图片尺寸与像素数据不一致"));
-                }
-                let data = arboard::ImageData {
-                    width: image.width,
-                    height: image.height,
-                    bytes: std::borrow::Cow::Owned(image.rgba),
-                };
-                clipboard
-                    .set()
-                    .image(data)
-                    .map_err(|error| clipboard_error("写入图片", error))
-            }
+            Err(error) => return Err(clipboard_error("写入", error)),
         }
     }
+}
+
+fn set_platform(clipboard: &mut arboard::Clipboard, content: &ClipboardContent) -> Result<(), arboard::Error> {
+    match content {
+        ClipboardContent::Text(text) => clipboard.set().text(text.clone()),
+        ClipboardContent::Paths(paths) => {
+            if paths.is_empty() {
+                return Err(arboard::Error::Unknown {
+                    description: "待复制文件列表为空".to_string(),
+                });
+            }
+            clipboard.set().file_list(paths)
+        }
+        ClipboardContent::Image(image) => {
+            if image.width == 0 || image.height == 0 || image.rgba.len() != image.width * image.height * 4 {
+                return Err(arboard::Error::Unknown {
+                    description: "图片尺寸与像素数据不一致".to_string(),
+                });
+            }
+            let data = arboard::ImageData {
+                width: image.width,
+                height: image.height,
+                bytes: std::borrow::Cow::Owned(image.rgba.clone()),
+            };
+            clipboard.set().image(data)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn verify_platform(clipboard: &mut arboard::Clipboard, content: &ClipboardContent) -> Result<(), arboard::Error> {
+    match content {
+        ClipboardContent::Text(text) => {
+            let current = clipboard.get().text()?;
+            if current != *text {
+                return Err(arboard::Error::Unknown {
+                    description: "写入后复核文本不一致".to_string(),
+                });
+            }
+            Ok(())
+        }
+        ClipboardContent::Paths(paths) => {
+            let current = clipboard.get().file_list()?;
+            if current != *paths {
+                return Err(arboard::Error::Unknown {
+                    description: "写入后复核文件列表不一致".to_string(),
+                });
+            }
+            Ok(())
+        }
+        ClipboardContent::Image(_) => Ok(()),
+    }
+}
+
+#[cfg(not(windows))]
+fn verify_platform(_clipboard: &mut arboard::Clipboard, _content: &ClipboardContent) -> Result<(), arboard::Error> {
+    Ok(())
 }
 
 impl Clipboard for SystemClipboard {
@@ -152,10 +253,6 @@ impl Clipboard for SystemClipboard {
             Err(error) => Err(clipboard_error("读取文件列表", error)),
         }
     }
-}
-
-fn clipboard_error(action: &str, error: arboard::Error) -> BtError {
-    BtError::new(bt_core::BtErrorKind::Io, format!("剪贴板{action}失败：{error}"))
 }
 
 /// 按当前平台返回剪贴板实现。
@@ -224,6 +321,95 @@ mod tests {
         save_png(&path, &image).unwrap();
         assert_eq!(read_image_file(&path).unwrap(), image);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn occupied_failures_retry_but_other_errors_and_verify_mismatch_do_not() {
+        let content = ClipboardContent::Text("共享".to_string());
+        let writes = std::cell::Cell::new(0);
+        let verifies = std::cell::Cell::new(0);
+        write_with_retry(
+            &content,
+            &|| Ok(()),
+            |_| {
+                writes.set(writes.get() + 1);
+                if writes.get() < 3 {
+                    Err(arboard::Error::ClipboardOccupied)
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {
+                verifies.set(verifies.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(writes.get(), 3);
+        assert_eq!(verifies.get(), 1);
+
+        let writes = std::cell::Cell::new(0);
+        let error = write_with_retry(
+            &content,
+            &|| Ok(()),
+            |_| {
+                writes.set(writes.get() + 1);
+                Err(arboard::Error::ConversionFailure)
+            },
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(writes.get(), 1, "非占用错误不得重试");
+        assert_eq!(error.kind(), bt_core::BtErrorKind::Io);
+
+        let writes = std::cell::Cell::new(0);
+        let error = write_with_retry(
+            &content,
+            &|| Ok(()),
+            |_| {
+                writes.set(writes.get() + 1);
+                Ok(())
+            },
+            |_| {
+                Err(arboard::Error::Unknown {
+                    description: "不一致".into(),
+                })
+            },
+        )
+        .unwrap_err();
+        assert_eq!(writes.get(), 1, "复核不一致不得重试写入");
+        assert_eq!(error.kind(), bt_core::BtErrorKind::Io);
+
+        let writes = std::cell::Cell::new(0);
+        let error = write_with_retry(
+            &content,
+            &|| Err(BtError::busy("本机有更新的复制")),
+            |_| {
+                writes.set(writes.get() + 1);
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(writes.get(), 0, "检查失败不得重试写回");
+        assert_eq!(error.kind(), bt_core::BtErrorKind::Busy);
+        assert_eq!(error.message(), "本机有更新的复制");
+    }
+
+    #[test]
+    fn occupied_error_maps_to_busy_marker_only_for_occupied_classes() {
+        let occupied = clipboard_error("写入", arboard::Error::ClipboardOccupied);
+        assert_eq!(occupied.kind(), bt_core::BtErrorKind::Busy);
+        assert_eq!(occupied.message(), "剪贴板被占用");
+        assert!(is_clipboard_occupied(&arboard::Error::Unknown {
+            description: "SetClipboardData failed with error: Access is denied. (os error 5)".into()
+        }));
+        assert!(!is_clipboard_occupied(&arboard::Error::ConversionFailure));
+        assert!(!is_clipboard_occupied(&arboard::Error::Unknown {
+            description: "verify mismatch".into()
+        }));
+        let other = clipboard_error("写入", arboard::Error::ConversionFailure);
+        assert_eq!(other.kind(), bt_core::BtErrorKind::Io);
     }
 
     #[test]

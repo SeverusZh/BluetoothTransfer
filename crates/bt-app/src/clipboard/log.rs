@@ -1,0 +1,348 @@
+//! 共享剪贴板独立诊断日志：固定字段、大小上限与轮转，不记录原始文本。
+
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use bt_core::{now_rfc3339, BtError, BtErrorKind};
+
+pub(super) const LOG_FILE_NAME: &str = "clipboard.log";
+pub(super) const MAX_LOG_BYTES: u64 = 1024 * 1024;
+pub(super) const LOG_GENERATIONS: usize = 3;
+
+struct Writer {
+    dir: PathBuf,
+    file: Option<File>,
+    size: u64,
+    max_bytes: u64,
+}
+
+pub(crate) struct ClipboardLog {
+    writer: Mutex<Writer>,
+}
+
+impl ClipboardLog {
+    pub(crate) fn open(dir: &Path) -> Self {
+        Self::open_with_limit(dir, MAX_LOG_BYTES)
+    }
+
+    fn open_with_limit(dir: &Path, max_bytes: u64) -> Self {
+        let mut writer = Writer {
+            dir: dir.to_path_buf(),
+            file: None,
+            size: 0,
+            max_bytes: max_bytes.max(1),
+        };
+        writer.reopen();
+        Self {
+            writer: Mutex::new(writer),
+        }
+    }
+
+    pub(crate) fn record(
+        &self,
+        role: &'static str,
+        stage: &'static str,
+        reason: &'static str,
+        code: i64,
+        duration_ms: u64,
+    ) {
+        let line = format!(
+            "{} role={role} stage={stage} reason={reason} code={code} duration_ms={duration_ms}\n",
+            now_rfc3339()
+        );
+        let Ok(mut writer) = self.writer.lock() else {
+            return;
+        };
+        writer.append(&line);
+    }
+}
+
+impl Writer {
+    fn reopen(&mut self) {
+        let path = self.dir.join(LOG_FILE_NAME);
+        let existing = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        match OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(file) => {
+                self.file = Some(file);
+                self.size = existing;
+            }
+            Err(_) => {
+                self.file = None;
+                self.size = 0;
+            }
+        }
+    }
+
+    fn append(&mut self, line: &str) {
+        if self.file.is_none() {
+            if fs::create_dir_all(&self.dir).is_err() {
+                return;
+            }
+            self.reopen();
+        }
+        if self.size > 0 && self.size + line.len() as u64 > self.max_bytes {
+            self.rotate();
+        }
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
+        if file.write_all(line.as_bytes()).is_err() {
+            self.file = None;
+            return;
+        }
+        let _ = file.flush();
+        self.size += line.len() as u64;
+    }
+
+    fn rotate(&mut self) {
+        self.file = None;
+        let current = self.dir.join(LOG_FILE_NAME);
+        let oldest = self.dir.join(format!("{LOG_FILE_NAME}.{}", LOG_GENERATIONS - 1));
+        let _ = fs::remove_file(&oldest);
+        for generation in (1..LOG_GENERATIONS - 1).rev() {
+            let from = self.dir.join(format!("{LOG_FILE_NAME}.{generation}"));
+            let to = self.dir.join(format!("{LOG_FILE_NAME}.{}", generation + 1));
+            if from.exists() {
+                let _ = fs::rename(&from, &to);
+            }
+        }
+        if LOG_GENERATIONS > 1 {
+            let first = self.dir.join(format!("{LOG_FILE_NAME}.1"));
+            if current.exists() {
+                let _ = fs::rename(&current, &first);
+            }
+        } else {
+            let _ = fs::remove_file(&current);
+        }
+        match OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&current)
+        {
+            Ok(file) => {
+                self.file = Some(file);
+                self.size = 0;
+            }
+            Err(_) => {
+                self.file = None;
+                self.size = 0;
+            }
+        }
+    }
+}
+
+fn log_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for generation in (1..LOG_GENERATIONS).rev() {
+        files.push(dir.join(format!("{LOG_FILE_NAME}.{generation}")));
+    }
+    files.push(dir.join(LOG_FILE_NAME));
+    files
+}
+
+pub(crate) fn read_text(dir: &Path) -> Result<String, BtError> {
+    let mut text = String::new();
+    for path in log_files(dir) {
+        match fs::read(&path) {
+            Ok(bytes) => {
+                text.push_str(&String::from_utf8_lossy(&bytes));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(text)
+}
+
+pub(crate) fn export(dir: &Path, destination: &Path) -> Result<u64, BtError> {
+    let text = read_text(dir)?;
+    if let Some(parent) = destination.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(destination, text.as_bytes())?;
+    Ok(text.len() as u64)
+}
+
+fn code_after(message: &str, marker: &str) -> Option<i64> {
+    let (_, tail) = message.split_once(marker)?;
+    let digits: String = tail.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<i64>().ok()
+}
+
+pub(crate) fn error_reason(error: &BtError) -> &'static str {
+    let message = error.message();
+    if message.contains("profile 拒绝") {
+        if let Some(code) = code_after(message, "原因码=") {
+            return match code {
+                1 => "profile_path",
+                2 => "profile_address",
+                3 => "auth_encryption",
+                4 => "profile_blocking",
+                5 => "profile_handler",
+                6 => "unpaired",
+                7 => "pairing_query",
+                _ => "profile_reject",
+            };
+        }
+        return "profile_reject";
+    }
+    if message.contains("认证加密") {
+        "auth_encryption"
+    } else if message.contains("配对") {
+        "pairing"
+    } else {
+        match error.kind() {
+            BtErrorKind::Timeout => "timeout",
+            BtErrorKind::Canceled => "canceled",
+            BtErrorKind::Protocol => "protocol",
+            BtErrorKind::Permission => "permission",
+            BtErrorKind::Busy => "busy",
+            BtErrorKind::Locked => "locked",
+            BtErrorKind::Storage => "storage",
+            BtErrorKind::NotFound => "not_found",
+            BtErrorKind::Unsupported | BtErrorKind::NotImplemented => "unsupported",
+            BtErrorKind::InvalidArgument => "invalid",
+            BtErrorKind::Io => "io",
+            BtErrorKind::Internal => "internal",
+        }
+    }
+}
+
+pub(crate) fn numeric_code(error: &BtError) -> i64 {
+    let message = error.message();
+    for (marker, radix) in [
+        ("HRESULT 0x", 16),
+        ("原因码=", 10),
+        ("原因码 ", 10),
+        ("数值码=", 10),
+        ("数值码 ", 10),
+        ("OS 错误码 ", 10),
+        ("错误码=", 10),
+        ("错误码 ", 10),
+    ] {
+        if let Some((_, tail)) = message.split_once(marker) {
+            let digits: String = tail
+                .chars()
+                .take_while(|ch| {
+                    if radix == 16 {
+                        ch.is_ascii_hexdigit()
+                    } else {
+                        ch.is_ascii_digit()
+                    }
+                })
+                .collect();
+            if !digits.is_empty() {
+                if let Ok(value) = i64::from_str_radix(&digits, radix) {
+                    return value;
+                }
+            }
+        }
+    }
+    match error.kind() {
+        BtErrorKind::Timeout => 10,
+        BtErrorKind::Canceled => 11,
+        BtErrorKind::Protocol => 12,
+        BtErrorKind::Permission => 13,
+        BtErrorKind::Busy => 14,
+        BtErrorKind::Locked => 15,
+        BtErrorKind::Storage => 16,
+        BtErrorKind::NotFound => 17,
+        BtErrorKind::Unsupported | BtErrorKind::NotImplemented => 18,
+        BtErrorKind::InvalidArgument => 19,
+        BtErrorKind::Io => 20,
+        BtErrorKind::Internal => 21,
+    }
+}
+
+pub(crate) fn duration_ms(started: std::time::Instant) -> u64 {
+    started.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "bt-clip-log-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn rotates_bounded_generations_and_keeps_latest() {
+        let dir = scratch("rotate");
+        let log = ClipboardLog::open_with_limit(&dir, 256);
+        for index in 0..80 {
+            log.record("listener", "transfer", "ok", index, 1);
+        }
+        let files: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        assert!(files.len() <= LOG_GENERATIONS, "{files:?}");
+        for path in &files {
+            let size = fs::metadata(path).unwrap().len();
+            assert!(size <= 256, "{path:?} 大小 {size}");
+        }
+        let text = read_text(&dir).unwrap();
+        assert!(text.contains("code=79"), "应保留最新记录");
+        assert!(!text.contains("code=0 "), "最旧代应被轮转淘汰：{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn records_only_fixed_fields_and_extracts_numeric_codes() {
+        let dir = scratch("redact");
+        let log = ClipboardLog::open(&dir);
+        let error = BtError::new(
+            BtErrorKind::Permission,
+            "WinRT 连接失败：认证加密（HRESULT 0x80070005 AA:BB:CC:DD:EE:FF /secret/clip.txt password=secret）",
+        );
+        assert_eq!(error_reason(&error), "auth_encryption");
+        let code = numeric_code(&error);
+        assert_eq!(code, 0x8007_0005);
+        log.record("initiator", "writeback", error_reason(&error), code, 42);
+        let text = read_text(&dir).unwrap();
+        assert!(text.contains("role=initiator"));
+        assert!(text.contains("stage=writeback"));
+        assert!(text.contains("reason=auth_encryption"));
+        assert!(text.contains("code=2147942405"));
+        for secret in ["AA:BB", "secret", "/secret", "WinRT", "password", "clip.txt"] {
+            assert!(!text.contains(secret), "日志不得包含 {secret}：{text}");
+        }
+        let profile = BtError::permission("监听：profile 拒绝（阶段=profile_security，原因码=3，数值码=1）");
+        assert_eq!(error_reason(&profile), "auth_encryption");
+        assert_eq!(numeric_code(&profile), 3);
+        let exported = dir.join("exported.log");
+        let bytes = export(&dir, &exported).unwrap();
+        assert_eq!(bytes as usize, text.len());
+        assert_eq!(fs::read_to_string(&exported).unwrap(), text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_directory_is_separate_from_regular_logs() {
+        let root = scratch("isolation");
+        let paths = crate::AppPaths::under(&root);
+        let log = ClipboardLog::open(&paths.clipboard_log_dir);
+        log.record("service", "lifecycle", "start", 0, 0);
+        assert!(paths.clipboard_log_dir.join(LOG_FILE_NAME).is_file());
+        assert!(!paths.log_dir.join(LOG_FILE_NAME).exists());
+        assert_ne!(paths.clipboard_log_dir, paths.log_dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+}

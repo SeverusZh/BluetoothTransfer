@@ -2,98 +2,17 @@ use bt_core::{BtError, DeviceId};
 use std::future::{Future, IntoFuture};
 use std::time::Instant;
 
-use windows::Devices::Bluetooth::BluetoothDevice;
+use windows::Devices::Bluetooth::{BluetoothAdapter, BluetoothDevice};
 use windows::Networking::Sockets::StreamSocketInformation;
 use windows::Networking::{HostName, HostNameType};
 
 use super::diagnostics::{clipboard_accept_error, hresult_detail, AcceptStage};
 use super::u64_to_device_id;
-
-const WINDOWS_BLUETOOTH_PREFIXES: [&str; 2] = ["Bluetooth#Bluetooth", "BluetoothLE#BluetoothLE"];
-
-fn parse_windows_device_id(text: &str) -> Option<DeviceId> {
-    let trimmed = text.trim();
-    for prefix in WINDOWS_BLUETOOTH_PREFIXES {
-        let Some(rest) = trimmed.strip_prefix(prefix) else {
-            continue;
-        };
-        let Some((local_text, rest)) = split_leading_mac(rest) else {
-            continue;
-        };
-        let Some(rest) = rest.strip_prefix('-') else {
-            continue;
-        };
-        let Some((remote_text, suffix)) = split_leading_mac(rest) else {
-            continue;
-        };
-        if !suffix.is_empty() && !suffix.starts_with('#') {
-            continue;
-        }
-        let Some(local) = parse_strict_mac(local_text) else {
-            continue;
-        };
-        let Some(remote) = parse_strict_mac(remote_text) else {
-            continue;
-        };
-        if valid_peer(local).is_some() {
-            if let Some(remote) = valid_peer(remote) {
-                return Some(remote);
-            }
-        }
-    }
-    None
-}
-
-fn split_leading_mac(text: &str) -> Option<(&str, &str)> {
-    for length in [17usize, 12usize] {
-        let Some(candidate) = text.get(..length) else {
-            continue;
-        };
-        if parse_strict_mac(candidate).is_some() {
-            return Some((candidate, &text[length..]));
-        }
-    }
-    None
-}
-
-fn parse_strict_mac(text: &str) -> Option<DeviceId> {
-    let bytes = text.as_bytes();
-    let valid = match bytes.len() {
-        17 => {
-            let separator = bytes[2];
-            if separator != b':' && separator != b'-' {
-                return None;
-            }
-            bytes.iter().enumerate().all(|(index, byte)| {
-                if index % 3 == 2 {
-                    *byte == separator
-                } else {
-                    byte.is_ascii_hexdigit()
-                }
-            })
-        }
-        12 => bytes.iter().all(|byte| byte.is_ascii_hexdigit()),
-        _ => false,
-    };
-    if !valid {
-        return None;
-    }
-    DeviceId::parse(text).ok()
-}
+use crate::policy::{resolve_identity, HostView};
 
 fn valid_peer(id: DeviceId) -> Option<DeviceId> {
-    (id != DeviceId::from_bytes([0u8; 6])).then_some(id)
-}
-
-fn parse_host_address(text: &str) -> Option<DeviceId> {
-    let trimmed = text.trim();
-    if let Some(id) = parse_strict_mac(trimmed) {
-        return valid_peer(id);
-    }
-    if let Some(inner) = trimmed.strip_prefix('(').and_then(|rest| rest.strip_suffix(')')) {
-        return parse_strict_mac(inner).and_then(valid_peer);
-    }
-    parse_windows_device_id(trimmed)
+    let bytes = id.as_bytes();
+    (bytes != &[0u8; 6] && bytes != &[0xFFu8; 6]).then_some(id)
 }
 
 pub(super) fn socket_peer_from_information(
@@ -123,35 +42,77 @@ pub(super) fn socket_peer_from_information(
             access_error.map(hresult_detail),
         ));
     }
-    let mut peer = None;
     let mut lookup_detail = None;
+    let mut systems = Vec::new();
     let mut first_names = None;
     if let Some(host) = remote_address.as_ref() {
         let names = host_names(host);
-        let bluetooth = host.Type().ok() == Some(HostNameType::Bluetooth);
         let system = resolve_system_peer(host, deadline, &mut lookup_detail)?;
         if let Some(id) = system {
-            merge_peer(&mut peer, id)?;
+            systems.push(id);
         }
-        merge_host_names(&mut peer, bluetooth || system.is_some(), &names)?;
         first_names = Some(names);
     }
     if let Some(host) = remote_host.as_ref() {
         let names = host_names(host);
         let duplicate = first_names.as_ref().is_some_and(|first| same_names(first, &names));
-        let system = if !duplicate && peer.is_none() {
+        if !duplicate {
             let system = resolve_system_peer(host, deadline, &mut lookup_detail)?;
             if let Some(id) = system {
-                merge_peer(&mut peer, id)?;
+                systems.push(id);
             }
-            system
-        } else {
-            None
-        };
-        let bluetooth = host.Type().ok() == Some(HostNameType::Bluetooth);
-        merge_host_names(&mut peer, bluetooth || system.is_some(), &names)?;
+        }
     }
-    peer.ok_or_else(|| clipboard_accept_error(AcceptStage::Identity, lookup_detail))
+    let local_deadline = deadline.min(Instant::now() + std::time::Duration::from_secs(1));
+    let local_adapter = local_adapter_address(local_deadline);
+    let mut owned_names: Vec<[Option<String>; 3]> = Vec::new();
+    let mut bluetooth_flags = Vec::new();
+    for host in [remote_address.as_ref(), remote_host.as_ref()].into_iter().flatten() {
+        let names = host_names(host);
+        if owned_names.iter().any(|existing| same_names(existing, &names)) {
+            if let Some(index) = owned_names.iter().position(|existing| same_names(existing, &names)) {
+                bluetooth_flags[index] = bluetooth_flags[index] || host.Type().ok() == Some(HostNameType::Bluetooth);
+            }
+            continue;
+        }
+        owned_names.push(names);
+        bluetooth_flags.push(host.Type().ok() == Some(HostNameType::Bluetooth));
+    }
+    let views: Vec<HostView<'_>> = owned_names
+        .iter()
+        .zip(bluetooth_flags.iter())
+        .map(|(names, bluetooth)| HostView {
+            bluetooth: *bluetooth,
+            names: [names[0].as_deref(), names[1].as_deref(), names[2].as_deref()],
+        })
+        .collect();
+    resolve_identity(&systems, &views, local_adapter).map_err(|reject| {
+        let detail = if reject == crate::policy::IdentityReject::Missing {
+            lookup_detail.clone().unwrap_or_else(|| reject.detail().to_string())
+        } else {
+            reject.detail().to_string()
+        };
+        clipboard_accept_error(AcceptStage::Identity, Some(detail))
+    })
+}
+
+fn local_adapter_address(deadline: Instant) -> Option<DeviceId> {
+    let operation = BluetoothAdapter::GetDefaultAsync().ok()?;
+    let cancel = operation.clone();
+    let Some(result) = super::clipboard::await_winrt(
+        operation.into_future(),
+        || {
+            let _ = cancel.Cancel();
+        },
+        deadline,
+    )
+    .ok()
+    .flatten() else {
+        return None;
+    };
+    let adapter = result.ok()?;
+    let address = adapter.BluetoothAddress().ok()?;
+    valid_peer(u64_to_device_id(address))
 }
 
 fn resolve_system_peer(
@@ -217,235 +178,40 @@ fn same_names(left: &[Option<String>; 3], right: &[Option<String>; 3]) -> bool {
     })
 }
 
-fn merge_host_names(peer: &mut Option<DeviceId>, trusted: bool, names: &[Option<String>; 3]) -> Result<(), BtError> {
-    if !trusted {
-        return Ok(());
-    }
-    for name in names.iter().flatten() {
-        let name = name.trim();
-        if name.is_empty() {
-            continue;
-        }
-        if let Some(id) = parse_host_address(name) {
-            merge_peer(peer, id)?;
-        }
-    }
-    Ok(())
-}
-
-fn merge_peer(peer: &mut Option<DeviceId>, candidate: DeviceId) -> Result<(), BtError> {
-    match *peer {
-        Some(existing) if existing != candidate => Err(clipboard_accept_error(
-            AcceptStage::Identity,
-            Some("系统地址来源冲突".to_string()),
-        )),
-        _ => {
-            *peer = Some(candidate);
-            Ok(())
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::IdentityReject;
 
-    #[test]
-    fn remote_mac_is_parsed_from_winrt_id() {
-        let id = "Bluetooth#BluetoothAA:BB:CC:00:11:22-DD:EE:FF:00:11:33";
-        assert_eq!(parse_windows_device_id(id).unwrap().to_string(), "DD:EE:FF:00:11:33");
-
-        let service = "Bluetooth#BluetoothAA:BB:CC:00:11:22-AA:BB:CC:00:11:44#RFCOMM:00000000:{00001105-0000-1000-8000-00805f9b34fb}";
-        assert_eq!(
-            parse_windows_device_id(service).unwrap().to_string(),
-            "AA:BB:CC:00:11:44"
-        );
+    fn mac(text: &str) -> DeviceId {
+        DeviceId::parse(text).unwrap()
     }
 
     #[test]
-    fn local_only_or_malformed_ids_do_not_yield_a_peer() {
-        assert!(parse_windows_device_id("Bluetooth#BluetoothAA:BB:CC:00:11:22").is_none());
-        assert!(parse_windows_device_id("Bluetooth#BluetoothAA:BB:CC:00:11:22-9F3C0E2A").is_none());
-        assert!(parse_windows_device_id("Bluetooth#BluetoothAA:BB:CC:00:11:22-DD:EE:FF:00:11:33x").is_none());
-        assert!(parse_windows_device_id("Garbage#BluetoothAA:BB:CC:00:11:22-DD:EE:FF:00:11:33").is_none());
-        assert!(parse_windows_device_id("Bluetooth#BluetoothAA:BB:CC:00:11:22-(DD:EE:FF:00:11:33)").is_none());
-        assert!(parse_windows_device_id("").is_none());
-    }
-
-    #[test]
-    fn host_addresses_parse_from_system_host_names() {
-        assert_eq!(
-            parse_host_address("AA:BB:CC:DD:EE:FF").unwrap().to_string(),
-            "AA:BB:CC:DD:EE:FF"
-        );
-        assert_eq!(
-            parse_host_address("aa-bb-cc-dd-ee-01").unwrap().to_string(),
-            "AA:BB:CC:DD:EE:01"
-        );
-        assert_eq!(
-            parse_host_address("(AA:BB:CC:DD:EE:02)").unwrap().to_string(),
-            "AA:BB:CC:DD:EE:02"
-        );
-        assert_eq!(
-            parse_host_address("AABBCCDDEE03").unwrap().to_string(),
-            "AA:BB:CC:DD:EE:03"
-        );
-        assert_eq!(
-            parse_host_address("Bluetooth#BluetoothAA:BB:CC:00:11:22-DD:EE:FF:00:11:33")
-                .unwrap()
-                .to_string(),
-            "DD:EE:FF:00:11:33"
-        );
-        assert_eq!(
-            parse_host_address(
-                "Bluetooth#BluetoothAA:BB:CC:00:11:22-dd:ee:ff:00:11:33#RFCOMM:00000000:{00001105-0000-1000-8000-00805f9b34fb}"
-            )
-            .unwrap()
-            .to_string(),
-            "DD:EE:FF:00:11:33"
-        );
-        assert_eq!(
-            parse_host_address("BluetoothLE#BluetoothLEAA:BB:CC:00:11:22-DD:EE:FF:00:11:33")
-                .unwrap()
-                .to_string(),
-            "DD:EE:FF:00:11:33"
-        );
-        assert!(parse_host_address("00:00:00:00:00:00").is_none());
-        assert!(parse_host_address("not-a-bluetooth-address").is_none());
-        assert!(parse_host_address("AA:BB:CC:DD:EE").is_none());
-        assert!(parse_host_address("AA:BB:CC:DD:EE:FF extra").is_none());
-        assert!(parse_host_address("AA-BB:CC:DD:EE:FF").is_none());
-        assert!(parse_host_address("prefix-AA:BB:CC:DD:EE:FF-suffix").is_none());
-        assert!(parse_host_address("Device (AA:BB:CC:DD:EE:FF)").is_none());
-        assert!(parse_host_address("prefix(AA:BB:CC:DD:EE:FF)").is_none());
-        assert!(parse_host_address("(AA:BB:CC:DD:EE:FF").is_none());
-        assert!(parse_host_address("AA:BB:CC:DD:EE:FF)").is_none());
-        assert!(parse_host_address("Bluetooth#BluetoothAA:BB:CC:DD:EE:02").is_none());
-        assert!(parse_host_address("Bluetooth#BluetoothAA:BB:CC:00:11:22-").is_none());
-        assert!(parse_host_address("Bluetooth#BluetoothAA:BB:CC:00:11:22-DD:EE:FF:00:11:33x").is_none());
-        assert!(parse_host_address("Bluetooth#BluetoothAA:BB:CC:00:11:22-(DD:EE:FF:00:11:33)").is_none());
-        assert!(parse_host_address("").is_none());
-    }
-
-    fn names(raw: Option<&str>, display: Option<&str>, canonical: Option<&str>) -> [Option<String>; 3] {
-        [
-            raw.map(str::to_string),
-            display.map(str::to_string),
-            canonical.map(str::to_string),
-        ]
-    }
-
-    #[test]
-    fn remote_hostname_missing_uses_remote_address_only() {
-        let mut peer = None;
-        merge_host_names(&mut peer, true, &names(Some("AA:BB:CC:DD:EE:01"), None, None)).unwrap();
-        assert_eq!(peer.unwrap().to_string(), "AA:BB:CC:DD:EE:01");
-    }
-
-    #[test]
-    fn distinct_remote_hostname_confirms_after_untrusted_remote_address() {
-        let mut peer = None;
-        let address = names(Some("AABBCCDDEEFF"), None, None);
-        merge_host_names(&mut peer, false, &address).unwrap();
-        assert!(peer.is_none());
-        let host = names(None, None, Some("(AA:BB:CC:DD:EE:01)"));
-        merge_host_names(&mut peer, true, &host).unwrap();
-        assert_eq!(peer.unwrap().to_string(), "AA:BB:CC:DD:EE:01");
-    }
-
-    #[test]
-    fn duplicate_hostnames_are_detected() {
-        let first = names(
-            Some("AA:BB:CC:DD:EE:01"),
-            Some("(AA:BB:CC:DD:EE:01)"),
-            Some("(AA:BB:CC:DD:EE:01)"),
-        );
-        let duplicate = names(Some("aa-bb-cc-dd-ee-01"), Some("(AA:BB:CC:DD:EE:01)"), None);
-        let other = names(None, Some("(DD:EE:FF:00:11:33)"), None);
+    fn host_name_helpers_do_not_parse_addresses_themselves() {
+        let first = [
+            Some("AA:BB:CC:DD:EE:01".to_string()),
+            Some("(AA:BB:CC:DD:EE:01)".to_string()),
+            None,
+        ];
+        let duplicate = [
+            Some("aa-bb-cc-dd-ee-01".to_string()),
+            Some("(AA:BB:CC:DD:EE:01)".to_string()),
+            None,
+        ];
+        let other = [None, Some("(DD:EE:FF:00:11:33)".to_string()), None];
         assert!(same_names(&first, &duplicate));
         assert!(!same_names(&first, &other));
     }
 
     #[test]
-    fn system_bluetooth_address_is_preferred_and_must_agree_with_names() {
-        let peer = DeviceId::parse("DD:EE:FF:00:11:33").unwrap();
-        let mut found = Some(peer);
-        merge_host_names(
-            &mut found,
-            true,
-            &names(
-                Some("unrelated name"),
-                Some("Bluetooth#BluetoothAA:BB:CC:00:11:22-DD:EE:FF:00:11:33"),
-                None,
-            ),
-        )
-        .unwrap();
-        assert_eq!(found.unwrap(), peer);
-
-        let mut conflict = Some(DeviceId::parse("11:22:33:44:55:66").unwrap());
-        let error = merge_host_names(&mut conflict, true, &names(Some("DD:EE:FF:00:11:33"), None, None)).unwrap_err();
+    fn identity_errors_are_sanitized() {
+        let reject = IdentityReject::HostConflict;
+        let error = clipboard_accept_error(AcceptStage::Identity, Some(reject.detail().to_string()));
         assert_eq!(error.kind(), bt_core::BtErrorKind::Permission);
         assert!(error.message().contains("身份无法确认"));
+        assert!(!error.message().contains("AA:BB"));
         assert!(!error.message().contains("DD:EE"));
-    }
-
-    #[test]
-    fn composite_id_resolves_remote_and_rejects_conflicting_properties() {
-        let mut peer = None;
-        merge_host_names(
-            &mut peer,
-            true,
-            &names(
-                None,
-                None,
-                Some("Bluetooth#BluetoothAA:BB:CC:00:11:22-DD:EE:FF:00:11:33"),
-            ),
-        )
-        .unwrap();
-        assert_eq!(peer.unwrap().to_string(), "DD:EE:FF:00:11:33");
-
-        let mut peer = Some(DeviceId::parse("11:22:33:44:55:66").unwrap());
-        let host = names(
-            None,
-            None,
-            Some("Bluetooth#BluetoothAA:BB:CC:00:11:22-DD:EE:FF:00:11:33"),
-        );
-        assert!(merge_host_names(&mut peer, true, &host).is_err());
-    }
-
-    #[test]
-    fn embedded_or_prefixed_addresses_do_not_confirm_identity() {
-        let mut peer = None;
-        let host = names(
-            Some("prefix AA:BB:CC:DD:EE:FF suffix"),
-            Some("Device (AA:BB:CC:DD:EE:FF)"),
-            Some("Bluetooth#BluetoothAA:BB:CC:DD:EE:FF"),
-        );
-        merge_host_names(&mut peer, true, &host).unwrap();
-        assert!(peer.is_none());
-    }
-
-    #[test]
-    fn non_bluetooth_dns_names_do_not_confirm_identity() {
-        let mut peer = None;
-        let host = names(
-            Some("AABBCCDDEE03"),
-            Some("AA:BB:CC:DD:EE:FF"),
-            Some("(AA:BB:CC:DD:EE:FF)"),
-        );
-        merge_host_names(&mut peer, false, &host).unwrap();
-        assert!(peer.is_none());
-    }
-
-    #[test]
-    fn bluetooth_host_parenthesized_names_confirm_identity() {
-        let mut peer = None;
-        let host = names(
-            Some("02:00:00:00:00:01"),
-            Some("(02:00:00:00:00:01)"),
-            Some("(02:00:00:00:00:01)"),
-        );
-        merge_host_names(&mut peer, true, &host).unwrap();
-        assert_eq!(peer.unwrap().to_string(), "02:00:00:00:00:01");
+        assert_eq!(mac("AA:BB:CC:DD:EE:01").to_string(), "AA:BB:CC:DD:EE:01");
     }
 }
