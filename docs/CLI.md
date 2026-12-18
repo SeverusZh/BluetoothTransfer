@@ -132,7 +132,7 @@ JSON：
 bt devices pair <ADDR> [--pin <PIN>] [--json]
 ```
 
-发起配对并等待结果。确认类请求（确认与匹配口令）必须由用户在交互终端明确确认；非交互环境不会自动接受，`--pin` 也不能用于自动核码并返回用法错误。只有 PIN 类请求使用 `--pin` 回填，未提供时在交互终端提示输入，非交互环境返回用法错误。PIN 经 `answer_pin` 传到传输层，不写入日志、JSON 与记录；值仍会出现在进程参数中，敏感场合避免在共享主机上使用。交互终端会显示六位匹配口令供核对。
+发起配对并等待结果。确认类请求（确认与匹配口令）必须由用户在交互终端明确确认；非交互环境不会自动接受，`--pin` 也不能用于自动核码并返回用法错误。只有 PIN 类请求使用 `--pin` 回填，未提供时在交互终端提示输入，非交互环境返回用法错误。PIN 经 `answer_pin` 传到传输层，不写入日志、JSON 与记录；值仍会出现在进程参数中，敏感场合避免在共享主机上使用。交互终端会显示六位匹配口令供核对；PIN 提示期间关闭终端回显，提示激活前的 REPL 预输入命令原位保留，提示激活后消费的行（含校验失败、关闭、超时、NotFound 与 Reject）永久丢弃并覆写清零，不会回流 REPL；Reject 分支的 NotFound/Canceled 先排空配对事件再按取消或超时处理，失败输出固定脱敏文案而不透传后端原始错误。
 
 JSON：
 
@@ -414,7 +414,7 @@ bt --help
 | `device_updated` | `device` |
 | `pair_prompt` | `request`、`device`、`kind`；`request.kind` 与顶层 `kind` 的匹配口令只输出 `passkey`，不含六位数值 |
 | `pair_prompt_closed` | `request_id`；被动配对请求超时或被系统配对 Agent 取消时通知关闭弹窗 |
-| `pair_result` | `device_id`、`ok`、`error` |
+| `pair_result` | `device_id`、`ok`、`error`；失败 `error` 为固定脱敏文案 |
 | `assistant_state_changed` | `device_id`、`state` |
 | `job_added` | `job` |
 | `job_progress` | `job_id`、`bytes`、`total`、`bps`、`eta_seconds` |
