@@ -1,6 +1,8 @@
 //! 共享剪贴板线协议：小端帧头、帧类型与受限读写。
 
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
+#[cfg(test)]
+use std::io::Read;
 use std::time::{Duration, Instant};
 
 use bt_core::{BtError, BtErrorKind};
@@ -16,6 +18,8 @@ pub(crate) const CHUNK_SIZE: usize = 64 * 1024;
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(test)]
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_millis(250);
+pub(crate) const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_RETRY_DELAY: Duration = Duration::from_millis(10);
 
 pub(crate) const REJECT_INVALID: u8 = 0;
@@ -90,9 +94,7 @@ pub(crate) fn encode_frame(kind: WireKind, payload: &[u8]) -> Result<Vec<u8>, Bt
     Ok(out)
 }
 
-pub(crate) fn read_frame<R: Read + ?Sized>(reader: &mut R, active: &dyn Fn() -> bool) -> Result<WireFrame, BtError> {
-    let mut header = [0u8; HEADER_LEN];
-    read_exact_active(reader, active, &mut header)?;
+fn parse_header(header: &[u8; HEADER_LEN]) -> Result<(usize, WireKind), BtError> {
     let total = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
     if !(HEADER_LEN..=MAX_FRAME_SIZE).contains(&total) {
         return Err(BtError::protocol("帧长度非法"));
@@ -106,11 +108,79 @@ pub(crate) fn read_frame<R: Read + ?Sized>(reader: &mut R, active: &dyn Fn() -> 
     let Some(kind) = WireKind::from_byte(header[6]) else {
         return Err(BtError::protocol("未知帧类型"));
     };
+    Ok((total, kind))
+}
+
+#[cfg(test)]
+pub(crate) fn read_frame<R: Read + ?Sized>(reader: &mut R, active: &dyn Fn() -> bool) -> Result<WireFrame, BtError> {
+    let mut header = [0u8; HEADER_LEN];
+    read_exact_active(reader, active, &mut header)?;
+    let (total, kind) = parse_header(&header)?;
     let mut payload = vec![0u8; total - HEADER_LEN];
     read_exact_active(reader, active, &mut payload)?;
     Ok(WireFrame { kind, payload })
 }
 
+/// 在真实流上读取一帧：每次读取前按空闲截止时间收紧 socket 超时，保证总等待不超过空闲预算。
+pub(crate) fn read_frame_stream(
+    stream: &mut dyn TransportStream,
+    active: &dyn Fn() -> bool,
+) -> Result<WireFrame, BtError> {
+    let mut deadline = Instant::now() + IDLE_TIMEOUT;
+    let mut header = [0u8; HEADER_LEN];
+    read_exact_stream(stream, active, &mut header, &mut deadline)?;
+    let (total, kind) = parse_header(&header)?;
+    let mut payload = vec![0u8; total - HEADER_LEN];
+    read_exact_stream(stream, active, &mut payload, &mut deadline)?;
+    Ok(WireFrame { kind, payload })
+}
+
+fn read_exact_stream(
+    stream: &mut dyn TransportStream,
+    active: &dyn Fn() -> bool,
+    buffer: &mut [u8],
+    deadline: &mut Instant,
+) -> Result<(), BtError> {
+    let mut offset = 0usize;
+    while offset < buffer.len() {
+        if !active() {
+            return Err(BtError::canceled("共享已停止"));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(BtError::timeout("等待对端超时"));
+        }
+        let read_timeout = remaining.min(FRAME_READ_TIMEOUT);
+        stream
+            .set_timeouts(Some(read_timeout), Some(FRAME_WRITE_TIMEOUT))
+            .map_err(|_| BtError::new(BtErrorKind::Io, "设置读取超时失败"))?;
+        match stream.read(&mut buffer[offset..]) {
+            Ok(0) => return Err(BtError::new(BtErrorKind::Io, "连接已关闭")),
+            Ok(read) => {
+                offset += read;
+                *deadline = Instant::now() + IDLE_TIMEOUT;
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                if !active() {
+                    return Err(BtError::canceled("共享已停止"));
+                }
+                let now = Instant::now();
+                if now >= *deadline {
+                    return Err(BtError::timeout("等待对端超时"));
+                }
+                let pause = READ_RETRY_DELAY.min(deadline.saturating_duration_since(now));
+                if !pause.is_zero() {
+                    std::thread::sleep(pause);
+                }
+            }
+            Err(_) => return Err(BtError::new(BtErrorKind::Io, "读取对端数据失败")),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn read_exact_active<R: Read + ?Sized>(
     reader: &mut R,
     active: &dyn Fn() -> bool,
@@ -119,6 +189,7 @@ fn read_exact_active<R: Read + ?Sized>(
     read_exact_until(reader, active, buffer, Instant::now() + IDLE_TIMEOUT)
 }
 
+#[cfg(test)]
 fn read_exact_until<R: Read + ?Sized>(
     reader: &mut R,
     active: &dyn Fn() -> bool,

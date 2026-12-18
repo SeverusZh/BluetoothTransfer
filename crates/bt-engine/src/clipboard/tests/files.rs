@@ -555,9 +555,11 @@ fn receiver_apply_error_keeps_connection_and_cleans_files() {
         assert!(!message.contains("/secret"));
         assert!(!message.contains("a.txt"));
     }
-    assert_eq!(fs::read_dir(&cache).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&cache).unwrap().count(), 2);
     assert_eq!(fs::read(cache.join("keep.txt")).unwrap(), b"old");
-    assert!(clip_dirs(&cache).is_empty());
+    let batches = clip_dirs(&cache);
+    assert_eq!(batches.len(), 1, "写回失败后已可能发布的批次必须保留");
+    assert_eq!(fs::read(batches[0].join("a.txt")).unwrap(), b"abc");
 
     let outcome = run_duplex(&st, &st, &cache, Some(&item), |_| Err(BtError::canceled("会话取消")));
     assert_eq!(outcome.send.unwrap_err().kind(), BtErrorKind::Canceled);
@@ -567,8 +569,8 @@ fn receiver_apply_error_keeps_connection_and_cleans_files() {
     assert!(!completed(&outcome.recv_events, false));
     assert!(error_texts(&outcome.send_events).is_empty());
     assert!(error_texts(&outcome.recv_events).is_empty());
-    assert_eq!(fs::read_dir(&cache).unwrap().count(), 1);
-    assert!(clip_dirs(&cache).is_empty());
+    assert_eq!(fs::read_dir(&cache).unwrap().count(), 2);
+    assert_eq!(clip_dirs(&cache).len(), 1, "取消前未发布且仅新增空批次时保持既有缓存");
 
     let text = Content::Text("secret-body".into());
     let outcome = run_duplex(&st, &st, &cache, Some(&text), |_| {

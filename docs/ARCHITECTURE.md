@@ -105,9 +105,9 @@ MockBackend 提供内存实现：可预置设备、事件脚本与配对交互�
 普通接收服务占用一个监听槽，普通任务会落盘历史和续传信息。剪贴板使用独立的 RFCOMM 服务实例，Linux 使用单独的 BlueZ 配置文件对象，不重复注册配对代理。共享开关不依赖普通接收开关，发起端不走 OPP 或助手文件队列。
 
 - `bt-core::ClipboardSettings` 由 `bt-store` 写入配置目录的 `clipboard.toml`。配置缺失时关闭共享，地址与普通发送目标独立。旧配置、数据库与 CLI 契约不变。
-- `bt-api::clipboard` 定义剪贴板读写接口、内容和专用事件。`bt-app::clipboard` 只在图形助手启用共享时启动后台会话。切换或停用共享会撤销旧会话、唤醒并中断阻塞流，注销并 join 旧线程后由 GUI 启动最新一代；断线后重新确认身份并建立新的观察起点。
+- `bt-api::clipboard` 定义剪贴板读写接口、内容和专用事件。`bt-app::clipboard` 只在图形助手启用共享时启动后台会话。切换或停用共享会撤销旧会话、唤醒并中断阻塞流，限时等待旧线程退出并回收（超时转后台回收），随后由 GUI 启动最新一代；断线后重新确认身份并建立新的观察起点。
 - `bt-transport` 提供连接身份、本机地址、配对状态查询（返回 `Result<bool>` 三态）和独立服务。`bt-engine::clipboard` 负责分片、双方限额、文件清单和按批次暂存。线格式见 `PROTOCOL.md`。
-- `bt-app::clipboard` 为每代会话启动单线程配对刷新（空闲约 5s、传输约 1s），查询失败视为未知并限时重试；握手、Offer、Allow/ManifestOk 与写回前强制重新查询。固定剪贴板观察线程持 `Watch` 并合并快照，写回等待真实回执后才保留批次与发送完成；Windows 写入后复核且只对剪贴板被占用类失败有限重试，其他失败不重试。
+- `bt-app::clipboard` 为每代会话启动单线程配对刷新（空闲约 5s、传输约 1s），查询失败视为未知并限时重试；握手、Offer、Allow/ManifestOk 与写回前强制重新查询。固定剪贴板观察线程持 `Watch` 并合并快照，写回等待真实写入回执后才保留批次与发送完成；写回失败且状态不明时保留已可能公布的批次，避免粘贴引用被清理；Windows 写入后单独复核且只对剪贴板被占用类失败重试写入，复核失败不重走写入。
 - `bt-transport` Windows 入站身份优先使用套接字系统地址，严格整串地址只在明确 Bluetooth 类型下接受，经典复合 ID 校验本机段后兜底；应用内配对支持 `ConfirmPinMatch` 并只接受明确同意，剪贴板双向使用认证加密。Linux `DisplayYesNo` Agent 的 `request_confirmation` 传递 passkey，剪贴板不注册配对 Agent，拨号保持 `BT_SECURITY_HIGH`；Profile1 拒绝路径输出固定阶段与原因码诊断。
 - `bt-platform` 复用常驻系统剪贴板，Windows 使用系统序号并复核写入，Linux 使用 XFixes 观察 CLIPBOARD 选区。无法取得变更序号时按内容变化判断，此时连续复制相同内容无法区分。`bt-gui` 只把共享事件送到专页和超限弹窗，不向普通事件总线转发；共享诊断日志独立写入 `clipboard-logs/`，单文件约 1 MiB、轮转三代，仅含固定字段与数值码，可由专页查看并导出。
 

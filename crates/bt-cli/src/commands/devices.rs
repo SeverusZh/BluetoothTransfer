@@ -161,7 +161,9 @@ pub fn scan(ctx: &Context, args: &ScanArgs) -> Result<u8, CliError> {
 pub fn pair(ctx: &Context, args: &PairArgs) -> Result<u8, CliError> {
     let id = parse_device(&args.address)?;
     ctx.drain_events();
-    ctx.backend.pair(&id)?;
+    ctx.backend
+        .pair(&id)
+        .map_err(|_| CliError::failed("无法发起配对，请检查设备与系统蓝牙设置"))?;
     let interactive = std::io::stdin().is_terminal();
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -173,16 +175,28 @@ pub fn pair(ctx: &Context, args: &PairArgs) -> Result<u8, CliError> {
                 emit_event(ctx.mode, event_to_json(&event));
                 match event {
                     Event::PairPrompt { request, device, kind } => {
+                        let reply = match decide_pair(&kind, args.pin.as_deref(), interactive) {
+                            Ok(reply) => reply,
+                            Err(error) => {
+                                let _ = ctx.backend.answer_prompt(request.id, false);
+                                return Err(error);
+                            }
+                        };
                         if ctx.mode.is_human() {
                             eprintln!("配对请求：{}（{}）", device.label(), prompt_label(&kind));
                         }
-                        match decide_pair(&kind, args.pin.as_deref(), interactive)? {
-                            PairReply::Accept => ctx.backend.answer_prompt(request.id, true)?,
+                        match reply {
+                            PairReply::Accept => ctx
+                                .backend
+                                .answer_prompt(request.id, true)
+                                .map_err(|_| CliError::failed("确认配对失败，请在系统蓝牙设置中检查配对状态"))?,
                             PairReply::Pin(pin) => {
                                 if ctx.mode.is_human() {
                                     eprintln!("已提交 PIN，长度 {} 位", pin.chars().count());
                                 }
-                                ctx.backend.answer_pin(request.id, &pin)?;
+                                ctx.backend
+                                    .answer_pin(request.id, &pin)
+                                    .map_err(|_| CliError::failed("提交 PIN 失败，请重试或改用系统蓝牙设置完成配对"))?;
                             }
                             PairReply::Reject => {
                                 let _ = ctx.backend.answer_prompt(request.id, false);
@@ -190,9 +204,9 @@ pub fn pair(ctx: &Context, args: &PairArgs) -> Result<u8, CliError> {
                             }
                         }
                     }
-                    Event::PairResult { ok, error, .. } => {
+                    Event::PairResult { ok, .. } => {
                         if !ok {
-                            return Err(CliError::failed(error.unwrap_or_else(|| "配对失败".to_string())));
+                            return Err(CliError::failed("配对失败，请检查设备状态或系统蓝牙设置后重试"));
                         }
                         let device = find_device(ctx.backend.as_ref(), id);
                         emit_result(
@@ -378,7 +392,7 @@ fn decide_pair(kind: &PinPromptKind, pin: Option<&str>, interactive: bool) -> Re
         }
         PinPromptKind::Confirm | PinPromptKind::Passkey(_) => {
             if pin.is_some() {
-                return Err(CliError::usage("--pin 仅用于 PIN 配对请求，确认类请求不能自动核码")
+                return Err(CliError::usage("该配对请求需要用户明确交互确认，--pin 不能自动核码")
                     .with_hint("请在终端交互运行 bt devices pair，或先在系统蓝牙设置中完成配对"));
             }
             if !interactive {
@@ -430,7 +444,7 @@ fn prompt_label(kind: &PinPromptKind) -> String {
     match kind {
         PinPromptKind::Pin => "需要 PIN".to_string(),
         PinPromptKind::Confirm => "需要确认".to_string(),
-        PinPromptKind::Passkey(code) => format!("匹配口令 {code:06}"),
+        PinPromptKind::Passkey(_) => "需要核对匹配口令".to_string(),
     }
 }
 
@@ -526,6 +540,24 @@ mod tests {
         ));
         assert!(decide_pair(&PinPromptKind::Pin, Some("   "), false).is_err());
         assert!(decide_pair(&PinPromptKind::Pin, Some("12345678901234567"), false).is_err());
+    }
+
+    #[test]
+    fn prompt_labels_and_errors_never_include_passkeys_or_pins() {
+        for kind in [
+            PinPromptKind::Pin,
+            PinPromptKind::Confirm,
+            PinPromptKind::Passkey(987654),
+        ] {
+            let label = prompt_label(&kind);
+            assert!(!label.contains("987654"), "人类提示不得包含匹配口令：{label}");
+        }
+        let secret = "246813";
+        for kind in [PinPromptKind::Confirm, PinPromptKind::Passkey(246813)] {
+            let error = decide_pair(&kind, Some(secret), false).unwrap_err();
+            let text = format!("{}{:?}", error.message(), error.hint_text());
+            assert!(!text.contains(secret), "错误不得回显 PIN：{text}");
+        }
     }
 
     #[test]

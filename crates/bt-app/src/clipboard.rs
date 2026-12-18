@@ -8,13 +8,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bt_api::clipboard::{Clipboard, Kind, ShareEvent};
 use bt_core::{BtError, BtErrorKind, ClipboardSettings, DeviceId, ProtectionLevel};
 use bt_store::config_file::{load_clipboard, save_clipboard};
 use bt_transport::{AcceptHandler, BluetoothTransport, ServiceOptions, TransportStream, CLIPBOARD_UUID};
-use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
+use crossbeam_channel::{bounded, unbounded, Receiver, Sender, TrySendError};
 
 use crate::AppPaths;
 use log::{duration_ms, error_reason, numeric_code, ClipboardLog};
@@ -27,6 +27,7 @@ use session::{
 const RETRY: Duration = Duration::from_secs(4);
 #[cfg(test)]
 const RETRY: Duration = Duration::from_millis(20);
+const SHUTDOWN_JOIN_WAIT: Duration = Duration::from_millis(100);
 
 pub fn load_settings(paths: &AppPaths) -> Result<ClipboardSettings, BtError> {
     load_clipboard(&paths.config_file.with_file_name("clipboard.toml"))
@@ -67,8 +68,21 @@ impl Sharing {
         if let Some(interrupt) = interrupt {
             interrupt();
         }
-        if let Some(worker) = self.worker.take() {
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        let deadline = Instant::now() + SHUTDOWN_JOIN_WAIT;
+        while !worker.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if worker.is_finished() {
             let _ = worker.join();
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("bt-clipboard-reaper".into())
+                .spawn(move || {
+                    let _ = worker.join();
+                });
         }
     }
 }
@@ -97,7 +111,7 @@ pub(crate) fn start_with_factory(
         .peer
         .filter(|_| settings.enabled)
         .ok_or_else(|| BtError::invalid("未启用共享剪贴板"))?;
-    let (tx, events) = bounded(128);
+    let (tx, events) = unbounded();
     let (wake, stop) = bounded(1);
     let active = Arc::new(AtomicBool::new(true));
     let interrupt: Arc<Mutex<Option<session::InterruptFn>>> = Arc::new(Mutex::new(None));
@@ -155,7 +169,7 @@ impl Worker {
     fn emit(&self, event: ShareEvent) {
         if matches!(event, ShareEvent::Progress { .. }) {
             if self.events.len() < 16 {
-                let _ = self.events.try_send(event);
+                let _ = self.events.send(event);
             }
             return;
         }
@@ -167,7 +181,7 @@ impl Worker {
                 ..
             }
         );
-        let _ = self.events.try_send(event);
+        let _ = self.events.send(event);
         if received_files {
             cache::prune(&self.cache, &*self.clipboard);
         }
@@ -503,7 +517,7 @@ impl ListenerStart {
             return;
         };
         if state.0 {
-            let _ = self.events.try_send(ShareEvent::ConnectionIssue(reason));
+            let _ = self.events.send(ShareEvent::ConnectionIssue(reason));
         } else {
             state.1 = Some(reason);
         }
@@ -516,7 +530,7 @@ impl ListenerStart {
         state.0 = true;
         if let Some(reason) = state.1.take() {
             if self.active.load(Ordering::Acquire) {
-                let _ = self.events.try_send(ShareEvent::ConnectionIssue(reason));
+                let _ = self.events.send(ShareEvent::ConnectionIssue(reason));
             }
         }
     }

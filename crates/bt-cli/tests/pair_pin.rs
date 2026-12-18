@@ -67,3 +67,33 @@ fn pin_never_appears_in_mock_call_details() {
     let calls = mock.take_calls();
     assert!(calls.iter().all(|call| !call.detail().contains("987654")));
 }
+
+#[test]
+fn confirm_with_pin_rejects_without_leaking_secret() {
+    let (_root, mock, ctx) = context();
+    mock.set_pair_prompt(PinPromptKind::Confirm);
+    let secret = "135790";
+    let args = PairArgs {
+        address: PHONE.to_string(),
+        pin: Some(secret.to_string()),
+    };
+    let error = commands::devices::pair(&ctx, &args).expect_err("确认类请求不得用 --pin 自动核码");
+    assert_eq!(error.exit_code(), EXIT_USAGE);
+    assert!(
+        !error.message().contains(secret),
+        "错误不得包含用户 PIN：{}",
+        error.message()
+    );
+    assert!(error.message().contains("--pin"));
+    let calls = mock.take_calls();
+    assert!(
+        calls.iter().all(|call| !call.detail().contains(secret)),
+        "后端调用详情不得包含 PIN"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.method() == "answer_prompt" && call.detail().contains("accept=false")),
+        "拒绝前必须回复系统配对请求为拒绝"
+    );
+}

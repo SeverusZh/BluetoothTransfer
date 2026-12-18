@@ -77,23 +77,28 @@ const OCCUPIED_RETRIES: u32 = 3;
 const OCCUPIED_RETRY_DELAY: Duration = Duration::from_millis(20);
 
 impl SystemClipboard {
-    /// 在常驻剪贴板锁内复核会话和系统序号，防止排队等待期间发生改选或新复制。
+    /// 写前检查在持有系统剪贴板锁后执行，写入重试只覆盖占用失败，复核在写入成功后单独执行。
     pub fn set_checked(
         &self,
         content: ClipboardContent,
         check: &dyn Fn() -> Result<(), BtError>,
     ) -> Result<(), BtError> {
-        let clipboard = shared()?;
-        let mut clipboard = clipboard.lock().map_err(|_| BtError::internal("剪贴板锁被投毒"))?;
         validate_content(&content)?;
+        let clipboard = shared()?;
+        let clipboard = clipboard.lock().map_err(|_| BtError::internal("剪贴板锁被投毒"))?;
+        #[cfg(windows)]
+        let mut clipboard = clipboard;
+        #[cfg(windows)]
+        if !matches!(content, ClipboardContent::Image(_)) {
+            write_windows_checked(&content, check)?;
+            return verify_platform(&mut clipboard, &content).map_err(clipboard_verify_error);
+        }
+        let clipboard = std::cell::RefCell::new(clipboard);
         write_with_retry(
             &content,
             check,
-            |value| {
-                set_platform(&mut clipboard, value)?;
-                verify_platform(&mut clipboard, value)
-            },
-            |_| Ok(()),
+            |value| set_platform(&mut clipboard.borrow_mut(), value),
+            |value| verify_platform(&mut clipboard.borrow_mut(), value),
         )
     }
 }
@@ -133,6 +138,14 @@ pub(crate) fn clipboard_error(action: &str, error: arboard::Error) -> BtError {
     }
 }
 
+pub(crate) fn clipboard_verify_error(error: arboard::Error) -> BtError {
+    if is_clipboard_occupied(&error) {
+        BtError::busy("剪贴板占用复核失败")
+    } else {
+        BtError::new(bt_core::BtErrorKind::Io, format!("剪贴板复核失败：{error}"))
+    }
+}
+
 pub(crate) fn write_with_retry<W, V>(
     content: &ClipboardContent,
     check: &dyn Fn() -> Result<(), BtError>,
@@ -146,9 +159,8 @@ where
     let mut attempts = 0u32;
     loop {
         check()?;
-        let outcome = write(content).and_then(|()| verify(content));
-        match outcome {
-            Ok(()) => return Ok(()),
+        match write(content) {
+            Ok(()) => break,
             Err(error) if is_clipboard_occupied(&error) && attempts < OCCUPIED_RETRIES => {
                 attempts += 1;
                 std::thread::sleep(OCCUPIED_RETRY_DELAY);
@@ -156,6 +168,7 @@ where
             Err(error) => return Err(clipboard_error("写入", error)),
         }
     }
+    verify(content).map_err(clipboard_verify_error)
 }
 
 fn set_platform(clipboard: &mut arboard::Clipboard, content: &ClipboardContent) -> Result<(), arboard::Error> {
@@ -207,6 +220,142 @@ fn verify_platform(clipboard: &mut arboard::Clipboard, content: &ClipboardConten
             Ok(())
         }
         ClipboardContent::Image(_) => Ok(()),
+    }
+}
+
+#[cfg(windows)]
+struct ClipboardLock;
+
+#[cfg(windows)]
+impl Drop for ClipboardLock {
+    fn drop(&mut self) {
+        // 安全性：锁句柄由本结构体持有期间唯一，Drop 负责配对释放。
+        unsafe {
+            windows_sys::Win32::System::DataExchange::CloseClipboard();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn open_clipboard_locked() -> Result<ClipboardLock, arboard::Error> {
+    // 安全性：OpenClipboard 只传入空所有者窗口，无借出指针。
+    let opened = unsafe { windows_sys::Win32::System::DataExchange::OpenClipboard(std::ptr::null_mut()) };
+    if opened == 0 {
+        return Err(arboard::Error::ClipboardOccupied);
+    }
+    Ok(ClipboardLock)
+}
+
+#[cfg(windows)]
+fn windows_write_error(context: &str) -> arboard::Error {
+    arboard::Error::Unknown {
+        description: format!("{context}: {}", std::io::Error::last_os_error()),
+    }
+}
+
+#[cfg(windows)]
+fn global_from_bytes(bytes: &[u8]) -> Result<windows_sys::Win32::Foundation::HGLOBAL, arboard::Error> {
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GHND};
+    if bytes.is_empty() {
+        return Err(arboard::Error::Unknown {
+            description: "待写入剪贴板数据为空".to_string(),
+        });
+    }
+    // 安全性：GlobalAlloc 返回新内存块，GlobalLock 在释放前取得可写指针。
+    unsafe {
+        let handle = GlobalAlloc(GHND, bytes.len());
+        if handle.is_null() {
+            return Err(windows_write_error("GlobalAlloc failed"));
+        }
+        let target = GlobalLock(handle) as *mut u8;
+        if target.is_null() {
+            windows_sys::Win32::Foundation::GlobalFree(handle);
+            return Err(windows_write_error("GlobalLock failed"));
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), target, bytes.len());
+        let _ = GlobalUnlock(handle);
+        Ok(handle)
+    }
+}
+
+#[cfg(windows)]
+fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<(), arboard::Error> {
+    use windows_sys::Win32::System::DataExchange::SetClipboardData;
+    let handle = global_from_bytes(bytes)?;
+    // 安全性：SetClipboardData 成功时内存所有权转交系统，失败时由本函数释放。
+    unsafe {
+        let result = SetClipboardData(format, handle);
+        if result.is_null() {
+            windows_sys::Win32::Foundation::GlobalFree(handle);
+            return Err(windows_write_error("SetClipboardData failed"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn set_windows_content(content: &ClipboardContent) -> Result<(), arboard::Error> {
+    use windows_sys::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
+    use windows_sys::Win32::UI::Shell::DROPFILES;
+    match content {
+        ClipboardContent::Text(text) => {
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes: Vec<u8> = wide.iter().flat_map(|unit| unit.to_ne_bytes()).collect();
+            set_clipboard_bytes(u32::from(CF_UNICODETEXT), &bytes)
+        }
+        ClipboardContent::Paths(paths) => {
+            use std::os::windows::ffi::OsStrExt;
+            let mut list: Vec<u16> = Vec::new();
+            for path in paths {
+                list.extend(path.as_os_str().encode_wide());
+                list.push(0);
+            }
+            list.push(0);
+            let header_size = std::mem::size_of::<DROPFILES>();
+            let mut bytes = vec![0u8; header_size + list.len() * 2];
+            let header = DROPFILES {
+                pFiles: header_size as u32,
+                pt: windows_sys::Win32::Foundation::POINT { x: 0, y: 0 },
+                fNC: 0,
+                fWide: 1,
+            };
+            // 安全性：bytes 已按 DROPFILES 大小加宽字符列表分配，write_unaligned 处理 packed 结构。
+            unsafe {
+                std::ptr::write_unaligned(bytes.as_mut_ptr() as *mut DROPFILES, header);
+            }
+            for (index, unit) in list.iter().enumerate() {
+                let start = header_size + index * 2;
+                bytes[start..start + 2].copy_from_slice(&unit.to_ne_bytes());
+            }
+            set_clipboard_bytes(u32::from(CF_HDROP), &bytes)
+        }
+        ClipboardContent::Image(_) => Err(arboard::Error::Unknown {
+            description: "图片写入走 arboard 路径".to_string(),
+        }),
+    }
+}
+
+#[cfg(windows)]
+fn write_windows_checked(content: &ClipboardContent, check: &dyn Fn() -> Result<(), BtError>) -> Result<(), BtError> {
+    use windows_sys::Win32::System::DataExchange::EmptyClipboard;
+    let mut attempts = 0u32;
+    loop {
+        match open_clipboard_locked() {
+            Ok(_guard) => {
+                check()?;
+                // 安全性：已持系统剪贴板锁，EmptyClipboard 无指针参数。
+                let emptied = unsafe { EmptyClipboard() };
+                if emptied == 0 {
+                    return Err(clipboard_error("写入", windows_write_error("EmptyClipboard failed")));
+                }
+                return set_windows_content(content).map_err(|error| clipboard_error("写入", error));
+            }
+            Err(error) if is_clipboard_occupied(&error) && attempts < OCCUPIED_RETRIES => {
+                attempts += 1;
+                std::thread::sleep(OCCUPIED_RETRY_DELAY);
+            }
+            Err(error) => return Err(clipboard_error("写入", error)),
+        }
     }
 }
 
@@ -363,6 +512,7 @@ mod tests {
         assert_eq!(error.kind(), bt_core::BtErrorKind::Io);
 
         let writes = std::cell::Cell::new(0);
+        let verifies = std::cell::Cell::new(0);
         let error = write_with_retry(
             &content,
             &|| Ok(()),
@@ -371,6 +521,7 @@ mod tests {
                 Ok(())
             },
             |_| {
+                verifies.set(verifies.get() + 1);
                 Err(arboard::Error::Unknown {
                     description: "不一致".into(),
                 })
@@ -378,7 +529,28 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(writes.get(), 1, "复核不一致不得重试写入");
+        assert_eq!(verifies.get(), 1);
         assert_eq!(error.kind(), bt_core::BtErrorKind::Io);
+
+        let writes = std::cell::Cell::new(0);
+        let verifies = std::cell::Cell::new(0);
+        let error = write_with_retry(
+            &content,
+            &|| Ok(()),
+            |_| {
+                writes.set(writes.get() + 1);
+                Ok(())
+            },
+            |_| {
+                verifies.set(verifies.get() + 1);
+                Err(arboard::Error::ClipboardOccupied)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(writes.get(), 1, "写后复核占用不得重走写入");
+        assert_eq!(verifies.get(), 1);
+        assert_eq!(error.kind(), bt_core::BtErrorKind::Busy);
+        assert_eq!(error.message(), "剪贴板占用复核失败");
 
         let writes = std::cell::Cell::new(0);
         let error = write_with_retry(

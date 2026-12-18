@@ -334,8 +334,8 @@ fn monitor_loop(shared: Arc<PairMonitorShared>, transport: &dyn BluetoothTranspo
                     let deadline = *revoke_at.get_or_insert(now + REVOKE_INTERRUPT_GRACE);
                     if now >= deadline {
                         let interrupt = shared.interrupt.lock().ok().and_then(|slot| slot.clone());
+                        interrupted = true;
                         if let Some(interrupt) = interrupt {
-                            interrupted = true;
                             break Action::Revoke(interrupt);
                         }
                     }
@@ -479,6 +479,7 @@ pub(super) struct SessionAuth {
     active: Arc<AtomicBool>,
     monitor: PairMonitor,
     failure: Arc<AtomicU8>,
+    revoked: Arc<AtomicBool>,
 }
 
 impl SessionAuth {
@@ -487,6 +488,7 @@ impl SessionAuth {
             active,
             monitor,
             failure: Arc::new(AtomicU8::new(AUTH_OK)),
+            revoked: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -495,15 +497,25 @@ impl SessionAuth {
     }
 
     pub(super) fn failure(&self) -> AuthFailure {
+        if self.revoked.load(Ordering::Acquire) {
+            return AuthFailure::Unpaired;
+        }
         AuthFailure::from_code(self.failure.load(Ordering::Acquire))
     }
 
     fn set_failure(&self, failure: AuthFailure) {
+        if failure == AuthFailure::Unpaired {
+            self.revoked.store(true, Ordering::Release);
+        }
         self.failure.store(failure.code(), Ordering::Release);
     }
 
+    fn is_revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
+    }
+
     pub(super) fn quick(&self) -> bool {
-        if !self.active() {
+        if !self.active() || self.is_revoked() {
             return false;
         }
         if self.monitor.current() == PairState::Unpaired {
@@ -513,9 +525,32 @@ impl SessionAuth {
         true
     }
 
+    /// 数据块边界检查：缓存为已配对时直接通过，未知时暂停限时重试，撤权锁存后立即拒绝。
+    pub(super) fn boundary(&self, deadline: Duration) -> bool {
+        if !self.quick() {
+            return false;
+        }
+        match self.monitor.current() {
+            PairState::Paired => true,
+            PairState::Unpaired => {
+                self.set_failure(AuthFailure::Unpaired);
+                false
+            }
+            PairState::Unknown => self.force(deadline).is_ok(),
+        }
+    }
+
     pub(super) fn force(&self, deadline: Duration) -> Result<(), AuthFailure> {
+        if self.is_revoked() {
+            self.set_failure(AuthFailure::Unpaired);
+            return Err(AuthFailure::Unpaired);
+        }
         let until = Instant::now() + deadline;
         loop {
+            if self.is_revoked() {
+                self.set_failure(AuthFailure::Unpaired);
+                return Err(AuthFailure::Unpaired);
+            }
             if !self.active() {
                 self.set_failure(AuthFailure::Stopped);
                 return Err(AuthFailure::Stopped);
@@ -527,6 +562,10 @@ impl SessionAuth {
             }
             match self.monitor.force_refresh(&|| self.active(), remaining) {
                 PairState::Paired => {
+                    if self.is_revoked() {
+                        self.set_failure(AuthFailure::Unpaired);
+                        return Err(AuthFailure::Unpaired);
+                    }
                     self.set_failure(AuthFailure::None);
                     return Ok(());
                 }
@@ -571,28 +610,48 @@ pub(super) fn auth_issue(role: Role, failure: AuthFailure) -> String {
     issue(role, "核对配对状态失败", reason)
 }
 
+fn io_log_code(error: &std::io::Error) -> i64 {
+    error.raw_os_error().map(i64::from).unwrap_or(0)
+}
+
 fn handshake(
     stream: &mut dyn TransportStream,
     role: Role,
     auth: &SessionAuth,
     logger: Option<&ClipboardLog>,
 ) -> Result<(), String> {
-    auth.force(PAIR_UNKNOWN_DEADLINE)
-        .map_err(|failure| auth_issue(role, failure))?;
+    let log_result = |reason: &'static str, code: i64, duration: u64| {
+        if let Some(logger) = logger {
+            logger.record(role.log_label(), "handshake", reason, code, duration);
+        }
+    };
+    if let Err(failure) = auth.force(PAIR_UNKNOWN_DEADLINE) {
+        log_result(failure.log_reason(), 0, 0);
+        return Err(auth_issue(role, failure));
+    }
     let started = Instant::now();
-    stream
-        .set_timeouts(Some(HANDSHAKE_TIMEOUT), Some(HANDSHAKE_TIMEOUT))
-        .map_err(|error| error_issue(role, "设置握手超时失败", &error))?;
-    let fail = |step: &str, error: std::io::Error| issue(role, step, &io_reason(&error));
+    if let Err(error) = stream.set_timeouts(Some(HANDSHAKE_TIMEOUT), Some(HANDSHAKE_TIMEOUT)) {
+        log_result("timeout_setup", 0, duration_ms(started));
+        return Err(error_issue(role, "设置握手超时失败", &error));
+    }
+    let fail = |reason: &'static str, step: &str, error: std::io::Error| {
+        log_result(reason, io_log_code(&error), duration_ms(started));
+        issue(role, step, &io_reason(&error))
+    };
     let result = match role {
         Role::Initiator => {
-            stream.write_all(HELLO).map_err(|error| fail("写握手请求失败", error))?;
-            stream.flush().map_err(|error| fail("写握手请求失败", error))?;
+            stream
+                .write_all(HELLO)
+                .map_err(|error| fail("write_failed", "写握手请求失败", error))?;
+            stream
+                .flush()
+                .map_err(|error| fail("write_failed", "写握手请求失败", error))?;
             let mut response = [0u8; 8];
             stream
                 .read_exact(&mut response)
-                .map_err(|error| fail("等待握手应答失败", error))?;
+                .map_err(|error| fail("read_failed", "等待握手应答失败", error))?;
             if response != ACCEPT {
+                log_result("protocol", 0, duration_ms(started));
                 Err(issue(role, "等待握手应答失败", "协议版本或握手内容不匹配"))
             } else {
                 Ok(())
@@ -602,25 +661,22 @@ fn handshake(
             let mut request = [0u8; 8];
             stream
                 .read_exact(&mut request)
-                .map_err(|error| fail("等待握手请求失败", error))?;
+                .map_err(|error| fail("read_failed", "等待握手请求失败", error))?;
             if request != HELLO {
+                log_result("protocol", 0, duration_ms(started));
                 return Err(issue(role, "等待握手请求失败", "协议版本或握手内容不匹配"));
             }
             stream
                 .write_all(ACCEPT)
-                .map_err(|error| fail("写握手应答失败", error))?;
-            stream.flush().map_err(|error| fail("写握手应答失败", error))?;
+                .map_err(|error| fail("write_failed", "写握手应答失败", error))?;
+            stream
+                .flush()
+                .map_err(|error| fail("write_failed", "写握手应答失败", error))?;
             Ok(())
         }
     };
-    if let Some(logger) = logger {
-        logger.record(
-            role.log_label(),
-            "handshake",
-            if result.is_ok() { "ok" } else { "failed" },
-            0,
-            duration_ms(started),
-        );
+    if result.is_ok() {
+        log_result("ok", 0, duration_ms(started));
     }
     result
 }
@@ -967,14 +1023,22 @@ impl Worker {
         if !self.active() {
             return Ok(());
         }
-        auth.force(PAIR_UNKNOWN_DEADLINE)
-            .map_err(|failure| SessionFailure::BeforeOnline(auth_issue(role, failure)))?;
+        if let Err(failure) = auth.force(PAIR_UNKNOWN_DEADLINE) {
+            if let Some(logger) = self.logger.as_ref() {
+                logger.record(role.log_label(), "pairing", failure.log_reason(), 0, 0);
+            }
+            return Err(SessionFailure::BeforeOnline(auth_issue(role, failure)));
+        }
         handshake(stream, role, auth, self.logger.as_deref()).map_err(SessionFailure::BeforeOnline)?;
         if !self.active() {
             return Ok(());
         }
-        auth.force(PAIR_UNKNOWN_DEADLINE)
-            .map_err(|failure| SessionFailure::BeforeOnline(auth_issue(role, failure)))?;
+        if let Err(failure) = auth.force(PAIR_UNKNOWN_DEADLINE) {
+            if let Some(logger) = self.logger.as_ref() {
+                logger.record(role.log_label(), "pairing", failure.log_reason(), 0, 0);
+            }
+            return Err(SessionFailure::BeforeOnline(auth_issue(role, failure)));
+        }
         stream
             .set_timeouts(Some(READ_TIMEOUT), Some(WRITE_TIMEOUT))
             .map_err(|error| SessionFailure::BeforeOnline(error_issue(role, "设置传输超时失败", &error)))?;
@@ -1002,6 +1066,7 @@ impl Worker {
             logger.record(role.log_label(), "session", "online", 0, duration_ms(started));
         }
         let authorized = || auth.force(PAIR_UNKNOWN_DEADLINE).is_ok();
+        let boundary = || auth.boundary(PAIR_UNKNOWN_DEADLINE);
         let mut read_failed = false;
         let mut sending = initiator;
         while self.active() {
@@ -1019,17 +1084,25 @@ impl Worker {
                         None
                     }
                 };
-                transfer.send(stream, item.as_ref(), &authorized)
+                transfer.send_with_boundary(stream, item.as_ref(), &authorized, &boundary)
             } else {
                 let mut apply = |item: Content| actor.apply(item, auth.clone(), role.log_label());
-                transfer.receive_with(stream, &mut apply, &authorized)
+                transfer.receive_with_boundary(stream, &mut apply, &authorized, &boundary)
             };
             if let Err(error) = outcome {
                 let failure = auth.failure();
-                if error.kind() == BtErrorKind::Canceled && failure == AuthFailure::Unknown {
-                    return Err(SessionFailure::Online(BtError::permission(
-                        "无法确认共享主机配对状态，已暂停并重试后中止",
-                    )));
+                if error.kind() == BtErrorKind::Canceled {
+                    match failure {
+                        AuthFailure::Unknown => {
+                            return Err(SessionFailure::Online(BtError::permission(
+                                "无法确认共享主机配对状态，已暂停并重试后中止",
+                            )));
+                        }
+                        AuthFailure::Unpaired => {
+                            return Err(SessionFailure::Online(BtError::canceled("共享主机已取消配对")));
+                        }
+                        _ => {}
+                    }
                 }
                 return Err(SessionFailure::Online(error));
             }
@@ -1089,6 +1162,40 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn unpaired_monitor_without_interrupt_is_bounded_and_stoppable() {
+        use std::sync::{Arc, Mutex};
+        let transport = bt_transport::mock::MockTransport::new(vec![bt_transport::DiscoveredDevice {
+            id: DeviceId::from_bytes([2; 6]),
+            name: "peer".into(),
+            rssi: None,
+            paired: false,
+            connected: true,
+            channels: vec![],
+        }]);
+        let active = Arc::new(AtomicBool::new(true));
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            let monitor = PairMonitor::spawn(
+                scope,
+                &transport,
+                DeviceId::from_bytes([2; 6]),
+                active.clone(),
+                None,
+                Arc::new(Mutex::new(None)),
+            );
+            std::thread::sleep(Duration::from_millis(350));
+            monitor.stop();
+            active.store(false, Ordering::Release);
+        });
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "无中断句柄时撤权循环必须可唤醒退出"
+        );
+        let queries = transport.paired_queries();
+        assert!(queries <= 8, "无中断句柄且未配对不得忙等查询锁，实际查询 {queries} 次");
     }
 
     #[test]

@@ -481,6 +481,7 @@ mod tests {
         let paths = bt_app::AppPaths::under(&root);
         paths.create_dirs().unwrap();
         let log_line = "2026-01-01T00:00:00Z role=initiator stage=writeback reason=ok code=0 duration_ms=12";
+        std::fs::create_dir_all(&paths.clipboard_log_dir).unwrap();
         std::fs::write(paths.clipboard_log_dir.join("clipboard.log"), format!("{log_line}\n")).unwrap();
         let backend = Arc::new(MockBackend::default());
         let config = backend.config();

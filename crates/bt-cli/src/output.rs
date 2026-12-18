@@ -178,12 +178,21 @@ pub fn event_to_json(event: &bt_api::Event) -> Value {
                 "kind": kind,
             })
         }
-        Event::PairResult { device_id, ok, error } => json!({
-            "type": "pair_result",
-            "device_id": device_id,
-            "ok": ok,
-            "error": error,
-        }),
+        Event::PairResult { device_id, ok, error } => {
+            let error = if *ok {
+                error.clone()
+            } else if error.is_some() {
+                Some("配对失败".to_string())
+            } else {
+                None
+            };
+            json!({
+                "type": "pair_result",
+                "device_id": device_id,
+                "ok": ok,
+                "error": error,
+            })
+        }
         Event::AssistantStateChanged { device_id, state } => json!({
             "type": "assistant_state_changed",
             "device_id": device_id,
@@ -263,6 +272,26 @@ mod tests {
         assert_eq!(value["kind"], "passkey");
         assert_eq!(value["request"]["kind"], "passkey");
         assert_eq!(value["request"]["id"], 7);
+    }
+
+    #[test]
+    fn pair_result_event_redacts_backend_error_text() {
+        let device_id = bt_core::DeviceId::parse("AA:BB:CC:DD:EE:01").unwrap();
+        let event = bt_api::Event::PairResult {
+            device_id,
+            ok: false,
+            error: Some("配对失败：PIN 123456 口令不匹配".to_string()),
+        };
+        let value = event_to_json(&event);
+        let text = value.to_string();
+        assert!(!text.contains("123456"), "配对失败事件不得泄露口令：{text}");
+        assert_eq!(value["error"], "配对失败");
+        let ok = event_to_json(&bt_api::Event::PairResult {
+            device_id,
+            ok: true,
+            error: None,
+        });
+        assert!(ok["error"].is_null());
     }
 
     #[test]

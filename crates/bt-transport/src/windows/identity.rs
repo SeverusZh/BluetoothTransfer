@@ -8,7 +8,6 @@ use windows::Networking::{HostName, HostNameType};
 
 use super::diagnostics::{clipboard_accept_error, hresult_detail, AcceptStage};
 use super::u64_to_device_id;
-use crate::policy::{resolve_identity, HostView};
 
 fn valid_peer(id: DeviceId) -> Option<DeviceId> {
     let bytes = id.as_bytes();
@@ -43,50 +42,24 @@ pub(super) fn socket_peer_from_information(
         ));
     }
     let mut lookup_detail = None;
-    let mut systems = Vec::new();
-    let mut first_names = None;
-    if let Some(host) = remote_address.as_ref() {
+    let mut owned_sources: Vec<(Option<DeviceId>, bool, [Option<String>; 3])> = Vec::new();
+    for host in [remote_address.as_ref(), remote_host.as_ref()].into_iter().flatten() {
         let names = host_names(host);
         let system = resolve_system_peer(host, deadline, &mut lookup_detail)?;
-        if let Some(id) = system {
-            systems.push(id);
-        }
-        first_names = Some(names);
-    }
-    if let Some(host) = remote_host.as_ref() {
-        let names = host_names(host);
-        let duplicate = first_names.as_ref().is_some_and(|first| same_names(first, &names));
-        if !duplicate {
-            let system = resolve_system_peer(host, deadline, &mut lookup_detail)?;
-            if let Some(id) = system {
-                systems.push(id);
-            }
-        }
+        let bluetooth = host.Type().ok() == Some(HostNameType::Bluetooth);
+        owned_sources.push((system, bluetooth, names));
     }
     let local_deadline = deadline.min(Instant::now() + std::time::Duration::from_secs(1));
     let local_adapter = local_adapter_address(local_deadline);
-    let mut owned_names: Vec<[Option<String>; 3]> = Vec::new();
-    let mut bluetooth_flags = Vec::new();
-    for host in [remote_address.as_ref(), remote_host.as_ref()].into_iter().flatten() {
-        let names = host_names(host);
-        if owned_names.iter().any(|existing| same_names(existing, &names)) {
-            if let Some(index) = owned_names.iter().position(|existing| same_names(existing, &names)) {
-                bluetooth_flags[index] = bluetooth_flags[index] || host.Type().ok() == Some(HostNameType::Bluetooth);
-            }
-            continue;
-        }
-        owned_names.push(names);
-        bluetooth_flags.push(host.Type().ok() == Some(HostNameType::Bluetooth));
-    }
-    let views: Vec<HostView<'_>> = owned_names
+    let sources: Vec<crate::policy::IdentitySource<'_>> = owned_sources
         .iter()
-        .zip(bluetooth_flags.iter())
-        .map(|(names, bluetooth)| HostView {
+        .map(|(system, bluetooth, names)| crate::policy::IdentitySource {
+            system: *system,
             bluetooth: *bluetooth,
             names: [names[0].as_deref(), names[1].as_deref(), names[2].as_deref()],
         })
         .collect();
-    resolve_identity(&systems, &views, local_adapter).map_err(|reject| {
+    crate::policy::resolve_sources(&sources, local_adapter).map_err(|reject| {
         let detail = if reject == crate::policy::IdentityReject::Missing {
             lookup_detail.clone().unwrap_or_else(|| reject.detail().to_string())
         } else {
@@ -171,13 +144,6 @@ fn host_names(host: &HostName) -> [Option<String>; 3] {
     ]
 }
 
-fn same_names(left: &[Option<String>; 3], right: &[Option<String>; 3]) -> bool {
-    left.iter().flatten().any(|left| {
-        let left = left.trim();
-        !left.is_empty() && right.iter().flatten().any(|right| right.trim() == left)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,23 +151,6 @@ mod tests {
 
     fn mac(text: &str) -> DeviceId {
         DeviceId::parse(text).unwrap()
-    }
-
-    #[test]
-    fn host_name_helpers_do_not_parse_addresses_themselves() {
-        let first = [
-            Some("AA:BB:CC:DD:EE:01".to_string()),
-            Some("(AA:BB:CC:DD:EE:01)".to_string()),
-            None,
-        ];
-        let duplicate = [
-            Some("aa-bb-cc-dd-ee-01".to_string()),
-            Some("(AA:BB:CC:DD:EE:01)".to_string()),
-            None,
-        ];
-        let other = [None, Some("(DD:EE:FF:00:11:33)".to_string()), None];
-        assert!(same_names(&first, &duplicate));
-        assert!(!same_names(&first, &other));
     }
 
     #[test]

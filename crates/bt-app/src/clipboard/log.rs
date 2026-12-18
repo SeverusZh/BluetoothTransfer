@@ -75,6 +75,20 @@ impl Writer {
         }
     }
 
+    fn reopen_append(&mut self) {
+        let path = self.dir.join(LOG_FILE_NAME);
+        let existing = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        match OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(file) => {
+                self.file = Some(file);
+                self.size = existing;
+            }
+            Err(_) => {
+                self.file = None;
+            }
+        }
+    }
+
     fn append(&mut self, line: &str) {
         if self.file.is_none() {
             if fs::create_dir_all(&self.dir).is_err() {
@@ -82,8 +96,12 @@ impl Writer {
             }
             self.reopen();
         }
-        if self.size > 0 && self.size + line.len() as u64 > self.max_bytes {
-            self.rotate();
+        if self.file.is_none() {
+            return;
+        }
+        if self.size > 0 && self.size + line.len() as u64 > self.max_bytes && !self.rotate() {
+            self.reopen_append();
+            return;
         }
         let Some(file) = self.file.as_mut() else {
             return;
@@ -96,39 +114,48 @@ impl Writer {
         self.size += line.len() as u64;
     }
 
-    fn rotate(&mut self) {
+    fn rotate(&mut self) -> bool {
+        if let Some(file) = self.file.as_mut() {
+            let _ = file.flush();
+        }
         self.file = None;
         let current = self.dir.join(LOG_FILE_NAME);
+        if !current.exists() {
+            return self.create_new_current();
+        }
         let oldest = self.dir.join(format!("{LOG_FILE_NAME}.{}", LOG_GENERATIONS - 1));
-        let _ = fs::remove_file(&oldest);
+        if oldest.exists() && fs::remove_file(&oldest).is_err() {
+            return false;
+        }
         for generation in (1..LOG_GENERATIONS - 1).rev() {
             let from = self.dir.join(format!("{LOG_FILE_NAME}.{generation}"));
             let to = self.dir.join(format!("{LOG_FILE_NAME}.{}", generation + 1));
-            if from.exists() {
-                let _ = fs::rename(&from, &to);
+            if from.exists() && fs::rename(&from, &to).is_err() {
+                return false;
             }
         }
         if LOG_GENERATIONS > 1 {
             let first = self.dir.join(format!("{LOG_FILE_NAME}.1"));
-            if current.exists() {
-                let _ = fs::rename(&current, &first);
+            if current.exists() && fs::rename(&current, &first).is_err() {
+                return false;
             }
-        } else {
-            let _ = fs::remove_file(&current);
+        } else if fs::remove_file(&current).is_err() {
+            return false;
         }
-        match OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&current)
-        {
+        self.create_new_current()
+    }
+
+    fn create_new_current(&mut self) -> bool {
+        let current = self.dir.join(LOG_FILE_NAME);
+        match OpenOptions::new().create_new(true).write(true).open(&current) {
             Ok(file) => {
                 self.file = Some(file);
                 self.size = 0;
+                true
             }
             Err(_) => {
                 self.file = None;
-                self.size = 0;
+                false
             }
         }
     }
@@ -146,6 +173,9 @@ fn log_files(dir: &Path) -> Vec<PathBuf> {
 pub(crate) fn read_text(dir: &Path) -> Result<String, BtError> {
     let mut text = String::new();
     for path in log_files(dir) {
+        if path.is_dir() {
+            continue;
+        }
         match fs::read(&path) {
             Ok(bytes) => {
                 text.push_str(&String::from_utf8_lossy(&bytes));
@@ -162,7 +192,18 @@ pub(crate) fn export(dir: &Path, destination: &Path) -> Result<u64, BtError> {
     if let Some(parent) = destination.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
-    fs::write(destination, text.as_bytes())?;
+    let mut file = match OpenOptions::new().create_new(true).write(true).open(destination) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(BtError::storage("导出目标已存在，拒绝覆盖"));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if let Err(error) = file.write_all(text.as_bytes()).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = fs::remove_file(destination);
+        return Err(error.into());
+    }
     Ok(text.len() as u64)
 }
 
@@ -331,6 +372,45 @@ mod tests {
         let bytes = export(&dir, &exported).unwrap();
         assert_eq!(bytes as usize, text.len());
         assert_eq!(fs::read_to_string(&exported).unwrap(), text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_failure_preserves_existing_log_and_export_refuses_overwrite() {
+        let dir = scratch("rotate-fail");
+        let log = ClipboardLog::open_with_limit(&dir, 180);
+        log.record("listener", "transfer", "ok", 1, 1);
+        let before = fs::read_to_string(dir.join(LOG_FILE_NAME)).unwrap();
+        fs::create_dir_all(
+            dir.join(format!("{LOG_FILE_NAME}.{}", LOG_GENERATIONS - 1))
+                .join("child"),
+        )
+        .unwrap();
+        for index in 0..10 {
+            log.record("listener", "transfer", "ok", index, 1);
+        }
+        let after = fs::read_to_string(dir.join(LOG_FILE_NAME)).unwrap();
+        assert!(!after.is_empty(), "轮转失败不得截断现有日志");
+        assert!(
+            after.contains("code=1") || before.contains("code=1"),
+            "既有日志内容必须保留：before={before:?} after={after:?}"
+        );
+        assert!(
+            fs::metadata(dir.join(LOG_FILE_NAME)).unwrap().len() >= before.len() as u64,
+            "轮转失败不得缩短当前日志"
+        );
+
+        let destination = dir.join("exported.log");
+        fs::write(&destination, b"keep-me").unwrap();
+        let error = export(&dir, &destination).unwrap_err();
+        assert!(error.message().contains("拒绝覆盖"), "{}", error.message());
+        assert_eq!(fs::read(&destination).unwrap(), b"keep-me");
+
+        let target = dir.join("new-export.log");
+        let written = export(&dir, &target).unwrap();
+        assert_eq!(written as usize, read_text(&dir).unwrap().len());
+        let second = export(&dir, &target).unwrap_err();
+        assert!(second.message().contains("拒绝覆盖"), "{}", second.message());
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -2,12 +2,14 @@ use std::io::{Cursor, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use bt_core::BtErrorKind;
 use bt_transport::TransportStream;
 
 use super::super::wire::{
-    ABORT_CANCELED, ABORT_ERROR, ABORT_PROTOCOL, COMPLETE_OK, COMPLETE_REASON_NONE, MAX_PAYLOAD, REJECT_STORAGE,
+    ABORT_CANCELED, ABORT_ERROR, ABORT_PROTOCOL, CHUNK_SIZE, COMPLETE_OK, COMPLETE_REASON_NONE, MAX_PAYLOAD,
+    REJECT_STORAGE,
 };
 use super::*;
 
@@ -541,4 +543,124 @@ fn partial_frame_stalled_beyond_idle_budget_reports_timeout() {
     assert_eq!(error.kind(), BtErrorKind::Timeout);
     assert!(started.elapsed() >= crate::clipboard::wire::IDLE_TIMEOUT / 2);
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn transfer_pauses_and_aborts_when_boundary_denies_mid_data() {
+    let dir = TestDir::new("boundary-data");
+    let cache = dir.cache();
+    let st = settings(1, 1);
+    let text = Content::Text("a".repeat(CHUNK_SIZE * 3));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let boundary_calls = Arc::new(AtomicUsize::new(0));
+    let events_sink = events.clone();
+    let boundary_counter = boundary_calls.clone();
+    let boundary = move || {
+        let current = boundary_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        current == 1
+    };
+    let authorized = {
+        let calls = calls.clone();
+        move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+    };
+    let mut stream = MockStream::new(None, encode_frame(WireKind::Allow, &[]).unwrap());
+    let watcher = stream.clone();
+    let emit = move |event: ShareEvent| {
+        events_sink.lock().unwrap().push(event);
+    };
+    let active = || true;
+    let transfer = Transfer {
+        settings: &st,
+        cache: &cache,
+        active: &active,
+        emit: &emit,
+    };
+    let result = transfer.send_with_boundary(&mut stream, Some(&text), &authorized, &boundary);
+    assert_eq!(result.unwrap_err().kind(), BtErrorKind::Canceled);
+    let kinds: Vec<WireKind> = parse_frames(&watcher.written())
+        .into_iter()
+        .map(|frame| frame.kind)
+        .collect();
+    assert!(kinds.contains(&WireKind::Offer));
+    assert!(kinds.contains(&WireKind::Abort), "{kinds:?}");
+    assert_eq!(
+        kinds.iter().filter(|kind| **kind == WireKind::Data).count(),
+        1,
+        "边界拒绝后不得继续发送剩余数据块"
+    );
+    assert!(!kinds.contains(&WireKind::End));
+    assert!(calls.load(Ordering::SeqCst) >= 2);
+}
+
+#[test]
+fn stream_read_enforces_idle_budget_without_blocking_for_read_timeout() {
+    use crate::clipboard::wire::read_frame_stream;
+    use bt_transport::{TransportResult, TransportStream};
+    use std::io::{Read, Write};
+
+    struct TimedStall {
+        prefix: Vec<u8>,
+        read_timeout: Duration,
+        max_requested: Arc<Mutex<Duration>>,
+    }
+    impl Read for TimedStall {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if !self.prefix.is_empty() {
+                let count = buffer.len().min(self.prefix.len());
+                buffer[..count].copy_from_slice(&self.prefix[..count]);
+                self.prefix.drain(..count);
+                return Ok(count);
+            }
+            let wait = self.read_timeout.min(Duration::from_millis(25));
+            std::thread::sleep(wait);
+            Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "模拟停顿"))
+        }
+    }
+    impl Write for TimedStall {
+        fn write(&mut self, _buffer: &[u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl TransportStream for TimedStall {
+        fn set_timeouts(&mut self, read: Option<Duration>, _: Option<Duration>) -> TransportResult<()> {
+            let timeout = read.unwrap_or(Duration::ZERO);
+            self.read_timeout = timeout;
+            let mut max = self.max_requested.lock().unwrap();
+            if timeout > *max {
+                *max = timeout;
+            }
+            Ok(())
+        }
+        fn peer(&self) -> Option<bt_core::DeviceId> {
+            None
+        }
+        fn close_stream(&mut self) -> TransportResult<()> {
+            Ok(())
+        }
+    }
+    let max_requested = Arc::new(Mutex::new(Duration::ZERO));
+    let mut stream = TimedStall {
+        prefix: vec![7, 0, 0],
+        read_timeout: Duration::from_secs(20),
+        max_requested: max_requested.clone(),
+    };
+    let started = std::time::Instant::now();
+    let error = read_frame_stream(&mut stream, &|| true).unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Timeout);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "空闲预算不得被 20s 读超时放大：{elapsed:?}"
+    );
+    assert!(
+        *max_requested.lock().unwrap() <= crate::clipboard::wire::IDLE_TIMEOUT,
+        "每次读超时应收紧到剩余空闲预算"
+    );
 }

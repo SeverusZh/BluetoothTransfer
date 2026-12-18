@@ -86,7 +86,6 @@ impl AppPaths {
             self.receive_dir.as_path(),
             self.journal_dir.as_path(),
             self.pending_dir.as_path(),
-            self.clipboard_log_dir.as_path(),
         ] {
             std::fs::create_dir_all(dir)?;
         }
@@ -169,6 +168,23 @@ mod tests {
     }
 
     #[test]
+    fn blocked_clipboard_log_path_does_not_break_regular_directories() {
+        let root = std::env::temp_dir().join(format!("bt-app-paths-blocked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = AppPaths::under(&root);
+        std::fs::create_dir_all(paths.clipboard_log_dir.parent().unwrap()).unwrap();
+        std::fs::write(&paths.clipboard_log_dir, b"not a directory").unwrap();
+        paths.create_dirs().unwrap();
+        assert!(paths.data_dir.is_dir());
+        assert!(paths.log_dir.is_dir());
+        assert!(paths.receive_dir.is_dir());
+        assert!(paths.journal_dir.is_dir());
+        assert!(paths.pending_dir.is_dir());
+        assert!(paths.clipboard_log_dir.is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn create_dirs_materializes_directories() {
         let root = std::env::temp_dir().join(format!("bt-app-paths-create-{}", std::process::id()));
         let paths = AppPaths::under(&root);
@@ -178,7 +194,10 @@ mod tests {
         assert!(paths.receive_dir.is_dir());
         assert!(paths.journal_dir.is_dir());
         assert!(paths.pending_dir.is_dir());
-        assert!(paths.clipboard_log_dir.is_dir());
+        assert!(
+            !paths.clipboard_log_dir.exists(),
+            "剪贴板独立日志目录按需创建，不得影响普通启动"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

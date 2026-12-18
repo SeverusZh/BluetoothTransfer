@@ -219,31 +219,38 @@ impl WinRtTransport {
     fn rfcomm_services_raw(
         bluetooth: &BluetoothDevice,
         service_id: &RfcommServiceId,
+        clipboard: bool,
     ) -> Result<RfcommDeviceServicesResult, SdpLookupError> {
         // 远端服务可能在配对后才启动；SDP 缓存会漏掉新服务，服务发现必须实时查询。
         let operation = bluetooth
             .GetRfcommServicesForIdWithCacheModeAsync(service_id, BluetoothCacheMode::Uncached)
             .map_err(|error| SdpLookupError::winrt("服务发现", "GetRfcommServicesForIdWithCacheModeAsync", error))?;
-        let cancel = operation.clone();
-        let deadline = Instant::now() + SDP_TIMEOUT;
-        let result = match clipboard::await_winrt(
-            operation.into_future(),
-            || {
-                let _ = cancel.Cancel();
-            },
-            deadline,
-        )
-        .map_err(|_| SdpLookupError::Timeout)?
-        {
-            Some(Ok(result)) => result,
-            Some(Err(error)) => {
-                return Err(SdpLookupError::winrt(
-                    "服务发现",
-                    "GetRfcommServicesForIdWithCacheModeAsync",
-                    error,
-                ))
+        let result = if clipboard {
+            let cancel = operation.clone();
+            let deadline = Instant::now() + SDP_TIMEOUT;
+            match clipboard::await_winrt(
+                operation.into_future(),
+                || {
+                    let _ = cancel.Cancel();
+                },
+                deadline,
+            )
+            .map_err(|_| SdpLookupError::Timeout)?
+            {
+                Some(Ok(result)) => result,
+                Some(Err(error)) => {
+                    return Err(SdpLookupError::winrt(
+                        "服务发现",
+                        "GetRfcommServicesForIdWithCacheModeAsync",
+                        error,
+                    ))
+                }
+                None => return Err(SdpLookupError::Timeout),
             }
-            None => return Err(SdpLookupError::Timeout),
+        } else {
+            operation
+                .join()
+                .map_err(|error| SdpLookupError::winrt("服务发现", "GetRfcommServicesForIdWithCacheModeAsync", error))?
         };
         let status = result
             .Error()
@@ -260,7 +267,7 @@ impl WinRtTransport {
         service_id: &RfcommServiceId,
         clipboard: bool,
     ) -> Result<RfcommDeviceServicesResult, BtError> {
-        Self::rfcomm_services_raw(bluetooth, service_id).map_err(|error| error.into_bt_error(clipboard))
+        Self::rfcomm_services_raw(bluetooth, service_id, clipboard).map_err(|error| error.into_bt_error(clipboard))
     }
 
     fn paired_device_ids(deadline: Instant) -> Result<HashSet<DeviceId>, BtError> {
@@ -277,15 +284,15 @@ impl WinRtTransport {
         let size = found.Size().map_err(pairing_error)?;
         let mut ids = HashSet::new();
         for index in 0..size {
-            let Ok(info) = found.GetAt(index) else {
-                continue;
-            };
-            let Ok(id) = info.Id() else {
-                continue;
-            };
-            if let Some(device) = parse_mac_from_id(&id.to_string()) {
-                ids.insert(device);
-            }
+            let info = found.GetAt(index).map_err(pairing_error)?;
+            let id = info.Id().map_err(pairing_error)?;
+            let device = parse_mac_from_id(&id.to_string()).ok_or_else(|| {
+                BtError::new(
+                    BtErrorKind::Permission,
+                    "WinRT 连接失败：系统配对状态（设备编号无法解析）",
+                )
+            })?;
+            ids.insert(device);
         }
         Ok(ids)
     }
@@ -296,7 +303,7 @@ impl Discovery for WinRtTransport {
         self.stop_watcher();
         let devices = self.devices.clone();
         let cancel = Arc::new(AtomicBool::new(false));
-        let paired = Arc::new(Self::paired_device_ids(Instant::now() + INCOMING_QUERY_TIMEOUT).unwrap_or_default());
+        let paired = Arc::new(Self::paired_device_ids(Instant::now() + INCOMING_QUERY_TIMEOUT)?);
         let selector = BluetoothDevice::GetDeviceSelector().map_err(winrt_error)?;
         let watcher = DeviceInformation::CreateWatcherAqsFilter(&selector).map_err(winrt_error)?;
         let added_store = devices.clone();

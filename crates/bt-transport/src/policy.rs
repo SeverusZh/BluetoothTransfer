@@ -26,8 +26,16 @@ impl IdentityReject {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HostView<'a> {
+    pub(crate) bluetooth: bool,
+    pub(crate) names: [Option<&'a str>; 3],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct IdentitySource<'a> {
+    pub(crate) system: Option<DeviceId>,
     pub(crate) bluetooth: bool,
     pub(crate) names: [Option<&'a str>; 3],
 }
@@ -82,7 +90,7 @@ fn split_leading_mac(text: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn parse_classic_composite_id(text: &str, local_adapter: DeviceId) -> Result<Option<DeviceId>, IdentityReject> {
+fn parse_classic_composite_id(text: &str, local_adapter: Option<DeviceId>) -> Result<Option<DeviceId>, IdentityReject> {
     let trimmed = text.trim();
     if trimmed.starts_with("BluetoothLE#BluetoothLE") {
         return Err(IdentityReject::UnknownFormat);
@@ -92,7 +100,10 @@ fn parse_classic_composite_id(text: &str, local_adapter: DeviceId) -> Result<Opt
     };
     let (local_text, rest) = split_leading_mac(rest).ok_or(IdentityReject::UnknownFormat)?;
     let local = parse_strict_mac(local_text).ok_or(IdentityReject::UnknownFormat)?;
-    if local != local_adapter {
+    let Some(adapter) = local_adapter else {
+        return Err(IdentityReject::LocalAddress);
+    };
+    if local != adapter {
         return Err(IdentityReject::LocalAddress);
     }
     let rest = rest.strip_prefix('-').ok_or(IdentityReject::UnknownFormat)?;
@@ -101,7 +112,7 @@ fn parse_classic_composite_id(text: &str, local_adapter: DeviceId) -> Result<Opt
         return Err(IdentityReject::UnknownFormat);
     }
     let remote = parse_strict_mac(remote_text).ok_or(IdentityReject::UnknownFormat)?;
-    if remote == local || remote == local_adapter {
+    if remote == local || local_adapter.is_some_and(|adapter| remote == adapter) {
         return Err(IdentityReject::LocalAddress);
     }
     Ok(Some(remote))
@@ -139,24 +150,34 @@ fn check_remote(candidate: DeviceId, local: Option<DeviceId>) -> Result<DeviceId
     Ok(candidate)
 }
 
-/// 优先采用套接字系统地址；仅 Bluetooth 类型主机名接受严格整串地址，经典复合 ID 校验本机段后兜底。
-pub(crate) fn resolve_identity(
-    system: &[DeviceId],
-    hosts: &[HostView<'_>],
+/// 保留全部身份来源并分别校验；系统地址优先，严格整串地址仅信任明确 Bluetooth 类型，经典复合 ID 校验本机段后兜底。
+pub(crate) fn resolve_sources(
+    sources: &[IdentitySource<'_>],
     local_adapter: Option<DeviceId>,
 ) -> Result<DeviceId, IdentityReject> {
     let mut peer = None;
-    for candidate in system {
-        let candidate = check_remote(*candidate, local_adapter)?;
-        merge_candidate(&mut peer, candidate, IdentityReject::SystemConflict)?;
-    }
-    for host in hosts {
-        for name in host.names.iter().flatten() {
+    let mut untrusted = None;
+    for source in sources {
+        if let Some(candidate) = source.system {
+            let candidate = check_remote(candidate, local_adapter)?;
+            merge_candidate(&mut peer, candidate, IdentityReject::SystemConflict)?;
+        }
+        for name in source.names.iter().flatten() {
             let name = name.trim();
             if name.is_empty() {
                 continue;
             }
-            if host.bluetooth {
+            if name.starts_with("BluetoothLE#BluetoothLE") {
+                return Err(IdentityReject::UnknownFormat);
+            }
+            if name.starts_with("Bluetooth#Bluetooth") {
+                if let Some(candidate) = parse_classic_composite_id(name, local_adapter)? {
+                    let candidate = check_remote(candidate, local_adapter)?;
+                    merge_candidate(&mut peer, candidate, IdentityReject::HostConflict)?;
+                }
+                continue;
+            }
+            if source.bluetooth {
                 if let Some(candidate) = parse_whole_mac(name) {
                     let candidate = check_remote(candidate, local_adapter)?;
                     merge_candidate(&mut peer, candidate, IdentityReject::HostConflict)?;
@@ -165,17 +186,46 @@ pub(crate) fn resolve_identity(
                 if looks_like_address(name) {
                     return Err(IdentityReject::UnknownFormat);
                 }
-            }
-            if name.starts_with("Bluetooth#Bluetooth") || name.starts_with("BluetoothLE#BluetoothLE") {
-                let local = local_adapter.ok_or(IdentityReject::LocalAddress)?;
-                if let Some(candidate) = parse_classic_composite_id(name, local)? {
-                    let candidate = check_remote(candidate, local_adapter)?;
-                    merge_candidate(&mut peer, candidate, IdentityReject::HostConflict)?;
+            } else if let Some(candidate) = parse_whole_mac(name) {
+                let candidate = check_remote(candidate, local_adapter)?;
+                match untrusted {
+                    Some(existing) if existing != candidate => return Err(IdentityReject::HostConflict),
+                    _ => untrusted = Some(candidate),
                 }
             }
         }
     }
+    if let (Some(confirmed), Some(untrusted)) = (peer, untrusted) {
+        if confirmed != untrusted {
+            return Err(IdentityReject::HostConflict);
+        }
+    }
     peer.ok_or(IdentityReject::Missing)
+}
+
+/// 兼容按系统地址与主机名两组来源的调用；内部逐来源独立校验。
+#[allow(dead_code)]
+pub(crate) fn resolve_identity(
+    system: &[DeviceId],
+    hosts: &[HostView<'_>],
+    local_adapter: Option<DeviceId>,
+) -> Result<DeviceId, IdentityReject> {
+    let mut sources = Vec::with_capacity(system.len() + hosts.len());
+    for candidate in system {
+        sources.push(IdentitySource {
+            system: Some(*candidate),
+            bluetooth: false,
+            names: [None, None, None],
+        });
+    }
+    for host in hosts {
+        sources.push(IdentitySource {
+            system: None,
+            bluetooth: host.bluetooth,
+            names: host.names,
+        });
+    }
+    resolve_sources(&sources, local_adapter)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,11 +276,19 @@ mod tests {
         let remote = mac("DD:EE:FF:00:11:33");
         let resolved = resolve_identity(
             &[remote],
-            &[host(false, [Some("unrelated name"), Some("AA:BB:CC:DD:EE:99"), None])],
+            &[host(false, [Some("unrelated name"), None, None])],
             Some(local),
         )
         .unwrap();
         assert_eq!(resolved, remote);
+
+        let suspicious = resolve_identity(
+            &[remote],
+            &[host(false, [Some("unrelated name"), Some("AA:BB:CC:DD:EE:99"), None])],
+            Some(local),
+        )
+        .unwrap_err();
+        assert_eq!(suspicious, IdentityReject::HostConflict);
 
         let conflict = resolve_identity(&[remote, mac("11:22:33:44:55:66")], &[], Some(local)).unwrap_err();
         assert_eq!(conflict, IdentityReject::SystemConflict);
@@ -308,7 +366,167 @@ mod tests {
         );
         assert_eq!(
             resolve_identity(&[], &[host(false, [Some(classic), None, None])], None).unwrap_err(),
+            IdentityReject::LocalAddress,
+            "无法取得本机适配器时经典复合 ID 无法校验本机段，必须拒绝"
+        );
+        assert_eq!(
+            resolve_identity(&[], &[host(true, [Some(classic), None, None])], Some(local)).unwrap(),
+            remote,
+            "Bluetooth 类型主机名携带经典复合 ID 时不得提前按未知格式拒绝"
+        );
+        let malformed = "Bluetooth#BluetoothAA:BB:CC:00:11:22-";
+        assert_eq!(
+            resolve_identity(&[], &[host(true, [Some(malformed), None, None])], Some(local)).unwrap_err(),
+            IdentityReject::UnknownFormat
+        );
+    }
+
+    #[test]
+    fn overlapping_sources_are_validated_independently() {
+        let local = mac("AA:BB:CC:00:11:22");
+        let first = mac("DD:EE:FF:00:11:33");
+        let second = mac("11:22:33:44:55:66");
+        let overlap = "DD:EE:FF:00:11:33";
+        let conflict = resolve_sources(
+            &[
+                IdentitySource {
+                    system: Some(first),
+                    bluetooth: true,
+                    names: [Some(overlap), None, None],
+                },
+                IdentitySource {
+                    system: Some(second),
+                    bluetooth: true,
+                    names: [Some(overlap), None, None],
+                },
+            ],
+            Some(local),
+        )
+        .unwrap_err();
+        assert_eq!(conflict, IdentityReject::SystemConflict);
+
+        let source_conflict = resolve_sources(
+            &[
+                IdentitySource {
+                    system: Some(first),
+                    bluetooth: true,
+                    names: [Some(overlap), None, None],
+                },
+                IdentitySource {
+                    system: None,
+                    bluetooth: true,
+                    names: [Some(overlap), Some("11:22:33:44:55:66"), None],
+                },
+            ],
+            Some(local),
+        )
+        .unwrap_err();
+        assert_eq!(source_conflict, IdentityReject::HostConflict);
+
+        let consistent = resolve_sources(
+            &[
+                IdentitySource {
+                    system: Some(first),
+                    bluetooth: true,
+                    names: [Some(overlap), None, None],
+                },
+                IdentitySource {
+                    system: Some(first),
+                    bluetooth: false,
+                    names: [Some("DD-EE-FF-00-11-33"), None, None],
+                },
+            ],
+            Some(local),
+        )
+        .unwrap();
+        assert_eq!(consistent, first);
+
+        let suspicious_untrusted = resolve_sources(
+            &[
+                IdentitySource {
+                    system: Some(first),
+                    bluetooth: false,
+                    names: [None, None, None],
+                },
+                IdentitySource {
+                    system: None,
+                    bluetooth: false,
+                    names: [Some("11:22:33:44:55:66"), None, None],
+                },
+            ],
+            Some(local),
+        )
+        .unwrap_err();
+        assert_eq!(suspicious_untrusted, IdentityReject::HostConflict);
+    }
+
+    #[test]
+    fn composite_id_forgery_and_boundaries_are_rejected() {
+        let local = mac("AA:BB:CC:00:11:22");
+        let remote = mac("DD:EE:FF:00:11:33");
+        assert_eq!(
+            resolve_identity(
+                &[],
+                &[host(
+                    false,
+                    [
+                        Some("Bluetooth#BluetoothAA:BB:CC:00:11:22-DD:EE:FF:00:11:33"),
+                        None,
+                        None,
+                    ]
+                )],
+                Some(local)
+            )
+            .unwrap(),
+            remote
+        );
+        assert_eq!(
+            resolve_identity(
+                &[],
+                &[host(
+                    false,
+                    [
+                        Some("Bluetooth#BluetoothAA:BB:CC:00:11:22-DD:EE:FF:00:11:33x"),
+                        None,
+                        None,
+                    ]
+                )],
+                Some(local)
+            )
+            .unwrap_err(),
+            IdentityReject::UnknownFormat
+        );
+        assert_eq!(
+            resolve_identity(
+                &[],
+                &[host(
+                    false,
+                    [
+                        Some("Bluetooth#BluetoothDD:EE:FF:00:11:33-AA:BB:CC:00:11:22"),
+                        None,
+                        None,
+                    ]
+                )],
+                Some(local)
+            )
+            .unwrap_err(),
             IdentityReject::LocalAddress
+        );
+        assert_eq!(
+            resolve_identity(
+                &[],
+                &[host(
+                    false,
+                    [
+                        Some("Bluetooth#BluetoothAA:BB:CC:00:11:22-00:00:00:00:00:00"),
+                        None,
+                        None,
+                    ]
+                )],
+                Some(local)
+            )
+            .unwrap_err(),
+            IdentityReject::UnknownFormat
         );
     }
 

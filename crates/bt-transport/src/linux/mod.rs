@@ -605,7 +605,7 @@ impl RfcommConnector for BlueZTransport {
         } else {
             (options.protection, None)
         };
-        let channel = query_rfcomm_channel(device, uuid, local_adapter)?
+        let channel = query_rfcomm_channel(device, uuid, local_adapter, self.role.is_clipboard())?
             .ok_or_else(|| BtError::not_found(format!("设备 {device} 未声明服务 {uuid}")))?;
         let stream = rfcomm_connect_with(self.role, local_adapter, device, channel, protection, options.timeout)?;
         Ok(Box::new(stream))
@@ -617,7 +617,7 @@ impl RfcommConnector for BlueZTransport {
         } else {
             None
         };
-        query_rfcomm_channel(device, uuid, local_adapter)
+        query_rfcomm_channel(device, uuid, local_adapter, self.role.is_clipboard())
     }
 }
 
@@ -981,7 +981,12 @@ fn bind_l2cap_local(fd: std::os::fd::RawFd, local: &DeviceId) -> Result<(), BtEr
     }
 }
 
-fn query_rfcomm_channel(device: &DeviceId, uuid: &str, local_adapter: Option<DeviceId>) -> Result<Option<u8>, BtError> {
+fn query_rfcomm_channel(
+    device: &DeviceId,
+    uuid: &str,
+    local_adapter: Option<DeviceId>,
+    clipboard: bool,
+) -> Result<Option<u8>, BtError> {
     // 安全性：socket 系统调用无指针参数，返回值在下方检查。
     let fd = unsafe {
         libc::socket(
@@ -1006,27 +1011,53 @@ fn query_rfcomm_channel(device: &DeviceId, uuid: &str, local_adapter: Option<Dev
         l2_cid: 0,
         l2_bdaddr_type: 0,
     };
-    connect_fd_with_timeout(
-        fd,
-        &address as *const SockaddrL2 as *const libc::sockaddr,
-        std::mem::size_of::<SockaddrL2>() as libc::socklen_t,
-        SDP_TIMEOUT,
-        "SDP 连接",
-    )
-    .map_err(|error| {
-        if error.kind() == std::io::ErrorKind::TimedOut {
-            BtError::timeout("SDP 连接超时")
-        } else {
-            io_fixed_error("连接 SDP 服务失败", &error)
+    let deadline = clipboard.then(|| Instant::now() + SDP_TIMEOUT);
+    if let Some(until) = deadline {
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(BtError::timeout("SDP 连接超时"));
         }
-    })?;
+        connect_fd_with_timeout(
+            fd,
+            &address as *const SockaddrL2 as *const libc::sockaddr,
+            std::mem::size_of::<SockaddrL2>() as libc::socklen_t,
+            remaining,
+            "SDP 连接",
+        )
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::TimedOut {
+                BtError::timeout("SDP 连接超时")
+            } else {
+                io_fixed_error("连接 SDP 服务失败", &error)
+            }
+        })?;
+    } else {
+        // 标准服务保持原有阻塞连接语义，避免全局 SDP 限时影响普通传输。
+        let result = unsafe {
+            libc::connect(
+                fd,
+                &address as *const SockaddrL2 as *const libc::sockaddr,
+                std::mem::size_of::<SockaddrL2>() as libc::socklen_t,
+            )
+        };
+        if result != 0 {
+            return Err(io_fixed_error("连接 SDP 服务失败", &std::io::Error::last_os_error()));
+        }
+    }
     let mut file = File::from(owned);
-    let deadline = Instant::now() + SDP_TIMEOUT;
     let transaction = transaction_id();
     let request = sdp::service_search_attribute_request(uuid, transaction)?;
-    apply_sdp_deadline(file.as_raw_fd(), deadline)?;
-    file.write_all(&request)
-        .map_err(|error| sdp_transport_error("发送 SDP 请求失败", &error))?;
+    if let Some(until) = deadline {
+        apply_sdp_deadline(file.as_raw_fd(), until)?;
+    } else {
+        set_fd_timeouts(file.as_raw_fd(), Some(SDP_TIMEOUT), Some(SDP_TIMEOUT))?;
+    }
+    match deadline {
+        Some(_) => file
+            .write_all(&request)
+            .map_err(|error| sdp_transport_error("发送 SDP 请求失败", &error))?,
+        None => file.write_all(&request)?,
+    }
     let mut response = vec![0u8; 4096];
     let mut filled = 0usize;
     loop {
@@ -1037,10 +1068,17 @@ fn query_rfcomm_channel(device: &DeviceId, uuid: &str, local_adapter: Option<Dev
             let next = (response.len() * 2).min(MAX_SDP_RESPONSE);
             response.resize(next, 0);
         }
-        apply_sdp_deadline(file.as_raw_fd(), deadline)?;
+        if let Some(until) = deadline {
+            apply_sdp_deadline(file.as_raw_fd(), until)?;
+        }
         let read = match file.read(&mut response[filled..]) {
             Ok(read) => read,
-            Err(error) => return Err(sdp_transport_error("读取 SDP 响应失败", &error)),
+            Err(error) => {
+                if deadline.is_some() {
+                    return Err(sdp_transport_error("读取 SDP 响应失败", &error));
+                }
+                return Err(error.into());
+            }
         };
         if read == 0 {
             break;

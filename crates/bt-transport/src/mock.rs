@@ -148,24 +148,54 @@ impl TransportStream for MockStream {
 
 /// 连接闸门：测试可在连接建立前暂停，验证取消与暂停状态迁移。
 #[derive(Debug, Default)]
+struct GateState {
+    open: bool,
+    entered: bool,
+}
+
+#[derive(Debug, Default)]
 pub struct ConnectGate {
-    open: Mutex<bool>,
+    state: Mutex<GateState>,
     changed: Condvar,
 }
 
 impl ConnectGate {
     pub fn release(&self) {
-        if let Ok(mut open) = self.open.lock() {
-            *open = true;
+        if let Ok(mut state) = self.state.lock() {
+            state.open = true;
         }
         self.changed.notify_all();
     }
 
+    pub fn entered(&self) -> bool {
+        self.state.lock().map(|state| state.entered).unwrap_or(false)
+    }
+
+    pub fn wait_entered(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        while !state.entered {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            match self.changed.wait_timeout(state, deadline - now) {
+                Ok((guard, _)) => state = guard,
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
     fn wait(&self) {
-        if let Ok(mut open) = self.open.lock() {
-            while !*open {
-                match self.changed.wait(open) {
-                    Ok(guard) => open = guard,
+        if let Ok(mut state) = self.state.lock() {
+            state.entered = true;
+            self.changed.notify_all();
+            while !state.open {
+                match self.changed.wait(state) {
+                    Ok(guard) => state = guard,
                     Err(_) => return,
                 }
             }
@@ -205,6 +235,7 @@ pub struct MockTransport {
     last_pair_answer: Mutex<Option<PairAnswer>>,
     service_result: Mutex<ServiceResult>,
     gate: Mutex<Option<Arc<ConnectGate>>>,
+    query_gate: Mutex<Option<Arc<ConnectGate>>>,
     stall: AtomicBool,
     local_address: Mutex<Option<DeviceId>>,
     paired_result: Mutex<Option<Result<bool, BtError>>>,
@@ -231,6 +262,7 @@ impl Default for MockTransport {
             last_pair_answer: Mutex::new(None),
             service_result: Mutex::new(ServiceResult::Available(3)),
             gate: Mutex::new(None),
+            query_gate: Mutex::new(None),
             stall: AtomicBool::new(false),
             local_address: Mutex::new(None),
             paired_result: Mutex::new(None),
@@ -331,6 +363,24 @@ impl MockTransport {
             *slot = Some(gate.clone());
         }
         gate
+    }
+
+    pub fn gate_next_paired_query(&self) -> Arc<ConnectGate> {
+        let gate = Arc::new(ConnectGate::default());
+        if let Ok(mut slot) = self.query_gate.lock() {
+            *slot = Some(gate.clone());
+        }
+        gate
+    }
+
+    fn wait_query_gate(&self) {
+        let gate = self.query_gate.lock().ok().and_then(|slot| slot.clone());
+        if let Some(gate) = gate {
+            gate.wait();
+            if let Ok(mut slot) = self.query_gate.lock() {
+                *slot = None;
+            }
+        }
     }
 
     fn wait_gate(&self) {
@@ -440,6 +490,7 @@ impl Discovery for MockTransport {
 
     fn query_paired(&self, device: &DeviceId) -> TransportResult<bool> {
         self.paired_queries.fetch_add(1, Ordering::SeqCst);
+        self.wait_query_gate();
         if let Some(result) = self.paired_result.lock().ok().and_then(|current| current.clone()) {
             return result;
         }
