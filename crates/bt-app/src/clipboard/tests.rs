@@ -11,6 +11,7 @@ use bt_transport::{
     AcceptHandler, DiscoveredDevice, Discovery, Pairing, PromptHandler, RfcommConnector, RfcommService, TransportResult,
 };
 
+use super::session::{ActorBudget, PairState};
 use super::*;
 
 const A: DeviceId = DeviceId::from_bytes([1; 6]);
@@ -201,7 +202,6 @@ fn endpoint(peer: DeviceId, board: Arc<dyn Clipboard>, root: &Scratch) -> (Worke
         },
         peer,
         cache: root.0.join(peer.to_hex()),
-        clipboard: board,
         events,
         active: active.clone(),
         stop,
@@ -209,7 +209,7 @@ fn endpoint(peer: DeviceId, board: Arc<dyn Clipboard>, root: &Scratch) -> (Worke
         logger: None,
         log_dir: root.0.join("clipboard-logs"),
         factory: Arc::new(|| Err(BtError::unsupported("测试未配置传输工厂"))),
-        actor: std::sync::OnceLock::new(),
+        actors: ClipboardActorPool::new(board, Arc::new(ActorBudget::new())),
     };
     (
         worker,
@@ -3400,4 +3400,359 @@ fn stuck_generation_releases_lease_after_actor_timeout_and_next_starts() {
     while new_radio.is_listening() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+struct PoolProbeBoard {
+    value: Mutex<Option<Content>>,
+    serial: AtomicU64,
+    gates: Mutex<Vec<Arc<bt_transport::mock::ConnectGate>>>,
+    capability_calls: AtomicUsize,
+    read_calls: AtomicUsize,
+    writes: AtomicUsize,
+}
+
+impl PoolProbeBoard {
+    fn new(value: Option<Content>) -> Self {
+        Self {
+            value: Mutex::new(value),
+            serial: AtomicU64::new(0),
+            gates: Mutex::new(Vec::new()),
+            capability_calls: AtomicUsize::new(0),
+            read_calls: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+        }
+    }
+
+    fn external_copy(&self, content: Content) {
+        *self.value.lock().unwrap() = Some(content);
+        self.serial.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn push_gate(&self) -> Arc<bt_transport::mock::ConnectGate> {
+        let gate = Arc::new(bt_transport::mock::ConnectGate::default());
+        self.gates.lock().unwrap().push(gate.clone());
+        gate
+    }
+}
+
+impl Clipboard for PoolProbeBoard {
+    fn capability(&self) -> Result<(), BtError> {
+        self.capability_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn revision(&self) -> Option<u64> {
+        Some(self.serial.load(Ordering::SeqCst))
+    }
+
+    fn read(&self) -> Result<Option<Content>, BtError> {
+        self.read_calls.fetch_add(1, Ordering::SeqCst);
+        let gate = {
+            let mut gates = self.gates.lock().unwrap();
+            if gates.is_empty() {
+                None
+            } else {
+                Some(gates.remove(0))
+            }
+        };
+        if let Some(gate) = gate {
+            gate.wait();
+        }
+        Ok(self.value.lock().unwrap().clone())
+    }
+
+    fn write(&self, content: Content) -> Result<(), BtError> {
+        *self.value.lock().unwrap() = Some(content);
+        self.serial.fetch_add(1, Ordering::SeqCst);
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn prepare_write(&self, content: Content) -> Result<Box<dyn bt_api::clipboard::PreparedWrite + '_>, BtError> {
+        Ok(bt_api::clipboard::legacy_prepared(self, content))
+    }
+}
+
+#[test]
+fn faulted_actor_is_replaced_and_restores_baseline_read_write() {
+    let root = Scratch::new();
+    let board = Arc::new(PoolProbeBoard::new(Some(Content::Text("初始".into()))));
+    let (worker, share) = endpoint(A, board.clone(), &root);
+    worker.clipboard_actor_reset().unwrap();
+    assert_eq!(worker.actors.detached(), 0);
+
+    let gate = board.push_gate();
+    board.external_copy(Content::Text("瞬时".into()));
+    let error = worker.clipboard_actor_next().unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Timeout);
+    assert!(gate.wait_entered(Duration::from_secs(1)), "旧 actor 应阻塞在读取");
+    assert_eq!(worker.actors.detached(), 1, "超时旧 actor 应被摘除并计入 detached");
+
+    let current = worker.current_clipboard().unwrap();
+    assert_eq!(current, Some(Content::Text("瞬时".into())));
+    assert_eq!(worker.actors.detached(), 1, "旧线程未退出时计数保持有界");
+
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        None,
+        "重建后的新 actor 必须先建立新基线，不得重放旧内容"
+    );
+    assert_eq!(worker.clipboard_actor_next().unwrap(), None);
+    board.external_copy(Content::Text("新内容".into()));
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("新内容".into())),
+        "重连当前代际后必须恢复读取"
+    );
+
+    let radio = transport(A);
+    let active = Arc::new(AtomicBool::new(true));
+    let mut apply_result = None;
+    std::thread::scope(|scope| {
+        let monitor = session::PairMonitor::spawn(scope, &radio, A, active.clone(), None, Arc::new(Mutex::new(None)));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while monitor.current() != PairState::Paired && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let auth = session::SessionAuth::new(active.clone(), monitor.clone());
+        apply_result = Some(worker.clipboard_actor_apply(Content::Text("回写".into()), auth, "listener"));
+        monitor.stop();
+        active.store(false, Ordering::Release);
+    });
+    assert!(apply_result.expect("应执行写回").is_ok(), "重建后的 actor 必须恢复写入");
+    assert_eq!(board.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(board.value.lock().unwrap().clone(), Some(Content::Text("回写".into())));
+
+    gate.release();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while worker.actors.detached() > 0 {
+        assert!(Instant::now() < deadline, "旧 actor 退出后必须归还 detached 计数");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(worker.actors.detached(), 0);
+    drop(share);
+    drop(worker);
+}
+
+#[test]
+fn persistent_actor_hangs_are_bounded_and_recover_after_release() {
+    let root = Scratch::new();
+    let board = Arc::new(PoolProbeBoard::new(Some(Content::Text("旧".into()))));
+    let (worker, share) = endpoint(A, board.clone(), &root);
+    worker.clipboard_actor_reset().unwrap();
+    assert_eq!(board.capability_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(worker.actors.detached(), 0);
+
+    let gate1 = board.push_gate();
+    board.external_copy(Content::Text("一".into()));
+    let started = Instant::now();
+    let error = worker.clipboard_actor_next().unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Timeout);
+    assert!(
+        started.elapsed() >= session::ACTOR_NEXT_TIMEOUT && started.elapsed() < Duration::from_secs(2),
+        "第一次读取超时必须有界：{:?}",
+        started.elapsed()
+    );
+    assert!(gate1.wait_entered(Duration::from_secs(1)));
+    assert_eq!(worker.actors.detached(), 1);
+    assert_eq!(board.read_calls.load(Ordering::SeqCst), 1);
+
+    worker.clipboard_actor_reset().unwrap();
+    assert_eq!(board.capability_calls.load(Ordering::SeqCst), 2, "应重建第二个 actor");
+    assert_eq!(worker.actors.detached(), 1);
+
+    let gate2 = board.push_gate();
+    board.external_copy(Content::Text("二".into()));
+    let started = Instant::now();
+    let error = worker.clipboard_actor_next().unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Timeout);
+    assert!(
+        started.elapsed() >= session::ACTOR_NEXT_TIMEOUT && started.elapsed() < Duration::from_secs(2),
+        "第二次读取超时必须有界：{:?}",
+        started.elapsed()
+    );
+    assert!(gate2.wait_entered(Duration::from_secs(1)));
+    assert_eq!(worker.actors.detached(), session::MAX_DETACHED_ACTORS);
+    assert_eq!(board.read_calls.load(Ordering::SeqCst), 2);
+
+    let capabilities_before = board.capability_calls.load(Ordering::SeqCst);
+    let reads_before = board.read_calls.load(Ordering::SeqCst);
+    board.external_copy(Content::Text("三".into()));
+    let started = Instant::now();
+    let error = worker.clipboard_actor_next().unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Timeout);
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "达到 detached 上限必须立即 fail-closed：{:?}",
+        started.elapsed()
+    );
+    assert_eq!(worker.actors.detached(), session::MAX_DETACHED_ACTORS);
+    assert_eq!(
+        board.capability_calls.load(Ordering::SeqCst),
+        capabilities_before,
+        "达到 detached 上限不得派生新的 actor 线程"
+    );
+    assert_eq!(board.read_calls.load(Ordering::SeqCst), reads_before);
+
+    gate1.release();
+    gate2.release();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while worker.actors.detached() > 0 {
+        assert!(Instant::now() < deadline, "挂起线程释放后必须归还 detached 计数");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(worker.actors.detached(), 0);
+
+    worker.clipboard_actor_reset().unwrap();
+    assert_eq!(
+        board.capability_calls.load(Ordering::SeqCst),
+        3,
+        "释放后应能自动重建恢复"
+    );
+    assert_eq!(worker.clipboard_actor_next().unwrap(), None);
+    board.external_copy(Content::Text("四".into()));
+    assert_eq!(worker.clipboard_actor_next().unwrap(), Some(Content::Text("四".into())));
+    assert_eq!(worker.actors.detached(), 0);
+    drop(share);
+    drop(worker);
+}
+
+struct RefreshUnsupportedBoard {
+    value: Mutex<Option<Content>>,
+    serial: AtomicU64,
+    writes: AtomicUsize,
+}
+
+impl RefreshUnsupportedBoard {
+    fn new() -> Self {
+        Self {
+            value: Mutex::new(None),
+            serial: AtomicU64::new(0),
+            writes: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Clipboard for RefreshUnsupportedBoard {
+    fn revision(&self) -> Option<u64> {
+        Some(self.serial.load(Ordering::SeqCst))
+    }
+
+    fn read(&self) -> Result<Option<Content>, BtError> {
+        if self.writes.load(Ordering::SeqCst) > 0 {
+            return Err(BtError::unsupported(
+                "Linux 剪贴板当前需要 X11/XWayland（未检测到 DISPLAY）",
+            ));
+        }
+        Ok(self.value.lock().unwrap().clone())
+    }
+
+    fn write(&self, content: Content) -> Result<(), BtError> {
+        *self.value.lock().unwrap() = Some(content);
+        self.serial.fetch_add(1, Ordering::SeqCst);
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn prepare_write(&self, content: Content) -> Result<Box<dyn bt_api::clipboard::PreparedWrite + '_>, BtError> {
+        Ok(bt_api::clipboard::legacy_prepared(self, content))
+    }
+}
+
+#[test]
+fn writeback_refresh_unsupported_terminates_online_session_without_reconnect() {
+    let root = Scratch::new();
+    let paths = AppPaths::under(&root.0);
+    let settings = ClipboardSettings {
+        enabled: true,
+        peer: Some(A),
+        ..Default::default()
+    };
+    let board = Arc::new(RefreshUnsupportedBoard::new());
+    let radio = Arc::new(transport(A));
+    radio.set_local_address(Some(B));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let factory: TransportFactory = {
+        let radio = radio.clone();
+        let calls = calls.clone();
+        Arc::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(radio.clone() as Arc<dyn BluetoothTransport>)
+        })
+    };
+    let sharing = start_with_factory(&paths, settings, board.clone(), factory).unwrap();
+    wait_listening(&radio);
+    let (mut peer, stream) = pipe_pair();
+    peer.set_timeouts(Some(Duration::from_secs(2)), None).unwrap();
+    assert!(radio.deliver(Box::new(Link(stream, A))));
+    peer.write_all(b"BTCLIP\x01?").unwrap();
+    let mut ack = [0u8; 8];
+    peer.read_exact(&mut ack).unwrap();
+    assert_eq!(&ack, b"BTCLIP\x01!");
+    assert_eq!(next_event(&sharing), ShareEvent::Waiting);
+    assert_eq!(next_event(&sharing), ShareEvent::Connected);
+    peer.write_all(&offer_text(0)).unwrap();
+    let (allow, _) = read_wire_frame(&mut peer);
+    assert_eq!(allow, 3);
+    peer.write_all(&frame(9, &0u64.to_le_bytes())).unwrap();
+    let (complete, payload) = read_wire_frame(&mut peer);
+    assert_eq!(complete, 10, "写后刷新平台不支持也必须完成协议收尾");
+    assert_eq!(payload, vec![1, 1], "收尾应为 apply 失败");
+    match next_event(&sharing) {
+        ShareEvent::Error(message) => {
+            assert!(message.starts_with(PLATFORM_UNSUPPORTED_PREFIX), "{message}");
+            assert!(message.contains("X11/XWayland"), "{message}");
+            assert!(!message.contains("剪贴板写入失败"), "不得降级为普通写入失败：{message}");
+        }
+        other => panic!("写后刷新 Unsupported 应发出唯一平台 Error，实际 {other:?}"),
+    }
+    assert!(
+        !sharing.active.load(Ordering::SeqCst),
+        "写后刷新 Unsupported 必须停用会话"
+    );
+    assert_eq!(board.writes.load(Ordering::SeqCst), 1, "写回本身已经提交");
+    thread::sleep(Duration::from_millis(120));
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "Unsupported 终态不得重连传输工厂");
+    expect_no_event(&sharing, Duration::from_millis(80));
+    drop(sharing);
+}
+
+#[test]
+fn current_path_preserves_unsupported_and_terminates_with_single_platform_error() {
+    let root = Scratch::new();
+    let (worker, share) = endpoint(A, Arc::new(UnsupportedClipboard), &root);
+    let error = worker.current_clipboard().unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Unsupported);
+    assert!(error.message().contains("X11/XWayland"), "{}", error.message());
+    expect_no_event(&share, Duration::from_millis(40));
+    drop(worker);
+    drop(share);
+
+    let root = Scratch::new();
+    let (worker, share) = endpoint(A, Arc::new(UnsupportedClipboard), &root);
+    worker.emit(ShareEvent::Completed {
+        sending: false,
+        kind: Kind::Files,
+        size: 1,
+    });
+    assert_eq!(
+        next_event(&share),
+        ShareEvent::Completed {
+            sending: false,
+            kind: Kind::Files,
+            size: 1
+        },
+        "前序完成事件不得被吞"
+    );
+    match next_event(&share) {
+        ShareEvent::Error(message) => {
+            assert!(message.starts_with(PLATFORM_UNSUPPORTED_PREFIX), "{message}");
+            assert!(message.contains("X11/XWayland"), "{message}");
+        }
+        other => panic!("Current Unsupported 应发出平台 Error，实际 {other:?}"),
+    }
+    assert!(!share.active.load(Ordering::SeqCst), "Current Unsupported 必须停用会话");
+    expect_no_event(&share, Duration::from_millis(80));
+    drop(worker);
+    drop(share);
 }
