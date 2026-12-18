@@ -1,5 +1,5 @@
 use std::io::ErrorKind;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -63,6 +63,11 @@ pub(super) const ACTOR_CURRENT_TIMEOUT: Duration = Duration::from_millis(500);
 const ACTOR_DROP_GRACE: Duration = Duration::from_millis(250);
 #[cfg(test)]
 const ACTOR_DROP_GRACE: Duration = Duration::from_millis(60);
+pub(super) const MAX_DETACHED_ACTORS: usize = 2;
+// 调用方超时撤销与 actor 系统写入提交经同一原子状态互斥竞争。
+const APPLY_PENDING: u8 = 0;
+const APPLY_COMMITTED: u8 = 1;
+const APPLY_CANCELED: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Role {
@@ -958,7 +963,7 @@ impl Watch {
         authorize: &dyn Fn() -> Result<(), BtError>,
         authorize_fast: &dyn Fn() -> Result<(), BtError>,
     ) -> Result<(), BtError> {
-        self.apply_cancellable(item, authorize, authorize_fast, None)
+        self.apply_cancellable(item, authorize, authorize_fast, None, None)
     }
 
     fn apply_cancellable(
@@ -967,6 +972,7 @@ impl Watch {
         authorize: &dyn Fn() -> Result<(), BtError>,
         authorize_fast: &dyn Fn() -> Result<(), BtError>,
         cancel: Option<&WriteCancelCheck>,
+        commit: Option<&AtomicU8>,
     ) -> Result<(), BtError> {
         item.validate_write()?;
         authorize()?;
@@ -993,6 +999,17 @@ impl Watch {
                         }
                     }
                     authorize_fast()?;
+                    if let Some(commit) = commit {
+                        match commit.compare_exchange(
+                            APPLY_PENDING,
+                            APPLY_COMMITTED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) | Err(APPLY_COMMITTED) => {}
+                            Err(_) => return Err(BtError::canceled("剪贴板写入已取消")),
+                        }
+                    }
                     Ok(())
                 },
                 cancel,
@@ -1023,8 +1040,18 @@ impl Watch {
             self.baseline_snapshot = Some(Snapshot::from_content(Some(&written)));
         } else {
             let revision = self.clipboard.revision();
-            if self.clipboard.read().ok().flatten().as_ref() == Some(&written) {
-                self.revision = revision;
+            match self.clipboard.read() {
+                Ok(read) => {
+                    if read.as_ref() == Some(&written) {
+                        self.revision = revision;
+                    }
+                }
+                Err(error) if error.kind() == BtErrorKind::Unsupported => {
+                    self.echo = Some((written.clone(), Instant::now()));
+                    self.suppressed = Some(written);
+                    return Err(error.with_maybe_applied());
+                }
+                Err(_) => {}
             }
             self.echo = Some((written, Instant::now()));
         }
@@ -1062,11 +1089,110 @@ fn snapshot_matches(baseline: Option<&Snapshot>, snapshot: &Snapshot) -> bool {
     }
 }
 
+// 已摘除但线程尚未退出的观察线程预算，线程退出时自动归还。
+pub(super) struct ActorBudget {
+    detached: AtomicUsize,
+}
+
+impl ActorBudget {
+    pub(super) fn new() -> Self {
+        Self {
+            detached: AtomicUsize::new(0),
+        }
+    }
+
+    pub(super) fn detached(&self) -> usize {
+        self.detached.load(Ordering::Acquire)
+    }
+}
+
+const LIFECYCLE_LIVE: u8 = 0;
+const LIFECYCLE_DETACHED: u8 = 1;
+const LIFECYCLE_EXITED: u8 = 2;
+
+struct ActorLifecycle {
+    budget: Arc<ActorBudget>,
+    state: AtomicU8,
+}
+
+impl ActorLifecycle {
+    fn new(budget: Arc<ActorBudget>) -> Self {
+        Self {
+            budget,
+            state: AtomicU8::new(LIFECYCLE_LIVE),
+        }
+    }
+
+    fn mark_detached(&self) {
+        self.budget.detached.fetch_add(1, Ordering::AcqRel);
+        loop {
+            match self.state.load(Ordering::Acquire) {
+                LIFECYCLE_LIVE => {
+                    if self
+                        .state
+                        .compare_exchange(LIFECYCLE_LIVE, LIFECYCLE_DETACHED, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
+                _ => {
+                    self.budget.detached.fetch_sub(1, Ordering::AcqRel);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn mark_exited(&self) {
+        loop {
+            match self.state.load(Ordering::Acquire) {
+                LIFECYCLE_LIVE => {
+                    if self
+                        .state
+                        .compare_exchange(LIFECYCLE_LIVE, LIFECYCLE_EXITED, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
+                LIFECYCLE_DETACHED => {
+                    if self
+                        .state
+                        .compare_exchange(
+                            LIFECYCLE_DETACHED,
+                            LIFECYCLE_EXITED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        self.budget.detached.fetch_sub(1, Ordering::AcqRel);
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        }
+    }
+}
+
+struct ActorThreadExit {
+    lifecycle: Arc<ActorLifecycle>,
+}
+
+impl Drop for ActorThreadExit {
+    fn drop(&mut self) {
+        self.lifecycle.mark_exited();
+    }
+}
+
 pub(super) struct ClipboardActor {
     tx: Option<Sender<ClipCommand>>,
     handle: Arc<Mutex<Option<JoinHandle<()>>>>,
     faulted: AtomicBool,
     logger: Option<Arc<ClipboardLog>>,
+    lifecycle: Arc<ActorLifecycle>,
 }
 
 enum ClipCommand {
@@ -1080,6 +1206,7 @@ enum ClipCommand {
         content: Content,
         auth: SessionAuth,
         role: &'static str,
+        commit: Arc<AtomicU8>,
         reply: Sender<Result<(), BtError>>,
     },
     Current {
@@ -1088,18 +1215,39 @@ enum ClipCommand {
 }
 
 impl ClipboardActor {
+    #[cfg(test)]
     pub(super) fn start(clipboard: Arc<dyn Clipboard>, logger: Option<Arc<ClipboardLog>>) -> Result<Self, BtError> {
+        Self::start_with_budget(clipboard, logger, Arc::new(ActorBudget::new()))
+    }
+
+    fn start_with_budget(
+        clipboard: Arc<dyn Clipboard>,
+        logger: Option<Arc<ClipboardLog>>,
+        budget: Arc<ActorBudget>,
+    ) -> Result<Self, BtError> {
         let (tx, rx) = bounded(1);
         let loop_logger = logger.clone();
+        let lifecycle = Arc::new(ActorLifecycle::new(budget));
+        let thread_lifecycle = lifecycle.clone();
         let handle = std::thread::Builder::new()
             .name("bt-clipboard-copy".into())
-            .spawn(move || clipboard_actor_loop(clipboard, loop_logger, rx))?;
+            .spawn(move || {
+                let _exit = ActorThreadExit {
+                    lifecycle: thread_lifecycle,
+                };
+                clipboard_actor_loop(clipboard, loop_logger, rx);
+            })?;
         Ok(Self {
             tx: Some(tx),
             handle: Arc::new(Mutex::new(Some(handle))),
             faulted: AtomicBool::new(false),
             logger,
+            lifecycle,
         })
+    }
+
+    fn faulted(&self) -> bool {
+        self.faulted.load(Ordering::Acquire)
     }
 
     fn send(&self, command: ClipCommand) -> Result<(), BtError> {
@@ -1116,7 +1264,10 @@ impl ClipboardActor {
                 self.faulted.store(true, Ordering::Release);
                 Err(BtError::timeout("剪贴板观察线程繁忙"))
             }
-            Err(TrySendError::Disconnected(_)) => Err(BtError::internal("剪贴板观察线程已停止")),
+            Err(TrySendError::Disconnected(_)) => {
+                self.faulted.store(true, Ordering::Release);
+                Err(BtError::internal("剪贴板观察线程已停止"))
+            }
         }
     }
 
@@ -1132,7 +1283,10 @@ impl ClipboardActor {
                 self.faulted.store(true, Ordering::Release);
                 Err(on_timeout())
             }
-            Err(RecvTimeoutError::Disconnected) => Err(BtError::internal("剪贴板观察线程已停止")),
+            Err(RecvTimeoutError::Disconnected) => {
+                self.faulted.store(true, Ordering::Release);
+                Err(BtError::internal("剪贴板观察线程已停止"))
+            }
         }
     }
 
@@ -1149,22 +1303,84 @@ impl ClipboardActor {
     }
 
     fn apply(&self, content: Content, auth: SessionAuth, role: &'static str) -> Result<(), BtError> {
+        self.apply_with_timeout(content, auth, role, ACTOR_APPLY_TIMEOUT)
+    }
+
+    fn apply_with_timeout(
+        &self,
+        content: Content,
+        auth: SessionAuth,
+        role: &'static str,
+        timeout: Duration,
+    ) -> Result<(), BtError> {
         let (reply, rx) = bounded(1);
-        self.send(ClipCommand::Apply {
+        let commit = Arc::new(AtomicU8::new(APPLY_PENDING));
+        if let Err(error) = self.send(ClipCommand::Apply {
             content,
             auth,
             role,
+            commit: commit.clone(),
             reply,
-        })?;
-        self.receive(rx, ACTOR_APPLY_TIMEOUT, || {
-            BtError::timeout("写入剪贴板超时").with_maybe_applied()
-        })?
+        }) {
+            let _ = commit.compare_exchange(APPLY_PENDING, APPLY_CANCELED, Ordering::AcqRel, Ordering::Acquire);
+            return Err(error);
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => {
+                self.faulted.store(true, Ordering::Release);
+                let error = BtError::timeout("写入剪贴板超时");
+                Err(apply_timeout_error(&commit, error))
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                self.faulted.store(true, Ordering::Release);
+                let error = BtError::internal("剪贴板观察线程已停止");
+                Err(apply_timeout_error(&commit, error))
+            }
+        }
     }
 
     pub(super) fn current(&self) -> Result<Option<Content>, BtError> {
         let (reply, rx) = bounded(1);
         self.send(ClipCommand::Current { reply })?;
         self.receive(rx, ACTOR_CURRENT_TIMEOUT, || BtError::timeout("读取当前剪贴板超时"))?
+    }
+
+    fn detach(mut self) {
+        let started = Instant::now();
+        self.tx.take();
+        self.lifecycle.mark_detached();
+        let handle = self.handle.lock().ok().and_then(|mut slot| slot.take());
+        let Some(handle) = handle else {
+            return;
+        };
+        if handle.is_finished() {
+            let _ = handle.join();
+            return;
+        }
+        let logger = self.logger.clone();
+        let _ = std::thread::Builder::new()
+            .name("bt-clipboard-reap".into())
+            .spawn(move || {
+                let deadline = Instant::now() + ACTOR_DROP_GRACE;
+                while !handle.is_finished() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                if handle.is_finished() {
+                    let _ = handle.join();
+                    return;
+                }
+                if let Some(logger) = logger.as_ref() {
+                    logger.record("service", "actor", "shutdown_timeout", 0, duration_ms(started));
+                }
+            });
+    }
+}
+
+fn apply_timeout_error(commit: &Arc<AtomicU8>, error: BtError) -> BtError {
+    match commit.compare_exchange(APPLY_PENDING, APPLY_CANCELED, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) | Err(APPLY_CANCELED) => error,
+        Err(_) => error.with_maybe_applied(),
     }
 }
 
@@ -1187,6 +1403,132 @@ impl Drop for ClipboardActor {
         if let Some(logger) = self.logger.as_ref() {
             logger.record("service", "actor", "shutdown_timeout", 0, duration_ms(started));
         }
+    }
+}
+
+struct PoolState {
+    actor: Option<ClipboardActor>,
+    needs_baseline: bool,
+}
+
+// 共享同一预算的观察线程池：故障 actor 摘除后按预算重建并恢复基线。
+pub(super) struct ClipboardActorPool {
+    clipboard: Arc<dyn Clipboard>,
+    budget: Arc<ActorBudget>,
+    state: Mutex<PoolState>,
+}
+
+impl ClipboardActorPool {
+    pub(super) fn new(clipboard: Arc<dyn Clipboard>, budget: Arc<ActorBudget>) -> Self {
+        Self {
+            clipboard,
+            budget,
+            state: Mutex::new(PoolState {
+                actor: None,
+                needs_baseline: true,
+            }),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, PoolState> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn evict_if_faulted(&self, state: &mut PoolState) {
+        if state.actor.as_ref().is_some_and(ClipboardActor::faulted) {
+            if let Some(actor) = state.actor.take() {
+                actor.detach();
+            }
+            state.needs_baseline = true;
+        }
+    }
+
+    fn ensure_actor(&self, state: &mut PoolState, logger: Option<Arc<ClipboardLog>>) -> Result<(), BtError> {
+        self.evict_if_faulted(state);
+        if state.actor.is_some() {
+            return Ok(());
+        }
+        if self.budget.detached() >= MAX_DETACHED_ACTORS {
+            return Err(BtError::timeout("剪贴板观察线程连续超时，等待恢复"));
+        }
+        let actor = ClipboardActor::start_with_budget(self.clipboard.clone(), logger, self.budget.clone())?;
+        state.actor = Some(actor);
+        state.needs_baseline = true;
+        Ok(())
+    }
+
+    fn reset_locked(&self, state: &mut PoolState) -> Result<(), BtError> {
+        state.needs_baseline = true;
+        let result = match state.actor.as_ref() {
+            Some(actor) => actor.reset(),
+            None => Err(BtError::internal("剪贴板观察未初始化")),
+        };
+        match result {
+            Ok(()) => {
+                state.needs_baseline = false;
+                Ok(())
+            }
+            Err(error) => {
+                self.evict_if_faulted(state);
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) fn reset(&self, logger: Option<Arc<ClipboardLog>>) -> Result<(), BtError> {
+        let mut state = self.lock_state();
+        self.ensure_actor(&mut state, logger)?;
+        self.reset_locked(&mut state)
+    }
+
+    pub(super) fn next(&self, logger: Option<Arc<ClipboardLog>>) -> Result<Option<Content>, BtError> {
+        let mut state = self.lock_state();
+        self.ensure_actor(&mut state, logger)?;
+        if state.needs_baseline {
+            self.reset_locked(&mut state)?;
+        }
+        let result = match state.actor.as_ref() {
+            Some(actor) => actor.next(),
+            None => Err(BtError::internal("剪贴板观察未初始化")),
+        };
+        self.evict_if_faulted(&mut state);
+        result
+    }
+
+    pub(super) fn apply(
+        &self,
+        logger: Option<Arc<ClipboardLog>>,
+        content: Content,
+        auth: SessionAuth,
+        role: &'static str,
+    ) -> Result<(), BtError> {
+        let mut state = self.lock_state();
+        self.ensure_actor(&mut state, logger)?;
+        if state.needs_baseline {
+            self.reset_locked(&mut state)?;
+        }
+        let result = match state.actor.as_ref() {
+            Some(actor) => actor.apply(content, auth, role),
+            None => Err(BtError::internal("剪贴板观察未初始化")),
+        };
+        self.evict_if_faulted(&mut state);
+        result
+    }
+
+    pub(super) fn current(&self, logger: Option<Arc<ClipboardLog>>) -> Result<Option<Content>, BtError> {
+        let mut state = self.lock_state();
+        self.ensure_actor(&mut state, logger)?;
+        let result = match state.actor.as_ref() {
+            Some(actor) => actor.current(),
+            None => Err(BtError::internal("剪贴板观察未初始化")),
+        };
+        self.evict_if_faulted(&mut state);
+        result
+    }
+
+    #[cfg(test)]
+    pub(super) fn detached(&self) -> usize {
+        self.budget.detached()
     }
 }
 
@@ -1218,10 +1560,11 @@ fn clipboard_actor_loop(clipboard: Arc<dyn Clipboard>, logger: Option<Arc<Clipbo
                 content,
                 auth,
                 role,
+                commit,
                 reply,
             } => {
                 let started = Instant::now();
-                let result = apply_with_auth(&mut watch, content, &auth);
+                let result = apply_with_auth(&mut watch, content, &auth, commit);
                 if let Some(logger) = logger.as_ref() {
                     match &result {
                         Ok(()) => logger.record(role, "writeback", "ok", 0, duration_ms(started)),
@@ -1244,13 +1587,27 @@ fn clipboard_actor_loop(clipboard: Arc<dyn Clipboard>, logger: Option<Arc<Clipbo
     }
 }
 
-fn apply_with_auth(watch: &mut Option<Watch>, content: Content, auth: &SessionAuth) -> Result<(), BtError> {
+fn apply_with_auth(
+    watch: &mut Option<Watch>,
+    content: Content,
+    auth: &SessionAuth,
+    commit: Arc<AtomicU8>,
+) -> Result<(), BtError> {
     let watch = watch.as_mut().ok_or_else(|| BtError::internal("剪贴板观察未初始化"))?;
     let authorize = || auth.force(PAIR_UNKNOWN_DEADLINE).map_err(AuthFailure::into_bt_error);
     let authorize_fast = || auth.fast_authorized().map_err(AuthFailure::into_bt_error);
     let cancel_auth = auth.clone();
-    let cancel: WriteCancelCheck = Arc::new(move || cancel_auth.fast_authorized().is_err());
-    watch.apply_cancellable(content, &authorize, &authorize_fast, Some(&cancel))
+    let cancel_commit = commit.clone();
+    let cancel: WriteCancelCheck = Arc::new(move || {
+        cancel_commit.load(Ordering::Acquire) == APPLY_CANCELED || cancel_auth.fast_authorized().is_err()
+    });
+    watch.apply_cancellable(
+        content,
+        &authorize,
+        &authorize_fast,
+        Some(&cancel),
+        Some(commit.as_ref()),
+    )
 }
 
 struct InterruptRegistration {
@@ -1378,11 +1735,8 @@ impl Worker {
         stream
             .set_timeouts(Some(READ_TIMEOUT), Some(WRITE_TIMEOUT))
             .map_err(|error| SessionFailure::BeforeOnline(error_issue(role, "设置传输超时失败", &error)))?;
-        let actor = self
-            .clipboard_actor()
-            .map_err(|error| SessionFailure::BeforeOnline(baseline_issue(role, &error)))?;
         let baseline_started = Instant::now();
-        actor.reset().map_err(|error| {
+        self.clipboard_actor_reset().map_err(|error| {
             if error.kind() == BtErrorKind::Unsupported {
                 SessionFailure::Unsupported(error)
             } else {
@@ -1411,7 +1765,7 @@ impl Worker {
         let mut sending = initiator;
         while self.active() {
             let outcome = if sending {
-                let item = match actor.next() {
+                let item = match self.clipboard_actor_next() {
                     Ok(item) => {
                         read_failed = false;
                         item
@@ -1429,7 +1783,7 @@ impl Worker {
                 };
                 transfer.send_with_boundary(stream, item.as_ref(), &authorized, &boundary)
             } else {
-                let mut apply = |item: Content| actor.apply(item, auth.clone(), role.log_label());
+                let mut apply = |item: Content| self.clipboard_actor_apply(item, auth.clone(), role.log_label());
                 transfer.receive_with_boundary(stream, &mut apply, &authorized, &boundary)
             };
             if let Err(error) = outcome {
@@ -2047,7 +2401,13 @@ mod tests {
             *board.trigger.lock().unwrap() = Some(Box::new(move || active_trigger.store(false, Ordering::Release)));
             let watch = Watch::baseline(board.clone()).unwrap();
             let mut watch = Some(watch);
-            let error = apply_with_auth(&mut watch, Content::Text("远端".into()), &auth).unwrap_err();
+            let error = apply_with_auth(
+                &mut watch,
+                Content::Text("远端".into()),
+                &auth,
+                Arc::new(AtomicU8::new(APPLY_PENDING)),
+            )
+            .unwrap_err();
             assert_eq!(error.kind(), BtErrorKind::Canceled);
             assert!(board.cancelled.load(Ordering::SeqCst), "停机信号必须触发取消检查");
             assert_eq!(board.writes.load(Ordering::SeqCst), 0, "停机后绝不得发布剪贴板内容");
@@ -2072,7 +2432,13 @@ mod tests {
             *board.trigger.lock().unwrap() = Some(Box::new(move || revoke_auth.set_failure(AuthFailure::Unpaired)));
             let watch = Watch::baseline(board.clone()).unwrap();
             let mut watch = Some(watch);
-            let error = apply_with_auth(&mut watch, Content::Text("远端".into()), &auth).unwrap_err();
+            let error = apply_with_auth(
+                &mut watch,
+                Content::Text("远端".into()),
+                &auth,
+                Arc::new(AtomicU8::new(APPLY_PENDING)),
+            )
+            .unwrap_err();
             assert_eq!(error.kind(), BtErrorKind::Canceled);
             assert!(board.cancelled.load(Ordering::SeqCst), "撤权信号必须触发取消检查");
             assert_eq!(board.writes.load(Ordering::SeqCst), 0, "撤权后绝不得发布剪贴板内容");
@@ -2534,6 +2900,7 @@ mod tests {
         gate: Mutex<Option<Arc<bt_transport::mock::ConnectGate>>>,
         capability_gate: Mutex<Option<Arc<bt_transport::mock::ConnectGate>>>,
         prepare_gate: Mutex<Option<Arc<bt_transport::mock::ConnectGate>>>,
+        write_gate: Mutex<Option<Arc<bt_transport::mock::ConnectGate>>>,
         value: Mutex<Option<Content>>,
         writes: AtomicUsize,
     }
@@ -2546,6 +2913,7 @@ mod tests {
                 gate: Mutex::new(None),
                 capability_gate: Mutex::new(None),
                 prepare_gate: Mutex::new(None),
+                write_gate: Mutex::new(None),
                 value: Mutex::new(None),
                 writes: AtomicUsize::new(0),
             }
@@ -2566,6 +2934,12 @@ mod tests {
         fn install_prepare_gate(&self) -> Arc<bt_transport::mock::ConnectGate> {
             let gate = Arc::new(bt_transport::mock::ConnectGate::default());
             *self.prepare_gate.lock().unwrap() = Some(gate.clone());
+            gate
+        }
+
+        fn install_write_gate(&self) -> Arc<bt_transport::mock::ConnectGate> {
+            let gate = Arc::new(bt_transport::mock::ConnectGate::default());
+            *self.write_gate.lock().unwrap() = Some(gate.clone());
             gate
         }
     }
@@ -2592,6 +2966,10 @@ mod tests {
         }
 
         fn write(&self, content: Content) -> Result<(), BtError> {
+            let gate = self.write_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.wait();
+            }
             *self.value.lock().unwrap() = Some(content);
             self.serial.fetch_add(1, Ordering::SeqCst);
             self.writes.fetch_add(1, Ordering::SeqCst);
@@ -2632,7 +3010,7 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_actor_next_timeout_faults_but_apply_reports_maybe_applied() {
+    fn clipboard_actor_next_timeout_faults_and_prepare_timeout_cancels_without_write() {
         let board = Arc::new(GateBoard::new(Some(0)));
         let actor = ClipboardActor::start(board.clone(), None).unwrap();
         actor.reset().unwrap();
@@ -2656,6 +3034,7 @@ mod tests {
             channels: vec![],
         }]);
         let active = Arc::new(AtomicBool::new(true));
+        let mut outcome = None;
         std::thread::scope(|scope| {
             let monitor = PairMonitor::spawn(
                 scope,
@@ -2676,13 +3055,85 @@ mod tests {
             actor.reset().unwrap();
             let gate = board.install_prepare_gate();
             let error = actor.apply(Content::Text("远端".into()), auth, "listener").unwrap_err();
+            let entered = gate.wait_entered(Duration::from_secs(1));
             gate.release();
             drop(actor);
-            assert_eq!(error.kind(), BtErrorKind::Timeout);
-            assert!(error.maybe_applied(), "apply 超时必须保护可能已发布的批次");
+            outcome = Some((board, error, entered));
             monitor.stop();
             active.store(false, Ordering::Release);
         });
+        let (board, error, entered) = outcome.expect("慢准备超时应返回错误");
+        assert!(entered, "准备阶段应确实进入闸门");
+        assert_eq!(error.kind(), BtErrorKind::Timeout);
+        assert!(!error.maybe_applied(), "提交点前超时撤销后确定未写入");
+        assert_eq!(
+            board.writes.load(Ordering::SeqCst),
+            0,
+            "慢准备阶段超时后放行准备绝不得调用底层 Clipboard::write"
+        );
+    }
+
+    #[test]
+    fn apply_timeout_after_commit_point_preserves_maybe_applied() {
+        let peer = DeviceId::from_bytes([2; 6]);
+        let transport = bt_transport::mock::MockTransport::new(vec![bt_transport::DiscoveredDevice {
+            id: peer,
+            name: "peer".into(),
+            rssi: None,
+            paired: true,
+            connected: true,
+            channels: vec![],
+        }]);
+        let active = Arc::new(AtomicBool::new(true));
+        let mut outcome = None;
+        std::thread::scope(|scope| {
+            let monitor = PairMonitor::spawn(
+                scope,
+                &transport,
+                peer,
+                active.clone(),
+                None,
+                Arc::new(Mutex::new(None)),
+            );
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while monitor.current() != PairState::Paired {
+                assert!(Instant::now() < deadline, "配对监控应变为已配对");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let auth = SessionAuth::new(active.clone(), monitor.clone());
+            let board = Arc::new(GateBoard::new(None));
+            let actor = ClipboardActor::start(board.clone(), None).unwrap();
+            actor.reset().unwrap();
+            let gate = board.install_write_gate();
+            let error = actor
+                .apply_with_timeout(
+                    Content::Text("远端".into()),
+                    auth,
+                    "listener",
+                    Duration::from_millis(60),
+                )
+                .unwrap_err();
+            let entered = gate.wait_entered(Duration::from_millis(300));
+            gate.release();
+            drop(actor);
+            outcome = Some((board, error, entered));
+            monitor.stop();
+            active.store(false, Ordering::Release);
+        });
+        let (board, error, entered) = outcome.expect("越过提交点后超时应返回错误");
+        assert!(entered, "系统写入应确实阻塞在闸门内");
+        assert_eq!(error.kind(), BtErrorKind::Timeout);
+        assert!(error.maybe_applied(), "已越过提交点后超时必须保留不确定写入语义");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while board.writes.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(board.writes.load(Ordering::SeqCst), 1, "越过提交点的写入必须完成");
+        assert_eq!(
+            board.read().unwrap(),
+            Some(Content::Text("远端".into())),
+            "已提交的系统写入不得被超时回滚"
+        );
     }
 
     struct CapabilityOnlyBoard {

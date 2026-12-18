@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use bt_api::clipboard::{Clipboard, Kind, ShareEvent, PLATFORM_UNSUPPORTED_PREFIX};
+use bt_api::clipboard::{Clipboard, Content, Kind, ShareEvent, PLATFORM_UNSUPPORTED_PREFIX};
 use bt_core::{BtError, BtErrorKind, ClipboardSettings, DeviceId, ProtectionLevel};
 use bt_store::config_file::{load_clipboard, save_clipboard};
 use bt_transport::{AcceptHandler, BluetoothTransport, ServiceOptions, TransportStream, CLIPBOARD_UUID};
@@ -20,8 +20,8 @@ use crossbeam_channel::{bounded, Receiver, RecvError, RecvTimeoutError, Sender, 
 use crate::AppPaths;
 use log::{duration_ms, error_reason, numeric_code, ClipboardLog};
 use session::{
-    auth_issue, check_pairing, error_issue, issue, prepare_issue, AuthFailure, ClipboardActor, PairMonitor, Role,
-    SessionFailure, DIAL_TIMEOUT, PAIR_UNKNOWN_DEADLINE,
+    auth_issue, check_pairing, error_issue, issue, prepare_issue, AuthFailure, ClipboardActorPool, PairMonitor, Role,
+    SessionAuth, SessionFailure, DIAL_TIMEOUT, PAIR_UNKNOWN_DEADLINE,
 };
 
 #[cfg(not(test))]
@@ -334,6 +334,7 @@ impl GenerationControl {
 struct GenerationGate {
     state: Mutex<GenerationState>,
     cv: Condvar,
+    actor_budget: Arc<session::ActorBudget>,
 }
 
 struct GenerationState {
@@ -412,6 +413,7 @@ fn generation_gate(key: &Path) -> Arc<GenerationGate> {
                     active_control: None,
                 }),
                 cv: Condvar::new(),
+                actor_budget: Arc::new(session::ActorBudget::new()),
             })
         })
         .clone()
@@ -478,11 +480,11 @@ pub(crate) fn start_with_factory(
         events: event_queue.store.clone(),
     });
     let gate = generation_gate(&paths.data_dir);
+    let actor_budget = Arc::clone(&gate.actor_budget);
     let worker = Worker {
         settings,
         peer,
         cache: paths.data_dir.join("clipboard"),
-        clipboard,
         events,
         active: active.clone(),
         stop,
@@ -490,7 +492,7 @@ pub(crate) fn start_with_factory(
         logger: None,
         log_dir,
         factory,
-        actor: OnceLock::new(),
+        actors: ClipboardActorPool::new(clipboard, actor_budget),
     };
     let thread_store = event_queue.store.clone();
     let thread_gate = gate.clone();
@@ -529,7 +531,6 @@ struct Worker {
     settings: ClipboardSettings,
     peer: DeviceId,
     cache: PathBuf,
-    clipboard: Arc<dyn Clipboard>,
     events: EventSink,
     active: Arc<AtomicBool>,
     stop: Receiver<()>,
@@ -537,7 +538,7 @@ struct Worker {
     logger: Option<Arc<ClipboardLog>>,
     log_dir: PathBuf,
     factory: TransportFactory,
-    actor: OnceLock<ClipboardActor>,
+    actors: ClipboardActorPool,
 }
 
 impl Worker {
@@ -562,11 +563,24 @@ impl Worker {
         );
         self.events.emit(event);
         if received_files {
-            let current = match self.clipboard_actor() {
-                Ok(actor) => cache::CurrentClipboard::from_read(actor.current()),
+            let current = match self.current_clipboard() {
+                Ok(content) => cache::CurrentClipboard::from_read(Ok(content)),
+                Err(error) if error.kind() == BtErrorKind::Unsupported => {
+                    self.terminate_unsupported(&error);
+                    cache::CurrentClipboard::Unavailable
+                }
                 Err(_) => cache::CurrentClipboard::Unavailable,
             };
             cache::prune_paths(&self.cache, &current);
+        }
+    }
+
+    fn terminate_unsupported(&self, error: &BtError) {
+        if self.active.swap(false, Ordering::AcqRel) {
+            self.events.emit(ShareEvent::Error(format!(
+                "{PLATFORM_UNSUPPORTED_PREFIX}{}",
+                error.message()
+            )));
         }
     }
 
@@ -576,12 +590,20 @@ impl Worker {
         }
     }
 
-    fn clipboard_actor(&self) -> Result<&ClipboardActor, BtError> {
-        if self.actor.get().is_none() {
-            let actor = ClipboardActor::start(self.clipboard.clone(), self.logger.clone())?;
-            let _ = self.actor.set(actor);
-        }
-        self.actor.get().ok_or_else(|| BtError::internal("剪贴板观察未初始化"))
+    fn clipboard_actor_reset(&self) -> Result<(), BtError> {
+        self.actors.reset(self.logger.clone())
+    }
+
+    fn clipboard_actor_next(&self) -> Result<Option<Content>, BtError> {
+        self.actors.next(self.logger.clone())
+    }
+
+    fn clipboard_actor_apply(&self, content: Content, auth: SessionAuth, role: &'static str) -> Result<(), BtError> {
+        self.actors.apply(self.logger.clone(), content, auth, role)
+    }
+
+    fn current_clipboard(&self) -> Result<Option<Content>, BtError> {
+        self.actors.current(self.logger.clone())
     }
 
     fn run(&self) {
@@ -867,11 +889,7 @@ impl Worker {
                 }
             }
             Err(SessionFailure::Unsupported(error)) => {
-                self.active.store(false, Ordering::Release);
-                self.emit(ShareEvent::Error(format!(
-                    "{PLATFORM_UNSUPPORTED_PREFIX}{}",
-                    error.message()
-                )));
+                self.terminate_unsupported(&error);
             }
             Err(SessionFailure::Online(error)) => {
                 if !self.active() {
