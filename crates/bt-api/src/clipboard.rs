@@ -5,6 +5,9 @@ use std::sync::Arc;
 
 use bt_core::BtError;
 
+/// 平台不支持错误消息的共享前缀；GUI 与适配层据此区分平台终态与普通单次错误。
+pub const PLATFORM_UNSUPPORTED_PREFIX: &str = "平台不支持：";
+
 #[derive(Clone, PartialEq, Eq)]
 pub enum Content {
     Text(String),
@@ -138,6 +141,11 @@ pub fn legacy_prepared<C: Clipboard>(clipboard: &C, content: Content) -> Box<dyn
 }
 
 pub trait Clipboard: Send + Sync {
+    /// 轻量平台能力检查：仅检查环境与平台可用性，不得读取剪贴板内容或建立选区。
+    fn capability(&self) -> Result<(), BtError> {
+        Ok(())
+    }
+
     /// 在同一观察线程中标识复制操作，允许识别再次复制的相同内容。
     fn revision(&self) -> Option<u64> {
         None

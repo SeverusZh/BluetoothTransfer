@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use bt_api::clipboard::{Clipboard as ShareClipboard, Kind, ShareEvent};
+use bt_api::clipboard::{Clipboard as ShareClipboard, Kind, ShareEvent, PLATFORM_UNSUPPORTED_PREFIX};
 use bt_app::clipboard::ShareEventReceiver;
 use bt_core::{now_rfc3339, BtError, BtErrorKind, ClipboardSettings};
 use crossbeam_channel::TryRecvError;
@@ -491,7 +491,7 @@ impl UiState {
             }
             ShareEvent::Error(message) => {
                 self.share.progress = None;
-                if message.starts_with("平台不支持：") {
+                if message.starts_with(PLATFORM_UNSUPPORTED_PREFIX) {
                     self.share.status = ShareStatus::Error;
                     self.share.connection_issue = None;
                     self.share.session_connected = false;

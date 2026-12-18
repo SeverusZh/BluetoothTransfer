@@ -101,7 +101,24 @@ fn collect_clipboard_payload(clipboard: &dyn bt_platform::Clipboard) -> Result<O
     Ok(None)
 }
 
+fn pairing_answer_failure(error: &BtError) -> String {
+    match error.kind() {
+        BtErrorKind::NotFound => "配对请求已失效，请重新发起配对".to_string(),
+        BtErrorKind::Canceled => "配对已取消".to_string(),
+        BtErrorKind::Timeout => "配对请求超时，请重试".to_string(),
+        BtErrorKind::Busy => "已有配对操作进行中，请先完成或拒绝当前配对".to_string(),
+        BtErrorKind::Permission => "配对权限不足，请检查系统蓝牙设置后重试".to_string(),
+        _ => "配对操作失败，请确认两端提示后重试".to_string(),
+    }
+}
+
 impl UiState {
+    fn fail_pairing(&mut self, error: &BtError) {
+        let text = pairing_answer_failure(error);
+        self.logs.error(text.clone());
+        self.notice = Some(Notice::new(NoticeKind::Error, text));
+    }
+
     pub fn dismiss_notice(&mut self) {
         self.notice = None;
     }
@@ -140,7 +157,7 @@ impl UiState {
                 self.status = "已请求配对，请确认两端提示".to_string();
             }
             Err(error) => {
-                self.fail(error);
+                self.fail_pairing(&error);
             }
         }
     }
@@ -177,9 +194,9 @@ impl UiState {
                 self.pin_input.clear();
                 self.pairing_target = None;
                 self.pairing_operation = None;
-                self.fail(error);
+                self.fail_pairing(&error);
             }
-            Err(error) => self.fail(error),
+            Err(error) => self.fail_pairing(&error),
         }
     }
 

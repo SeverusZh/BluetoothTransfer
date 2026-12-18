@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Instant;
 
-use bt_api::clipboard::{Content, Kind, Snapshot};
+use bt_api::clipboard::{Content, Kind, Snapshot, PLATFORM_UNSUPPORTED_PREFIX};
 use bt_transport::mock::{pipe_pair, MockStream, MockTransport, PipeStream};
 use bt_transport::{
     AcceptHandler, DiscoveredDevice, Discovery, Pairing, PromptHandler, RfcommConnector, RfcommService, TransportResult,
@@ -245,6 +245,20 @@ fn wait_any(share: &Sharing, accept: impl Fn(&ShareEvent) -> bool) -> ShareEvent
     }
 }
 
+fn next_event(share: &Sharing) -> ShareEvent {
+    share
+        .events
+        .recv_timeout(Duration::from_secs(3))
+        .expect("等待下一个共享事件超时")
+}
+
+fn expect_no_event(share: &Sharing, window: Duration) {
+    match share.events.recv_timeout(window) {
+        Err(crossbeam_channel::RecvTimeoutError::Timeout) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {}
+        Ok(event) => panic!("意外事件：{event:?}"),
+    }
+}
+
 fn issue_of(share: &Sharing) -> String {
     match share
         .events
@@ -410,11 +424,12 @@ fn expired_cache_preserves_current_selection_and_unrelated_directories() {
         fs::write(dir.join("a.txt"), b"keep").unwrap();
     }
     board.copy(Content::Files(vec![current.join("a.txt")]));
-    cache::prune(&root.0, &board);
+    let current_selection = cache::CurrentClipboard::from_read(board.read());
+    cache::prune_paths(&root.0, &current_selection);
     assert!(expired.is_dir());
-    cache::prune_at(
+    cache::prune_paths_at(
         &root.0,
-        &board,
+        &current_selection,
         std::time::SystemTime::now() + Duration::from_secs(90000),
     );
     assert!(!expired.exists());
@@ -444,9 +459,10 @@ fn relative_cache_root_preserves_current_batch_against_absolute_clipboard_paths(
         !cache.is_absolute() || relative_root.is_relative(),
         "测试应覆盖相对缓存根路径"
     );
-    cache::prune_at(
+    let current_selection = cache::CurrentClipboard::from_read(board.read());
+    cache::prune_paths_at(
         &cache,
-        &board,
+        &current_selection,
         std::time::SystemTime::now() + Duration::from_secs(90000),
     );
     assert!(!expired.exists(), "过期批次应被清理");
@@ -470,12 +486,14 @@ fn expired_cache_symlink_to_outside_directory_is_not_followed() {
     std::os::unix::fs::symlink(&outside, &link).unwrap();
     let board = Desktop::default();
     board.copy(Content::Files(vec![root.0.join("current.txt")]));
-    cache::prune_at(
+    let current_selection = cache::CurrentClipboard::from_read(board.read());
+    cache::prune_paths_at(
         &cache_root,
-        &board,
+        &current_selection,
         std::time::SystemTime::now() + Duration::from_secs(90000),
     );
     assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"safe");
+    assert!(fs::symlink_metadata(&link).is_err(), "过期 clip-* 符号链接自身应被清理");
 
     let swapped = cache_root.join("clip-1765812345679-1-2");
     fs::create_dir(&swapped).unwrap();
@@ -1489,6 +1507,7 @@ enum TestWriteMode {
     Normal,
     PrewriteFail,
     VerifyFail,
+    Unsupported,
 }
 
 struct TestClipboard {
@@ -1599,6 +1618,12 @@ impl Clipboard for TestClipboard {
                 check()?;
                 self.write_raw(content);
                 Err(BtError::busy("剪贴板占用复核失败").with_maybe_applied())
+            }
+            TestWriteMode::Unsupported => {
+                check()?;
+                Err(BtError::unsupported(
+                    "Linux 剪贴板当前需要 X11/XWayland（未检测到 DISPLAY）",
+                ))
             }
         }
     }
@@ -2826,8 +2851,59 @@ impl Clipboard for UnsupportedClipboard {
     }
 }
 
+#[derive(Default)]
+struct TrackingClipboard {
+    capability_error: Mutex<Option<BtError>>,
+    capability_calls: AtomicUsize,
+    snapshot_calls: AtomicUsize,
+    read_calls: AtomicUsize,
+    write_calls: AtomicUsize,
+}
+
+impl TrackingClipboard {
+    fn fail_capability(&self, error: BtError) {
+        *self.capability_error.lock().unwrap() = Some(error);
+    }
+}
+
+impl Clipboard for TrackingClipboard {
+    fn capability(&self) -> Result<(), BtError> {
+        self.capability_calls.fetch_add(1, Ordering::SeqCst);
+        match self.capability_error.lock().unwrap().clone() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn read(&self) -> Result<Option<Content>, BtError> {
+        self.read_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(None)
+    }
+
+    fn snapshot(&self) -> Result<Snapshot, BtError> {
+        self.snapshot_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Snapshot::Empty)
+    }
+
+    fn write(&self, _content: Content) -> Result<(), BtError> {
+        self.write_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn prepare_write(&self, content: Content) -> Result<Box<dyn bt_api::clipboard::PreparedWrite + '_>, BtError> {
+        Ok(bt_api::clipboard::legacy_prepared(self, content))
+    }
+}
+
+fn counting_factory(calls: Arc<AtomicUsize>) -> TransportFactory {
+    Arc::new(move || {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Err(BtError::unsupported("测试不应启动传输"))
+    })
+}
+
 #[test]
-fn unsupported_clipboard_fails_start_before_creating_session() {
+fn startup_capability_check_has_no_clipboard_side_effects() {
     let root = Scratch::new();
     let paths = AppPaths::under(&root.0);
     let settings = ClipboardSettings {
@@ -2835,20 +2911,287 @@ fn unsupported_clipboard_fails_start_before_creating_session() {
         peer: Some(A),
         ..Default::default()
     };
-    let factory: TransportFactory = Arc::new(|| Err(BtError::unsupported("测试不应启动传输")));
-    let error = match start_with_factory(&paths, settings, Arc::new(UnsupportedClipboard), factory) {
-        Ok(_) => panic!("Unsupported 剪贴板不得启动共享会话"),
+    let factory_calls = Arc::new(AtomicUsize::new(0));
+
+    let failed_board = Arc::new(TrackingClipboard::default());
+    failed_board.fail_capability(BtError::unsupported(
+        "Linux 剪贴板当前需要 X11/XWayland（未检测到 DISPLAY）",
+    ));
+    let error = match start_with_factory(
+        &paths,
+        settings.clone(),
+        failed_board.clone(),
+        counting_factory(factory_calls.clone()),
+    ) {
+        Ok(_) => panic!("能力检查 Unsupported 不得启动共享会话"),
         Err(error) => error,
     };
     assert_eq!(error.kind(), BtErrorKind::Unsupported);
-    assert!(error.message().contains("X11/XWayland"));
+    assert_eq!(failed_board.capability_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(failed_board.snapshot_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(failed_board.read_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(failed_board.write_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        factory_calls.load(Ordering::SeqCst),
+        0,
+        "能力失败不得调用 transport 工厂"
+    );
+    assert!(
+        !paths.clipboard_log_dir.join("clipboard.log").exists(),
+        "能力失败不得打开诊断日志"
+    );
+
+    let success_root = Scratch::new();
+    let success_paths = AppPaths::under(&success_root.0);
+    let board = Arc::new(TrackingClipboard::default());
+    let sharing = start_with_factory(
+        &success_paths,
+        settings.clone(),
+        board.clone(),
+        counting_factory(factory_calls.clone()),
+    )
+    .unwrap();
+    assert_eq!(board.capability_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(board.snapshot_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(board.read_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(board.write_calls.load(Ordering::SeqCst), 0);
+    thread::sleep(Duration::from_millis(40));
+    assert_eq!(board.snapshot_calls.load(Ordering::SeqCst), 0, "启动不得读取剪贴板快照");
+    assert_eq!(board.read_calls.load(Ordering::SeqCst), 0, "启动不得读取剪贴板正文");
+    assert_eq!(board.write_calls.load(Ordering::SeqCst), 0, "启动不得写入剪贴板");
+    drop(sharing);
+
+    let disabled_board = Arc::new(TrackingClipboard::default());
+    let mut disabled = settings.clone();
+    disabled.enabled = false;
+    let error = match start_with_factory(
+        &paths,
+        disabled,
+        disabled_board.clone(),
+        counting_factory(factory_calls.clone()),
+    ) {
+        Ok(_) => panic!("未启用不得启动"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), BtErrorKind::InvalidArgument);
+    assert_eq!(disabled_board.capability_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(disabled_board.snapshot_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(disabled_board.read_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(disabled_board.write_calls.load(Ordering::SeqCst), 0);
+
+    let no_peer_board = Arc::new(TrackingClipboard::default());
+    let mut no_peer = settings.clone();
+    no_peer.peer = None;
+    let error = match start_with_factory(
+        &paths,
+        no_peer,
+        no_peer_board.clone(),
+        counting_factory(factory_calls.clone()),
+    ) {
+        Ok(_) => panic!("未选择共享主机不得启动"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), BtErrorKind::InvalidArgument);
+    assert_eq!(no_peer_board.capability_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(no_peer_board.snapshot_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(no_peer_board.read_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(no_peer_board.write_calls.load(Ordering::SeqCst), 0);
+
+    let invalid_board = Arc::new(TrackingClipboard::default());
+    let mut invalid = settings;
+    invalid.text_mib = 0;
+    let error = match start_with_factory(
+        &paths,
+        invalid,
+        invalid_board.clone(),
+        counting_factory(factory_calls.clone()),
+    ) {
+        Ok(_) => panic!("配置校验失败不得启动"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), BtErrorKind::InvalidArgument);
+    assert_eq!(
+        invalid_board.capability_calls.load(Ordering::SeqCst),
+        0,
+        "配置校验必须先于能力检查"
+    );
+    assert_eq!(invalid_board.snapshot_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(invalid_board.read_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(invalid_board.write_calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]
-fn unsupported_clipboard_runtime_emits_error_and_never_connected() {
+fn failed_capability_start_keeps_running_generation() {
+    let root = Scratch::new();
+    let paths = AppPaths::under(&root.0);
+    let settings = ClipboardSettings {
+        enabled: true,
+        peer: Some(A),
+        ..Default::default()
+    };
+    let radio = Arc::new(transport(A));
+    radio.set_local_address(Some(B));
+    let factory_radio = radio.clone();
+    let factory: TransportFactory = Arc::new(move || Ok(factory_radio.clone() as Arc<dyn BluetoothTransport>));
+    let sharing = start_with_factory(
+        &paths,
+        settings.clone(),
+        Arc::new(TrackingClipboard::default()),
+        factory,
+    )
+    .unwrap();
+    wait_listening(&radio);
+    let failing = Arc::new(TrackingClipboard::default());
+    failing.fail_capability(BtError::unsupported(
+        "Linux 剪贴板当前需要 X11/XWayland（未检测到 DISPLAY）",
+    ));
+    let error = match start_with_factory(
+        &paths,
+        settings,
+        failing,
+        Arc::new(|| Err(BtError::unsupported("能力失败不得调用工厂"))),
+    ) {
+        Ok(_) => panic!("能力失败不得启动新代"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), BtErrorKind::Unsupported);
+    assert!(radio.is_listening(), "能力失败不得取消正在运行的旧代");
+    assert!(sharing.active.load(Ordering::SeqCst));
+    drop(sharing);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while radio.is_listening() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn baseline_unsupported_emits_single_platform_error_without_connecting() {
     let root = Scratch::new();
     let board = Arc::new(UnsupportedClipboard);
-    let (worker, share) = endpoint(A, board, &root);
+    let (mut worker, share) = endpoint(A, board, &root);
+    let log_dir = root.0.join("clipboard-logs");
+    worker.logger = Some(Arc::new(super::log::ClipboardLog::open(&log_dir)));
+    let stream = MockStream::new(Some(A), b"BTCLIP\x01?".to_vec());
+    worker.handle(&transport(A), Box::new(stream), false);
+    match next_event(&share) {
+        ShareEvent::Error(message) => {
+            assert!(message.starts_with(PLATFORM_UNSUPPORTED_PREFIX), "{message}");
+            assert!(message.contains("X11/XWayland"), "{message}");
+        }
+        other => panic!("上线前 Unsupported 应只发出 Error，实际 {other:?}"),
+    }
+    assert!(!share.active.load(Ordering::SeqCst), "Unsupported 必须立即停用会话");
+    expect_no_event(&share, Duration::from_millis(120));
+    let text = super::log::read_text(&log_dir).unwrap_or_default();
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.contains("stage=session reason=unsupported"))
+            .count(),
+        1,
+        "同一 Unsupported 只能记录一条诊断日志：{text}"
+    );
+    assert!(!text.contains("reason=before_online"), "{text}");
+    drop(share);
+}
+
+struct LateSnapshotUnsupported {
+    snapshot_calls: AtomicUsize,
+}
+
+impl Clipboard for LateSnapshotUnsupported {
+    fn snapshot(&self) -> Result<Snapshot, BtError> {
+        if self.snapshot_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Ok(Snapshot::Empty);
+        }
+        Err(BtError::unsupported(
+            "Linux 剪贴板当前需要 X11/XWayland（未检测到 DISPLAY）",
+        ))
+    }
+
+    fn read(&self) -> Result<Option<Content>, BtError> {
+        Err(BtError::unsupported(
+            "Linux 剪贴板当前需要 X11/XWayland（未检测到 DISPLAY）",
+        ))
+    }
+
+    fn write(&self, _content: Content) -> Result<(), BtError> {
+        Err(BtError::unsupported(
+            "Linux 剪贴板当前需要 X11/XWayland（未检测到 DISPLAY）",
+        ))
+    }
+
+    fn prepare_write(&self, content: Content) -> Result<Box<dyn bt_api::clipboard::PreparedWrite + '_>, BtError> {
+        Ok(bt_api::clipboard::legacy_prepared(self, content))
+    }
+}
+
+#[test]
+fn sender_after_online_unsupported_emits_connected_then_single_platform_error() {
+    let root = Scratch::new();
+    let board = Arc::new(LateSnapshotUnsupported {
+        snapshot_calls: AtomicUsize::new(0),
+    });
+    let (worker, share) = endpoint(B, board, &root);
+    let stream = MockStream::new(Some(B), b"BTCLIP\x01!".to_vec());
+    worker.handle(&transport(B), Box::new(stream), true);
+    assert_eq!(next_event(&share), ShareEvent::Connected);
+    match next_event(&share) {
+        ShareEvent::Error(message) => {
+            assert!(message.starts_with(PLATFORM_UNSUPPORTED_PREFIX), "{message}");
+            assert!(message.contains("X11/XWayland"), "{message}");
+        }
+        other => panic!("上线后 Unsupported 应发出平台 Error，实际 {other:?}"),
+    }
+    assert!(!share.active.load(Ordering::SeqCst), "Unsupported 必须立即停用会话");
+    expect_no_event(&share, Duration::from_millis(120));
+    drop(share);
+}
+
+#[test]
+fn sender_runtime_unsupported_never_reconnects_transport() {
+    let root = Scratch::new();
+    let paths = AppPaths::under(&root.0);
+    let settings = ClipboardSettings {
+        enabled: true,
+        peer: Some(B),
+        ..Default::default()
+    };
+    let board = Arc::new(LateSnapshotUnsupported {
+        snapshot_calls: AtomicUsize::new(0),
+    });
+    let radio = Arc::new(transport(B));
+    radio.set_local_address(Some(A));
+    radio.script_connect(b"BTCLIP\x01!".to_vec());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let factory: TransportFactory = {
+        let calls = calls.clone();
+        let radio = radio.clone();
+        Arc::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(radio.clone() as Arc<dyn BluetoothTransport>)
+        })
+    };
+    let sharing = start_with_factory(&paths, settings, board, factory).unwrap();
+    assert_eq!(next_event(&sharing), ShareEvent::Connected);
+    match next_event(&sharing) {
+        ShareEvent::Error(message) => {
+            assert!(message.starts_with(PLATFORM_UNSUPPORTED_PREFIX), "{message}");
+        }
+        other => panic!("运行期 Unsupported 应发出平台 Error，实际 {other:?}"),
+    }
+    assert!(!sharing.active.load(Ordering::SeqCst));
+    thread::sleep(Duration::from_millis(120));
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "Unsupported 终态不得重连传输工厂");
+    expect_no_event(&sharing, Duration::from_millis(80));
+    drop(sharing);
+}
+
+#[test]
+fn receiver_apply_unsupported_emits_single_platform_error_and_finishes_peer() {
+    let root = Scratch::new();
+    let board = Arc::new(TestClipboard::new());
+    board.set_mode(TestWriteMode::Unsupported);
+    let (worker, share) = endpoint(A, board.clone(), &root);
     let radio = transport(A);
     let (mut peer, stream) = pipe_pair();
     peer.set_timeouts(Some(Duration::from_secs(2)), None).unwrap();
@@ -2857,25 +3200,204 @@ fn unsupported_clipboard_runtime_emits_error_and_never_connected() {
         peer.write_all(b"BTCLIP\x01?").unwrap();
         let mut ack = [0u8; 8];
         peer.read_exact(&mut ack).unwrap();
-        let error = wait(&share, |event| matches!(event, ShareEvent::Error(_)));
-        match error {
+        assert_eq!(next_event(&share), ShareEvent::Connected);
+        peer.write_all(&offer_text(0)).unwrap();
+        let (allow, _) = read_wire_frame(&mut peer);
+        assert_eq!(allow, 3);
+        peer.write_all(&frame(9, &0u64.to_le_bytes())).unwrap();
+        let (complete, payload) = read_wire_frame(&mut peer);
+        assert_eq!(complete, 10, "平台不支持写回必须完成协议收尾");
+        assert_eq!(payload, vec![1, 1], "收尾应为 apply 失败");
+        match next_event(&share) {
             ShareEvent::Error(message) => {
-                assert!(message.contains("平台不支持："), "{message}");
-                assert!(message.contains("X11/XWayland"), "{message}");
+                assert!(message.starts_with(PLATFORM_UNSUPPORTED_PREFIX), "{message}");
+                assert!(!message.contains("剪贴板写入失败"), "不得发通用写入失败错误：{message}");
             }
-            other => panic!("应为 Error 事件，实际 {other:?}"),
-        }
-        let deadline = Instant::now() + Duration::from_millis(300);
-        loop {
-            match share.events.recv_deadline(deadline) {
-                Ok(ShareEvent::Connected) => panic!("Unsupported 剪贴板绝不得发出 Connected"),
-                Ok(_) => {}
-                Err(_) => break,
-            }
+            other => panic!("接收端 Unsupported 应发出唯一平台 Error，实际 {other:?}"),
         }
         assert!(
             !share.active.load(Ordering::SeqCst),
-            "运行期 Unsupported 必须立即中止共享"
+            "接收端 Unsupported 必须立即停用会话"
         );
+        assert_eq!(board.writes.load(Ordering::SeqCst), 0);
+        expect_no_event(&share, Duration::from_millis(120));
+        drop(share);
     });
+}
+
+#[test]
+fn prune_paths_cleans_expired_symlinks_and_handles_text_empty_and_failure() {
+    let root = Scratch::new();
+    let cache_root = root.0.join("cache");
+    let outside = root.0.join("outside");
+    fs::create_dir(&cache_root).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), b"safe").unwrap();
+    let expired = cache_root.join("clip-1765812345678-1-1");
+    fs::create_dir(&expired).unwrap();
+    fs::write(expired.join("old.txt"), b"old").unwrap();
+    let future = std::time::SystemTime::now() + Duration::from_secs(90000);
+    let text_selection = cache::CurrentClipboard::from_read(Ok(Some(Content::Text("当前文本".into()))));
+    cache::prune_paths_at(&cache_root, &text_selection, future);
+    assert!(!expired.exists(), "文本剪贴板下过期批次应可清理");
+    assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"safe");
+
+    let expired_empty = cache_root.join("clip-1765812345679-1-2");
+    fs::create_dir(&expired_empty).unwrap();
+    let empty_selection = cache::CurrentClipboard::from_read(Ok(None));
+    cache::prune_paths_at(&cache_root, &empty_selection, future);
+    assert!(!expired_empty.exists(), "空剪贴板下过期批次应可清理");
+
+    let kept_on_failure = cache_root.join("clip-1765812345680-1-3");
+    fs::create_dir(&kept_on_failure).unwrap();
+    let unavailable = cache::CurrentClipboard::from_read(Err(BtError::new(BtErrorKind::Io, "读取失败")));
+    cache::prune_paths_at(&cache_root, &unavailable, future);
+    assert!(kept_on_failure.exists(), "读取失败必须保守跳过清理");
+
+    #[cfg(unix)]
+    {
+        let link = cache_root.join("clip-1765812345681-1-4");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let empty_selection = cache::CurrentClipboard::from_read(Ok(None));
+        cache::prune_paths_at(&cache_root, &empty_selection, future);
+        assert!(fs::symlink_metadata(&link).is_err(), "过期符号链接自身应被移除");
+        assert_eq!(
+            fs::read(outside.join("keep.txt")).unwrap(),
+            b"safe",
+            "清理符号链接不得跟随删除外部目录"
+        );
+    }
+}
+
+#[test]
+fn worker_prune_reads_clipboard_on_fixed_actor_thread() {
+    struct ThreadRecordingClipboard {
+        threads: Mutex<Vec<std::thread::ThreadId>>,
+        value: Mutex<Option<Content>>,
+    }
+
+    impl Clipboard for ThreadRecordingClipboard {
+        fn read(&self) -> Result<Option<Content>, BtError> {
+            self.threads.lock().unwrap().push(std::thread::current().id());
+            Ok(self.value.lock().unwrap().clone())
+        }
+
+        fn write(&self, content: Content) -> Result<(), BtError> {
+            *self.value.lock().unwrap() = Some(content);
+            Ok(())
+        }
+
+        fn prepare_write(&self, content: Content) -> Result<Box<dyn bt_api::clipboard::PreparedWrite + '_>, BtError> {
+            Ok(bt_api::clipboard::legacy_prepared(self, content))
+        }
+    }
+
+    let root = Scratch::new();
+    fs::create_dir_all(root.0.join(A.to_hex())).unwrap();
+    let board = Arc::new(ThreadRecordingClipboard {
+        threads: Mutex::new(Vec::new()),
+        value: Mutex::new(None),
+    });
+    let (worker, share) = endpoint(A, board.clone(), &root);
+    for _ in 0..2 {
+        worker.emit(ShareEvent::Completed {
+            sending: false,
+            kind: Kind::Files,
+            size: 1,
+        });
+    }
+    let threads = board.threads.lock().unwrap().clone();
+    assert_eq!(threads.len(), 2, "每次文件接收完成都应经观察线程读取当前剪贴板");
+    let caller = std::thread::current().id();
+    assert!(
+        threads.iter().all(|thread| *thread != caller),
+        "不得在调用线程直接读取剪贴板"
+    );
+    assert!(
+        threads.iter().all(|thread| *thread == threads[0]),
+        "当前剪贴板读取必须落在同一固定观察线程：{threads:?}"
+    );
+    drop(share);
+    drop(worker);
+}
+
+#[test]
+fn stuck_generation_releases_lease_after_actor_timeout_and_next_starts() {
+    struct StuckReadBoard {
+        reads: AtomicUsize,
+        gate: Arc<bt_transport::mock::ConnectGate>,
+        value: Mutex<Option<Content>>,
+    }
+
+    impl Clipboard for StuckReadBoard {
+        fn read(&self) -> Result<Option<Content>, BtError> {
+            if self.reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                self.gate.wait();
+            }
+            Ok(self.value.lock().unwrap().clone())
+        }
+
+        fn write(&self, content: Content) -> Result<(), BtError> {
+            *self.value.lock().unwrap() = Some(content);
+            Ok(())
+        }
+
+        fn prepare_write(&self, content: Content) -> Result<Box<dyn bt_api::clipboard::PreparedWrite + '_>, BtError> {
+            Ok(bt_api::clipboard::legacy_prepared(self, content))
+        }
+    }
+
+    let root = Scratch::new();
+    let paths = AppPaths::under(&root.0);
+    let gate = Arc::new(bt_transport::mock::ConnectGate::default());
+    let old_board = Arc::new(StuckReadBoard {
+        reads: AtomicUsize::new(0),
+        gate: gate.clone(),
+        value: Mutex::new(None),
+    });
+    let old_settings = ClipboardSettings {
+        enabled: true,
+        peer: Some(B),
+        ..Default::default()
+    };
+    let old_radio = Arc::new(transport(B));
+    old_radio.set_local_address(Some(A));
+    old_radio.script_connect(b"BTCLIP\x01!".to_vec());
+    let factory_old: TransportFactory = {
+        let radio = old_radio.clone();
+        Arc::new(move || Ok(radio.clone() as Arc<dyn BluetoothTransport>))
+    };
+    let old_sharing = start_with_factory(&paths, old_settings, old_board, factory_old).unwrap();
+    assert!(
+        gate.wait_entered(Duration::from_secs(1)),
+        "旧代应卡在在线后的剪贴板读取"
+    );
+
+    let new_settings = ClipboardSettings {
+        enabled: true,
+        peer: Some(A),
+        ..Default::default()
+    };
+    let new_board = Arc::new(TestClipboard::new());
+    let new_radio = Arc::new(transport(A));
+    new_radio.set_local_address(Some(B));
+    let factory_new: TransportFactory = {
+        let radio = new_radio.clone();
+        Arc::new(move || Ok(radio.clone() as Arc<dyn BluetoothTransport>))
+    };
+    let started = Instant::now();
+    let new_sharing = start_with_factory(&paths, new_settings, new_board, factory_new).unwrap();
+    wait_listening(&new_radio);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "旧代卡在剪贴板读取时必须有界超时并释放代际租约：{:?}",
+        started.elapsed()
+    );
+    gate.release();
+    drop(new_sharing);
+    drop(old_sharing);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while new_radio.is_listening() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
 }

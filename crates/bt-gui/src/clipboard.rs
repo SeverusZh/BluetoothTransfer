@@ -11,6 +11,10 @@ use bt_platform::{Clipboard as PlatformClipboard, ClipboardContent};
 pub struct SystemClipboard;
 
 impl Clipboard for SystemClipboard {
+    fn capability(&self) -> Result<(), BtError> {
+        bt_platform::clipboard::warmup()
+    }
+
     fn read(&self) -> Result<Option<Content>, BtError> {
         read_platform(&bt_platform::clipboard::SystemClipboard)
     }
@@ -40,7 +44,7 @@ impl Clipboard for SystemClipboard {
     ) -> Result<(), BtError> {
         let mut prepared = bt_platform::clipboard::SystemClipboard.prepare_write(platform_content(content))?;
         prepared.commit(snapshot_needed, &|snapshot| {
-            let mapped = snapshot.map(snapshot_from_platform).unwrap_or(Snapshot::Empty);
+            let mapped = map_commit_snapshot(snapshot_needed, snapshot)?;
             check(&mapped)
         })
     }
@@ -74,11 +78,19 @@ impl PreparedWrite for PreparedSystemClipboard {
         self.0.commit_cancellable(
             snapshot_needed,
             &|snapshot| {
-                let mapped = snapshot.map(snapshot_from_platform).unwrap_or(Snapshot::Empty);
+                let mapped = map_commit_snapshot(snapshot_needed, snapshot)?;
                 check(&mapped)
             },
             cancel,
         )
+    }
+}
+
+fn map_commit_snapshot(snapshot_needed: bool, snapshot: Option<&ClipboardSnapshot>) -> Result<Snapshot, BtError> {
+    match (snapshot_needed, snapshot) {
+        (false, None) => Ok(Snapshot::Empty),
+        (true, None) => Err(BtError::internal("剪贴板写入前缺少平台快照")),
+        (_, Some(snapshot)) => Ok(snapshot_from_platform(snapshot)),
     }
 }
 
@@ -159,6 +171,18 @@ mod tests {
     use bt_platform::ClipboardImage;
 
     use super::*;
+
+    #[test]
+    fn missing_platform_snapshot_is_internal_error_only_when_needed() {
+        let error = map_commit_snapshot(true, None).unwrap_err();
+        assert_eq!(error.kind(), bt_core::BtErrorKind::Internal);
+        assert!(matches!(map_commit_snapshot(false, None).unwrap(), Snapshot::Empty));
+        let snapshot = ClipboardSnapshot::Text("文本".into());
+        assert_eq!(
+            map_commit_snapshot(true, Some(&snapshot)).unwrap(),
+            Snapshot::Text("文本".into())
+        );
+    }
 
     struct FakeClipboard {
         paths: Result<Vec<PathBuf>, BtError>,
