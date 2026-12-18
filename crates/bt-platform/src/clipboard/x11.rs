@@ -234,6 +234,7 @@ struct PreparedFileListSession {
     clipboard: u32,
     targets: u32,
     timestamp: u32,
+    server_time: u32,
     uri_list_atom: u32,
     gnome_atom: u32,
     uri_list: Vec<u8>,
@@ -262,17 +263,19 @@ impl PreparedFileListSession {
                 0,
                 WindowClass::INPUT_OUTPUT,
                 0,
-                &CreateWindowAux::new(),
+                &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
             )
             .map_err(|_| ())?
             .check()
             .map_err(|_| ())?;
+        let server_time = read_server_timestamp(&connection, window)?;
         Ok(Self {
             connection,
             window,
             clipboard,
             targets,
             timestamp,
+            server_time,
             uri_list_atom,
             gnome_atom,
             uri_list,
@@ -280,12 +283,16 @@ impl PreparedFileListSession {
         })
     }
 
-    fn take_ownership(&mut self, cancel: &CancelToken) -> Result<(), BtError> {
+    fn prepared_timestamp(&self) -> u32 {
+        self.server_time
+    }
+
+    fn take_ownership(&mut self, cancel: &CancelToken, timestamp: u32) -> Result<(), BtError> {
         if cancel.is_canceled() {
             return Err(commit_error(BtErrorKind::Canceled, false));
         }
         self.connection
-            .set_selection_owner(self.window, self.clipboard, x11rb::CURRENT_TIME)
+            .set_selection_owner(self.window, self.clipboard, timestamp)
             .map_err(|_| commit_error(BtErrorKind::Io, true))?
             .check()
             .map_err(|_| commit_error(BtErrorKind::Io, true))?;
@@ -297,9 +304,33 @@ impl PreparedFileListSession {
             .map_err(|_| commit_error(BtErrorKind::Io, true))?
             .owner;
         if owner != self.window {
-            return Err(commit_error(BtErrorKind::Io, true));
+            return Err(BtError::busy("剪贴板已更新"));
         }
         Ok(())
+    }
+}
+
+fn read_server_timestamp(connection: &RustConnection, window: u32) -> Result<u32, ()> {
+    let property = intern(connection, b"BT_CLIPBOARD_SERVER_TIME")?;
+    connection
+        .change_property8(PropMode::REPLACE, window, property, AtomEnum::STRING, &[])
+        .map_err(|_| ())?
+        .check()
+        .map_err(|_| ())?;
+    connection.flush().map_err(|_| ())?;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        while let Some(event) = connection.poll_for_event().map_err(|_| ())? {
+            if let Event::PropertyNotify(event) = event {
+                if event.window == window && event.atom == property {
+                    return Ok(event.time);
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(());
+        }
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -313,7 +344,9 @@ trait OwnerSession: Send + 'static {
 
     fn before_takeover(&mut self) {}
 
-    fn take_ownership(&mut self, cancel: &CancelToken) -> Result<(), BtError>;
+    fn prepared_timestamp(&self) -> u32;
+
+    fn take_ownership(&mut self, cancel: &CancelToken, timestamp: u32) -> Result<(), BtError>;
 
     fn serve(self);
 
@@ -321,8 +354,12 @@ trait OwnerSession: Send + 'static {
 }
 
 impl OwnerSession for PreparedFileListSession {
-    fn take_ownership(&mut self, cancel: &CancelToken) -> Result<(), BtError> {
-        PreparedFileListSession::take_ownership(self, cancel)
+    fn prepared_timestamp(&self) -> u32 {
+        PreparedFileListSession::prepared_timestamp(self)
+    }
+
+    fn take_ownership(&mut self, cancel: &CancelToken, timestamp: u32) -> Result<(), BtError> {
+        PreparedFileListSession::take_ownership(self, cancel, timestamp)
     }
 
     fn serve(self) {
@@ -579,17 +616,18 @@ fn run_owner_session<S: OwnerSession>(
     cancel: CancelToken,
     result_tx: SyncSender<Result<(), BtError>>,
 ) {
+    let timestamp = session.prepared_timestamp();
     session.before_takeover();
     if !control.begin_takeover(&cancel) {
-        let _ = result_tx.send(Err(commit_error(BtErrorKind::Canceled, false)));
         session.destroy();
+        let _ = result_tx.send(Err(commit_error(BtErrorKind::Canceled, false)));
         return;
     }
-    match session.take_ownership(&cancel) {
+    match session.take_ownership(&cancel, timestamp) {
         Ok(()) => {
             if !control.finish_takeover(true) {
-                let _ = result_tx.send(Err(commit_error(BtErrorKind::Canceled, true)));
                 session.destroy();
+                let _ = result_tx.send(Err(commit_error(BtErrorKind::Canceled, true)));
                 return;
             }
             let _ = result_tx.send(Ok(()));
@@ -597,8 +635,8 @@ fn run_owner_session<S: OwnerSession>(
         }
         Err(error) => {
             control.finish_takeover(false);
-            let _ = result_tx.send(Err(error));
             session.destroy();
+            let _ = result_tx.send(Err(error));
         }
     }
 }
@@ -684,7 +722,6 @@ mod tests {
     fn isolated_x11_copy_and_paste() {
         let display = std::env::var("BT_TEST_XVFB").expect("仅在隔离显示器中运行");
         assert_eq!(std::env::var("DISPLAY").as_deref(), Ok(display.as_str()));
-        std::env::remove_var("WAYLAND_DISPLAY");
         let clipboard = SystemClipboard;
         let mut last = crate::clipboard::revision().unwrap();
         for _ in 0..12 {
@@ -709,6 +746,7 @@ mod tests {
         takeovers: Mutex<usize>,
         destroyed: Mutex<usize>,
         served: Mutex<usize>,
+        takeover_timestamp: Mutex<Option<u32>>,
     }
 
     struct FakeSession {
@@ -720,6 +758,8 @@ mod tests {
         before_action: Option<Box<dyn FnOnce() + Send>>,
         started_tx: Option<Sender<()>>,
         release: Option<Receiver<()>>,
+        timestamp: u32,
+        foreign_owner: Option<u8>,
         result: Option<Result<(), BtError>>,
     }
 
@@ -734,6 +774,8 @@ mod tests {
                 before_action: None,
                 started_tx: None,
                 release: None,
+                timestamp: 0x1234_5678,
+                foreign_owner: None,
                 result: Some(Ok(())),
             }
         }
@@ -759,10 +801,18 @@ mod tests {
             }
         }
 
-        fn take_ownership(&mut self, _cancel: &CancelToken) -> Result<(), BtError> {
+        fn prepared_timestamp(&self) -> u32 {
+            self.timestamp
+        }
+
+        fn take_ownership(&mut self, _cancel: &CancelToken, timestamp: u32) -> Result<(), BtError> {
+            *self.log.takeover_timestamp.lock().unwrap() = Some(timestamp);
             *self.log.takeovers.lock().unwrap() += 1;
             if let Some(owner) = self.owner.as_ref() {
-                *owner.lock().unwrap() = Some(1);
+                *owner.lock().unwrap() = Some(self.foreign_owner.unwrap_or(1));
+            }
+            if self.foreign_owner.is_some() {
+                return Err(BtError::busy("剪贴板已更新"));
             }
             if let Some(tx) = self.started_tx.take() {
                 let _ = tx.send(());
@@ -932,6 +982,67 @@ mod tests {
             Some(2),
             "清理只销毁自有窗口，不可误清其他客户端已接管的新选区所有者"
         );
+    }
+
+    #[test]
+    fn takeover_uses_prepared_server_timestamp_not_current_time() {
+        let log = Arc::new(FakeLog::default());
+        let session = FakeSession {
+            timestamp: 0x0BAD_5EED,
+            ..FakeSession::new(log.clone())
+        };
+        commit_session(session, &CancelToken::new(), Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            *log.takeover_timestamp.lock().unwrap(),
+            Some(0x0BAD_5EED),
+            "夺权必须使用准备阶段读取的服务器时间戳"
+        );
+        assert_ne!(
+            *log.takeover_timestamp.lock().unwrap(),
+            Some(x11rb::CURRENT_TIME),
+            "不得以 CURRENT_TIME 夺权覆盖核对后的外部新复制"
+        );
+    }
+
+    #[test]
+    fn ownership_mismatch_is_unapplied_failure_and_destroy_finishes_before_result() {
+        let log = Arc::new(FakeLog::default());
+        let owner_state = Arc::new(Mutex::new(None));
+        let session = FakeSession {
+            owner: Some(owner_state.clone()),
+            foreign_owner: Some(2),
+            ..FakeSession::new(log.clone())
+        };
+        let error = commit_session(session, &CancelToken::new(), Duration::from_secs(1)).unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Busy);
+        assert!(error.message().contains("剪贴板已更新"));
+        assert!(!error.maybe_applied(), "未成为所有者不得标记可能已生效");
+        assert_eq!(*log.destroyed.lock().unwrap(), 1, "返回结果前必须已销毁自有窗口");
+        assert_eq!(
+            *owner_state.lock().unwrap(),
+            Some(2),
+            "外部占有的新选区不得被清理动作清除"
+        );
+    }
+
+    #[test]
+    fn cancel_before_takeover_destroys_owned_window_before_returning_result() {
+        let log = Arc::new(FakeLog::default());
+        let armed = Arc::new(AtomicBool::new(false));
+        let check = {
+            let armed = armed.clone();
+            Arc::new(move || armed.load(Ordering::SeqCst)) as WriteCancelCheck
+        };
+        let action_armed = armed.clone();
+        let session = FakeSession {
+            before_action: Some(Box::new(move || action_armed.store(true, Ordering::SeqCst))),
+            ..FakeSession::new(log.clone())
+        };
+        let error = commit_session(session, &CancelToken::from_check(&check), Duration::from_secs(1)).unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Canceled);
+        assert!(!error.maybe_applied());
+        assert_eq!(*log.destroyed.lock().unwrap(), 1, "取消结果返回时自有窗口必须已销毁");
+        assert_eq!(*log.takeovers.lock().unwrap(), 0);
     }
 
     #[test]

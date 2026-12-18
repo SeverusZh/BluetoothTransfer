@@ -1809,7 +1809,7 @@ mod tests {
     }
 
     #[test]
-    fn wayland_empty_snapshot_establishes_baseline_accepts_remote_and_sends_first_local_copy() {
+    fn empty_snapshot_establishes_baseline_accepts_remote_and_sends_first_local_copy() {
         let board = Arc::new(EmptySnapshotBoard::new(Snapshot::Empty));
         let mut watch = Watch::baseline(board.clone()).unwrap();
         assert_eq!(watch.baseline_snapshot, Some(Snapshot::Empty));
