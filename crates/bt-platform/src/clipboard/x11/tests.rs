@@ -4,7 +4,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -31,6 +31,8 @@ const ATOM_TIMESTAMP: u32 = 15;
 const ATOM_DATA_PROPERTY: u32 = 16;
 const ATOM_URI_LIST: u32 = 17;
 const ATOM_SERVER_TIME_PROPERTY: u32 = 19;
+
+static AUTH_READ_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn atom_for(name: &[u8]) -> u32 {
     match name {
@@ -434,6 +436,52 @@ fn incr_receive_ignores_delete_notifications_and_reassembles_chunks() {
 }
 
 #[test]
+fn continuous_unrelated_events_cannot_bypass_absolute_deadline() {
+    let (connection, mut server) = fake_connection(Duration::from_millis(200));
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_server = stop.clone();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let sent_server = sent.clone();
+    let handle = std::thread::spawn(move || {
+        let mut packet = [0u8; 32];
+        packet[0] = 28;
+        packet[2..4].copy_from_slice(&1u16.to_ne_bytes());
+        packet[4..8].copy_from_slice(&4242u32.to_ne_bytes());
+        packet[8..12].copy_from_slice(&4243u32.to_ne_bytes());
+        while !stop_server.load(Ordering::SeqCst) {
+            if server.stream.write_all(&packet).is_err() {
+                break;
+            }
+            sent_server.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let clipboard = X11Clipboard { connection, screen: 0 };
+    let started = Instant::now();
+    let error = clipboard
+        .wait_property_notify(1, 2, Instant::now() + Duration::from_millis(120))
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    assert_eq!(error.kind(), BtErrorKind::Timeout);
+    assert!(elapsed >= Duration::from_millis(100), "应等到截止时间：{elapsed:?}");
+    assert!(
+        elapsed < Duration::from_millis(700),
+        "持续无关事件不得绕过绝对截止：{elapsed:?}"
+    );
+
+    let started = Instant::now();
+    let error = clipboard
+        .wait_selection_notify(1, 2, 3, Instant::now() + Duration::from_millis(80))
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    assert_eq!(error.kind(), BtErrorKind::Timeout);
+    assert!(elapsed < Duration::from_millis(600));
+    assert!(sent.load(Ordering::SeqCst) > 0);
+    stop.store(true, Ordering::SeqCst);
+    drop(clipboard);
+    handle.join().unwrap();
+}
+
+#[test]
 fn x11_read_deadlines_are_bounded() {
     let (connection, _server) = fake_connection(Duration::from_millis(100));
     let clipboard = X11Clipboard { connection, screen: 0 };
@@ -616,9 +664,21 @@ fn targets_via_incr_returns_atom_names() {
                 20 => {
                     match property_index {
                         0 => server.send_get_property_reply(&request, ATOM_INCR, 32, &marker_len.to_ne_bytes(), 0),
-                        1 => server.send_get_property_reply(&request, ATOM_TARGETS, 8, &marker_bytes[..8], 0),
-                        2 => server.send_get_property_reply(&request, ATOM_TARGETS, 8, &marker_bytes[8..], 0),
-                        _ => server.send_get_property_reply(&request, ATOM_TARGETS, 8, &[], 0),
+                        1 => server.send_get_property_reply(
+                            &request,
+                            u32::from(AtomEnum::ATOM),
+                            32,
+                            &marker_bytes[..8],
+                            0,
+                        ),
+                        2 => server.send_get_property_reply(
+                            &request,
+                            u32::from(AtomEnum::ATOM),
+                            32,
+                            &marker_bytes[8..],
+                            0,
+                        ),
+                        _ => server.send_get_property_reply(&request, u32::from(AtomEnum::ATOM), 32, &[], 0),
                     }
                     property_index += 1;
                 }
@@ -644,6 +704,199 @@ fn targets_via_incr_returns_atom_names() {
     assert_eq!(targets, vec!["UTF8_STRING", "text/plain", "image/png"]);
     drop(clipboard);
     handle.join().unwrap();
+}
+
+#[test]
+fn target_expectation_requires_atom_format_and_word_aligned_values() {
+    let targets = PropertyExpectation::targets();
+    assert!(targets
+        .validate_direct(&PropertyValue {
+            type_atom: u32::from(AtomEnum::ATOM),
+            format: 32,
+            value: vec![0; 4],
+        })
+        .is_ok());
+    assert!(targets
+        .validate_direct(&PropertyValue {
+            type_atom: u32::from(AtomEnum::ATOM),
+            format: 32,
+            value: vec![0; 2],
+        })
+        .is_err());
+    assert!(targets
+        .validate_chunk(&PropertyValue {
+            type_atom: ATOM_UTF8,
+            format: 32,
+            value: vec![0; 4],
+        })
+        .is_err());
+    assert!(targets
+        .validate_chunk(&PropertyValue {
+            type_atom: u32::from(AtomEnum::ATOM),
+            format: 8,
+            value: vec![0; 4],
+        })
+        .is_err());
+    let bytes = PropertyExpectation::bytes(ATOM_UTF8, vec![ATOM_UTF8]);
+    assert!(bytes
+        .validate_direct(&PropertyValue {
+            type_atom: ATOM_UTF8,
+            format: 8,
+            value: vec![1],
+        })
+        .is_ok());
+    assert!(bytes
+        .validate_direct(&PropertyValue {
+            type_atom: u32::from(AtomEnum::ATOM),
+            format: 8,
+            value: vec![1],
+        })
+        .is_err());
+    assert!(bytes
+        .validate_direct(&PropertyValue {
+            type_atom: ATOM_UTF8,
+            format: 32,
+            value: vec![0; 4],
+        })
+        .is_err());
+}
+
+#[test]
+fn incr_chunks_reject_wrong_type_and_format_and_clean_property() {
+    for (chunk_type, chunk_format, chunk_value) in [
+        (ATOM_UTF8, 32u8, vec![1u8, 0, 0, 0, 2, 0, 0, 0]),
+        (u32::from(AtomEnum::ATOM), 8u8, vec![1u8, 0, 0, 0, 2, 0, 0, 0]),
+    ] {
+        let (connection, mut server) = fake_connection(Duration::from_millis(200));
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let deletes_server = deletes.clone();
+        let handle = std::thread::spawn(move || {
+            let mut property_index = 0usize;
+            while let Some(request) = server.read_request().unwrap() {
+                match request.opcode {
+                    16 => {
+                        let name = request.intern_name();
+                        server.send_intern_reply(&request, atom_for(&name));
+                    }
+                    23 => server.send_get_selection_owner_reply(&request, 77),
+                    1 | 4 | 43 => {}
+                    24 => server.send_selection_notify(
+                        0,
+                        request.u32_at(4),
+                        request.u32_at(8),
+                        request.u32_at(12),
+                        request.u32_at(16),
+                    ),
+                    20 => {
+                        if property_index == 0 {
+                            server.send_get_property_reply(&request, ATOM_INCR, 32, &8u32.to_ne_bytes(), 0);
+                        } else {
+                            server.send_get_property_reply(&request, chunk_type, chunk_format, &chunk_value, 0);
+                        }
+                        property_index += 1;
+                    }
+                    19 => {
+                        if request.u32_at(8) == ATOM_TARGETS_PROPERTY {
+                            deletes_server.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let window = request.u32_at(4);
+                        let property = request.u32_at(8);
+                        server.send_property_notify(window, property, 0, 1);
+                        server.send_property_notify(window, property, 0, 0);
+                    }
+                    other => panic!("unexpected opcode {other}"),
+                }
+            }
+        });
+        let clipboard = X11Clipboard { connection, screen: 0 };
+        let error = clipboard.targets().unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::InvalidArgument);
+        drop(clipboard);
+        handle.join().unwrap();
+        assert!(deletes.load(Ordering::SeqCst) >= 2, "非法 TARGETS 分块后必须清理属性");
+    }
+
+    let (connection, mut server) = fake_connection(Duration::from_millis(200));
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let deletes_server = deletes.clone();
+    let handle = std::thread::spawn(move || {
+        let mut property_index = 0usize;
+        while let Some(request) = server.read_request().unwrap() {
+            match request.opcode {
+                16 => {
+                    let name = request.intern_name();
+                    server.send_intern_reply(&request, atom_for(&name));
+                }
+                1 | 4 | 43 => {}
+                24 => server.send_selection_notify(
+                    0,
+                    request.u32_at(4),
+                    request.u32_at(8),
+                    request.u32_at(12),
+                    request.u32_at(16),
+                ),
+                20 => {
+                    if property_index == 0 {
+                        server.send_get_property_reply(&request, ATOM_INCR, 32, &1u32.to_ne_bytes(), 0);
+                    } else {
+                        server.send_get_property_reply(&request, u32::from(AtomEnum::ATOM), 8, b"x", 0);
+                    }
+                    property_index += 1;
+                }
+                19 => {
+                    if request.u32_at(8) == ATOM_DATA_PROPERTY {
+                        deletes_server.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let window = request.u32_at(4);
+                    let property = request.u32_at(8);
+                    server.send_property_notify(window, property, 0, 1);
+                    server.send_property_notify(window, property, 0, 0);
+                }
+                other => panic!("unexpected opcode {other}"),
+            }
+        }
+    });
+    let clipboard = X11Clipboard { connection, screen: 0 };
+    let error = clipboard.read_text(&["UTF8_STRING".into()]).unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::InvalidArgument);
+    drop(clipboard);
+    handle.join().unwrap();
+    assert!(deletes.load(Ordering::SeqCst) >= 2, "非法数据分块后必须清理属性");
+
+    let (connection, mut server) = fake_connection(Duration::from_millis(200));
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let deletes_server = deletes.clone();
+    let handle = std::thread::spawn(move || {
+        while let Some(request) = server.read_request().unwrap() {
+            match request.opcode {
+                16 => {
+                    let name = request.intern_name();
+                    server.send_intern_reply(&request, atom_for(&name));
+                }
+                1 | 4 | 43 => {}
+                24 => server.send_selection_notify(
+                    0,
+                    request.u32_at(4),
+                    request.u32_at(8),
+                    request.u32_at(12),
+                    request.u32_at(16),
+                ),
+                20 => server.send_get_property_reply(&request, u32::from(AtomEnum::ATOM), 8, b"text", 0),
+                19 => {
+                    if request.u32_at(8) == ATOM_DATA_PROPERTY {
+                        deletes_server.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                other => panic!("unexpected opcode {other}"),
+            }
+        }
+    });
+    let clipboard = X11Clipboard { connection, screen: 0 };
+    let error = clipboard.read_text(&["UTF8_STRING".into()]).unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Io, "直接属性类型不匹配必须拒绝");
+    drop(clipboard);
+    handle.join().unwrap();
+    assert!(deletes.load(Ordering::SeqCst) >= 1, "非法直接属性也必须清理");
 }
 
 #[test]
@@ -1239,6 +1492,7 @@ fn hostname_resolution_is_single_flight_and_timeout_bounded() {
 
 #[test]
 fn explicit_xauthority_read_failure_is_reported() {
+    let _guard = AUTH_READ_TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
     let missing = std::env::temp_dir().join(format!("bt-x11-missing-xauthority-{}", std::process::id()));
     let previous = std::env::var_os("XAUTHORITY");
     std::env::set_var("XAUTHORITY", &missing);
@@ -1268,6 +1522,87 @@ fn explicit_xauthority_read_failure_is_reported() {
     .unwrap_err();
     assert_eq!(error.kind(), BtErrorKind::Timeout);
     assert!(started.elapsed() < Duration::from_millis(250));
+}
+
+#[test]
+fn blocked_auth_reader_is_bounded_and_recovers_after_release() {
+    let _guard = AUTH_READ_TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let release = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicUsize::new(0));
+    let finished = Arc::new(AtomicUsize::new(0));
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while started.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < wait_deadline, "等待认证读取槽位超时");
+        let release_clone = release.clone();
+        let started_clone = started.clone();
+        let finished_clone = finished.clone();
+        let error = load_auth_with(
+            move || {
+                started_clone.fetch_add(1, Ordering::SeqCst);
+                while !release_clone.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                finished_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            },
+            true,
+            Instant::now() + Duration::from_millis(25),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Timeout);
+    }
+    assert_eq!(started.load(Ordering::SeqCst), 1);
+
+    for _ in 0..3 {
+        let started_clone = started.clone();
+        let call_started = Instant::now();
+        let error = load_auth_with(
+            move || {
+                started_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            },
+            true,
+            Instant::now() + Duration::from_millis(30),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Timeout);
+        assert!(
+            call_started.elapsed() < Duration::from_millis(300),
+            "槽位被占用时重试必须在剩余预算内返回"
+        );
+    }
+    assert_eq!(
+        started.load(Ordering::SeqCst),
+        1,
+        "阻塞认证读取占用槽位时不得继续派生新线程"
+    );
+
+    release.store(true, Ordering::SeqCst);
+    let recover_deadline = Instant::now() + Duration::from_secs(2);
+    let mut recovered = false;
+    while Instant::now() < recover_deadline {
+        let started_clone = started.clone();
+        let result = load_auth_with(
+            move || {
+                started_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(Some((b"MIT-MAGIC-COOKIE-1".to_vec(), vec![7, 8, 9])))
+            },
+            true,
+            Instant::now() + Duration::from_millis(100),
+        );
+        match result {
+            Ok((name, data)) => {
+                assert_eq!(name, b"MIT-MAGIC-COOKIE-1");
+                assert_eq!(data, vec![7, 8, 9]);
+                recovered = true;
+                break;
+            }
+            Err(error) => assert_eq!(error.kind(), BtErrorKind::Timeout),
+        }
+    }
+    assert!(recovered, "阻塞线程释放后认证读取必须恢复");
+    assert_eq!(finished.load(Ordering::SeqCst), 1);
+    assert_eq!(started.load(Ordering::SeqCst), 2);
 }
 
 #[test]

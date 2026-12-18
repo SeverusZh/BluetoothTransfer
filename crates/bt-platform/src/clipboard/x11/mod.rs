@@ -93,8 +93,14 @@ fn wait_event_until<T>(
     deadline: Instant,
     mut poll: impl FnMut() -> Result<Option<T>, BtError>,
 ) -> Result<T, BtError> {
-    loop {
+    with_operation_deadline(connection, deadline, || loop {
+        if Instant::now() >= deadline {
+            return Err(x11_timeout(context));
+        }
         if let Some(value) = poll()? {
+            if Instant::now() >= deadline {
+                return Err(x11_timeout(context));
+            }
             return Ok(value);
         }
         if Instant::now() >= deadline {
@@ -104,7 +110,18 @@ fn wait_event_until<T>(
             .stream()
             .wait_readable_until(deadline)
             .map_err(|error| x11_map(context, error))?;
+    })
+}
+
+fn poll_event_until(connection: &X11Connection, deadline: Instant, context: &str) -> Result<Option<Event>, BtError> {
+    if Instant::now() >= deadline {
+        return Err(x11_timeout(context));
     }
+    let event = connection.poll_for_event().map_err(|error| x11_map(context, error))?;
+    if Instant::now() >= deadline {
+        return Err(x11_timeout(context));
+    }
+    Ok(event)
 }
 
 fn intern(connection: &X11Connection, name: &[u8]) -> Result<u32, BtError> {
@@ -171,10 +188,7 @@ fn read_server_timestamp(connection: &X11Connection, window: u32) -> Result<u32,
         }
         connection.flush().map_err(|error| x11_map("读取服务器时间戳", error))?;
         let timestamp = wait_event_until("读取服务器时间戳", connection, deadline, || {
-            while let Some(event) = connection
-                .poll_for_event()
-                .map_err(|error| x11_map("读取服务器时间戳", error))?
-            {
+            while let Some(event) = poll_event_until(connection, deadline, "读取服务器时间戳")? {
                 if let Event::PropertyNotify(event) = event {
                     if event.window == window && event.atom == property && event.state == Property::NEW_VALUE {
                         return Ok(Some(event.time));
@@ -237,11 +251,12 @@ impl Observer {
     }
 
     fn current(&mut self) -> Option<u64> {
-        with_operation_deadline(&self.connection, deadline_after(X11_OPERATION_TIMEOUT), || {
+        let deadline = deadline_after(X11_OPERATION_TIMEOUT);
+        with_operation_deadline(&self.connection, deadline, || {
             Ok((|| -> Option<u64> {
                 self.connection.get_selection_owner(self.clipboard).ok()?.reply().ok()?;
                 loop {
-                    match self.connection.poll_for_event() {
+                    match poll_event_until(&self.connection, deadline, "读取") {
                         Ok(Some(Event::XfixesSelectionNotify(event))) if event.selection == self.clipboard => {
                             self.serial = self.serial.wrapping_add(1);
                         }
@@ -288,7 +303,64 @@ struct SelectionProperty {
     type_atom: u32,
     format: u8,
     value: Vec<u8>,
-    via_incr: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PropertyKind {
+    AtomList,
+    Bytes,
+}
+
+struct PropertyExpectation {
+    kind: PropertyKind,
+    format: u8,
+    allowed_types: Vec<u32>,
+    canonical_type: u32,
+    invalid_direct_message: &'static str,
+}
+
+impl PropertyExpectation {
+    fn targets() -> Self {
+        Self {
+            kind: PropertyKind::AtomList,
+            format: 32,
+            allowed_types: vec![u32::from(AtomEnum::ATOM)],
+            canonical_type: u32::from(AtomEnum::ATOM),
+            invalid_direct_message: "X11 剪贴板读取失败：TARGETS 格式非法",
+        }
+    }
+
+    fn bytes(target: u32, allowed_types: Vec<u32>) -> Self {
+        Self {
+            kind: PropertyKind::Bytes,
+            format: 8,
+            allowed_types,
+            canonical_type: target,
+            invalid_direct_message: "X11 剪贴板读取失败：属性类型或格式非法",
+        }
+    }
+
+    fn matches(&self, type_atom: u32, format: u8, value: &[u8]) -> bool {
+        format == self.format
+            && self.allowed_types.contains(&type_atom)
+            && (self.kind != PropertyKind::AtomList || value.len().is_multiple_of(4))
+    }
+
+    fn validate_direct(&self, property: &PropertyValue) -> Result<(), BtError> {
+        if self.matches(property.type_atom, property.format, &property.value) {
+            Ok(())
+        } else {
+            Err(BtError::new(BtErrorKind::Io, self.invalid_direct_message))
+        }
+    }
+
+    fn validate_chunk(&self, property: &PropertyValue) -> Result<(), BtError> {
+        if self.matches(property.type_atom, property.format, &property.value) {
+            Ok(())
+        } else {
+            Err(BtError::invalid("X11 INCR 剪贴板格式不受支持"))
+        }
+    }
 }
 
 pub(crate) struct X11Clipboard {
@@ -354,11 +426,7 @@ impl X11Clipboard {
         deadline: Instant,
     ) -> Result<u32, BtError> {
         wait_event_until("读取", &self.connection, deadline, || {
-            while let Some(event) = self
-                .connection
-                .poll_for_event()
-                .map_err(|error| x11_map("读取", error))?
-            {
+            while let Some(event) = poll_event_until(&self.connection, deadline, "读取")? {
                 if let Event::SelectionNotify(event) = event {
                     if event.requestor == window && event.selection == selection && event.target == target {
                         return Ok(Some(event.property));
@@ -371,11 +439,7 @@ impl X11Clipboard {
 
     fn wait_property_notify(&self, window: u32, property: u32, deadline: Instant) -> Result<(), BtError> {
         wait_event_until("读取", &self.connection, deadline, || {
-            while let Some(event) = self
-                .connection
-                .poll_for_event()
-                .map_err(|error| x11_map("读取", error))?
-            {
+            while let Some(event) = poll_event_until(&self.connection, deadline, "读取")? {
                 if let Event::PropertyNotify(event) = event {
                     if event.window == window && event.atom == property && event.state == Property::NEW_VALUE {
                         return Ok(Some(()));
@@ -393,6 +457,7 @@ impl X11Clipboard {
         selection: u32,
         target: u32,
         property: u32,
+        expectation: &PropertyExpectation,
         overall_deadline: Instant,
         max_bytes: usize,
         limit_message: &'static str,
@@ -463,27 +528,24 @@ impl X11Clipboard {
                         }
                     };
                 delete_property_best_effort(&self.connection, window, notify_property);
-                if chunk.format != 8 {
-                    return Err(BtError::invalid("X11 INCR 剪贴板格式不受支持"));
-                }
+                expectation.validate_chunk(&chunk)?;
                 if chunk.value.is_empty() {
                     break;
                 }
                 append_limited(&mut data, &chunk.value, max_bytes, limit_message)?;
             }
             Ok(SelectionProperty {
-                type_atom: incr_atom,
-                format: 32,
+                type_atom: expectation.canonical_type,
+                format: expectation.format,
                 value: data,
-                via_incr: true,
             })
         } else {
             delete_property_best_effort(&self.connection, window, notify_property);
+            expectation.validate_direct(&first)?;
             Ok(SelectionProperty {
                 type_atom: first.type_atom,
                 format: first.format,
                 value: first.value,
-                via_incr: false,
             })
         }
     }
@@ -500,6 +562,16 @@ impl X11Clipboard {
         with_operation_deadline(&self.connection, deadline, || {
             let target = self.atom(target_name.as_bytes())?;
             let property = self.atom(b"BT_CLIPBOARD_DATA")?;
+            let mut allowed_types = vec![target];
+            if is_plain_text_target(target_name) {
+                for legacy in [&b"UTF8_STRING"[..], &b"STRING"[..], &b"TEXT"[..], &b"COMPOUND_TEXT"[..]] {
+                    let atom = self.atom(legacy)?;
+                    if !allowed_types.contains(&atom) {
+                        allowed_types.push(atom);
+                    }
+                }
+            }
+            let expectation = PropertyExpectation::bytes(target, allowed_types);
             let window = create_window(&self.connection, root, EventMask::PROPERTY_CHANGE)?;
             let result = (|| -> Result<Vec<u8>, BtError> {
                 let data = self.request_selection_property(
@@ -507,16 +579,11 @@ impl X11Clipboard {
                     selection,
                     target,
                     property,
+                    &expectation,
                     deadline,
                     max_bytes,
                     limit_message,
                 )?;
-                if !data.via_incr && data.format != 8 {
-                    return Err(BtError::new(
-                        BtErrorKind::Io,
-                        "X11 剪贴板读取失败：属性格式不是 8 位字节",
-                    ));
-                }
                 Ok(data.value)
             })();
             destroy_owned_window(&self.connection, window);
@@ -546,11 +613,13 @@ impl X11Clipboard {
             let result = (|| -> Result<Vec<String>, BtError> {
                 let max_bytes = MAX_TARGETS * 4;
                 let limit_message = "X11 剪贴板读取失败：TARGETS 数量超限";
+                let expectation = PropertyExpectation::targets();
                 let data = self.request_selection_property(
                     window,
                     clipboard,
                     targets_atom,
                     property,
+                    &expectation,
                     deadline,
                     max_bytes,
                     limit_message,
@@ -616,11 +685,7 @@ impl X11Clipboard {
 
 fn parse_target_atoms(data: &SelectionProperty) -> Result<Vec<u32>, BtError> {
     let limit_message = "X11 剪贴板读取失败：TARGETS 数量超限";
-    if !data.via_incr {
-        if data.type_atom != u32::from(AtomEnum::ATOM) || data.format != 32 {
-            return Err(BtError::new(BtErrorKind::Io, "X11 剪贴板读取失败：TARGETS 格式非法"));
-        }
-    } else if data.format != 32 {
+    if data.type_atom != u32::from(AtomEnum::ATOM) || data.format != 32 {
         return Err(BtError::new(BtErrorKind::Io, "X11 剪贴板读取失败：TARGETS 格式非法"));
     }
     if !data.value.len().is_multiple_of(4) {
@@ -639,17 +704,22 @@ fn parse_target_atoms(data: &SelectionProperty) -> Result<Vec<u32>, BtError> {
     Ok(atoms)
 }
 
+const PLAIN_TEXT_MIME_PRIORITY: [&str; 7] = [
+    "UTF8_STRING",
+    "text/plain;charset=utf-8",
+    "text/plain;charset=UTF-8",
+    "text/plain",
+    "TEXT",
+    "STRING",
+    "COMPOUND_TEXT",
+];
+
+fn is_plain_text_target(name: &str) -> bool {
+    PLAIN_TEXT_MIME_PRIORITY.contains(&name)
+}
+
 fn select_plain_text_mime(targets: &[String]) -> Option<&'static str> {
-    const PRIORITY: [&str; 7] = [
-        "UTF8_STRING",
-        "text/plain;charset=utf-8",
-        "text/plain;charset=UTF-8",
-        "text/plain",
-        "TEXT",
-        "STRING",
-        "COMPOUND_TEXT",
-    ];
-    PRIORITY
+    PLAIN_TEXT_MIME_PRIORITY
         .into_iter()
         .find(|mime| targets.iter().any(|target| target == mime))
 }
@@ -909,6 +979,9 @@ fn wait_for_event(connection: &X11Connection, deadline: Option<Instant>) -> Resu
         // 安全性：fd 由存活至本次 poll 返回的 X11Connection 持有。
         let ready = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
         if ready > 0 {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Ok(false);
+            }
             return Ok(true);
         }
         if ready == 0 {
@@ -944,7 +1017,21 @@ impl SelectionServer<'_> {
         target_atoms.push(self.timestamp_atom);
         target_atoms.extend_from_slice(&entry_atoms);
         loop {
-            while let Some(event) = self.connection.poll_for_event().map_err(|_| ())? {
+            let expired = sender.expire(Instant::now());
+            for window in expired {
+                clear_property_event_mask(self.connection, window);
+            }
+            let drain_deadline = deadline_after(X11_OPERATION_TIMEOUT);
+            loop {
+                let event = with_operation_deadline(self.connection, drain_deadline, || {
+                    self.connection
+                        .poll_for_event()
+                        .map_err(|_| BtError::new(BtErrorKind::Io, "X11 服务事件读取失败"))
+                })
+                .map_err(|_| ())?;
+                let Some(event) = event else {
+                    break;
+                };
                 match event {
                     Event::SelectionRequest(request) if request.selection == self.clipboard => {
                         self.handle_selection_request(request, &target_atoms, &entry_atoms, &mut sender);
@@ -960,6 +1047,13 @@ impl SelectionServer<'_> {
                         return Ok(());
                     }
                     _ => {}
+                }
+                let expired_now = sender.expire(Instant::now());
+                for window in expired_now {
+                    clear_property_event_mask(self.connection, window);
+                }
+                if Instant::now() >= drain_deadline {
+                    break;
                 }
             }
             let now = Instant::now();

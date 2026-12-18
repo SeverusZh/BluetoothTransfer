@@ -86,6 +86,9 @@ impl BoundedStream {
             // 安全性：fd 由存活至调用期间的 BoundedStream 持有，pollfd 为有效栈上结构。
             let ready = unsafe { libc::poll(&mut poll_fd, 1, poll_timeout_ms(remaining)) };
             if ready > 0 {
+                if Instant::now() >= target {
+                    return Err(timeout_io_error());
+                }
                 return Ok(());
             }
             if ready == 0 {
@@ -97,6 +100,11 @@ impl BoundedStream {
             }
             return Err(error);
         }
+    }
+
+    fn operation_deadline_expired(&self) -> bool {
+        self.operation_deadline()
+            .is_some_and(|deadline| Instant::now() >= deadline)
     }
 }
 
@@ -126,6 +134,9 @@ impl Stream for BoundedStream {
             // 安全性：fd 由存活至调用期间的 BoundedStream 持有，pollfd 为有效栈上结构。
             let ready = unsafe { libc::poll(&mut poll_fd, 1, poll_timeout_ms(remaining)) };
             if ready > 0 {
+                if Instant::now() >= deadline {
+                    return Err(timeout_io_error());
+                }
                 return Ok(());
             }
             if ready == 0 {
@@ -140,10 +151,16 @@ impl Stream for BoundedStream {
     }
 
     fn read(&self, buf: &mut [u8], fd_storage: &mut Vec<RawFdContainer>) -> io::Result<usize> {
+        if self.operation_deadline_expired() {
+            return Err(timeout_io_error());
+        }
         self.inner.read(buf, fd_storage)
     }
 
     fn write(&self, buf: &[u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
+        if self.operation_deadline_expired() {
+            return Err(timeout_io_error());
+        }
         self.inner.write(buf, fds)
     }
 }
@@ -654,19 +671,73 @@ fn connect_target(target: &X11Target, deadline: Instant) -> io::Result<(DefaultS
     }
 }
 
+const MAX_AUTH_READ_THREADS: usize = 1;
+
+struct AuthReaderPool {
+    active: Mutex<usize>,
+    released: Condvar,
+}
+
+impl AuthReaderPool {
+    const fn new() -> Self {
+        Self {
+            active: Mutex::new(0),
+            released: Condvar::new(),
+        }
+    }
+}
+
+static AUTH_READERS: AuthReaderPool = AuthReaderPool::new();
+
+struct AuthReaderSlot;
+
+impl Drop for AuthReaderSlot {
+    fn drop(&mut self) {
+        let mut active = AUTH_READERS.active.lock().unwrap_or_else(|poison| poison.into_inner());
+        *active = active.saturating_sub(1);
+        AUTH_READERS.released.notify_all();
+    }
+}
+
+fn acquire_auth_reader_slot(deadline: Instant) -> Result<AuthReaderSlot, BtError> {
+    let mut active = AUTH_READERS.active.lock().unwrap_or_else(|poison| poison.into_inner());
+    loop {
+        if *active < MAX_AUTH_READ_THREADS {
+            *active += 1;
+            return Ok(AuthReaderSlot);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(x11_timeout("连接"));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let (guard, wait) = AUTH_READERS
+            .released
+            .wait_timeout(active, remaining)
+            .unwrap_or_else(|poison| poison.into_inner());
+        active = guard;
+        if wait.timed_out() && Instant::now() >= deadline {
+            return Err(x11_timeout("连接"));
+        }
+    }
+}
+
 pub(crate) fn load_auth_with(
     getter: impl FnOnce() -> io::Result<Option<(Vec<u8>, Vec<u8>)>> + Send + 'static,
     explicit: bool,
     deadline: Instant,
 ) -> Result<(Vec<u8>, Vec<u8>), BtError> {
+    let slot = acquire_auth_reader_slot(deadline)?;
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
+        drop(slot);
         return Err(x11_timeout("连接"));
     }
     let (sender, receiver) = sync_channel(1);
     let handle = std::thread::Builder::new()
         .name("bt-x11-auth".into())
         .spawn(move || {
+            let _slot = slot;
             let _ = sender.send(getter());
         })
         .map_err(|error| x11_unsupported(format!("启动 X11 认证读取线程失败：{error}")))?;
