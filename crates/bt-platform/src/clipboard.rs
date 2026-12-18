@@ -11,6 +11,10 @@ use bt_core::BtError;
 /// 写入取消检查：返回 true 表示已撤权或停机，提交阶段不得继续夺权或发布。
 pub type WriteCancelCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// 剪贴板单份载荷的共享上限（64 MiB）：写入准备与读取端共用。
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) const CLIPBOARD_MAX_BYTES: usize = 64 * 1024 * 1024;
+
 /// 序号只在同一观察线程内比较。平台没有变更通知时使用内容比较。
 #[cfg(windows)]
 pub fn revision() -> Option<u64> {
@@ -24,7 +28,23 @@ mod x11;
 
 #[cfg(any(target_os = "linux", test))]
 fn linux_display_supports_x11(display: Option<&std::ffi::OsStr>) -> bool {
-    display.is_some_and(|value| !value.is_empty())
+    let Some(display) = display else {
+        return false;
+    };
+    if display.is_empty() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some(text) = display.to_str() else {
+            return false;
+        };
+        x11rb::reexports::x11rb_protocol::parse_display::parse_display(Some(text)).is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -35,9 +55,14 @@ fn linux_clipboard_supported(
     if linux_display_supports_x11(display) {
         Ok(())
     } else {
+        let reason = if display.is_some_and(|value| !value.is_empty()) {
+            "DISPLAY 非法"
+        } else {
+            "未检测到 DISPLAY"
+        };
         Err(BtError::new(
             bt_core::BtErrorKind::Unsupported,
-            "Linux 剪贴板当前需要 X11/XWayland（未检测到 DISPLAY）",
+            format!("Linux 剪贴板当前需要 X11/XWayland（{reason}）"),
         ))
     }
 }
@@ -47,7 +72,15 @@ fn ensure_linux_clipboard_supported() -> Result<(), BtError> {
     linux_clipboard_supported(
         std::env::var_os("DISPLAY").as_deref(),
         std::env::var_os("WAYLAND_DISPLAY").as_deref(),
-    )
+    )?;
+    x11rb::reexports::x11rb_protocol::parse_display::parse_display(None)
+        .map(|_| ())
+        .map_err(|error| {
+            BtError::new(
+                bt_core::BtErrorKind::Unsupported,
+                format!("Linux 剪贴板当前需要 X11/XWayland（DISPLAY 非法：{error}）"),
+            )
+        })
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -240,6 +273,40 @@ impl SystemClipboard {
     ) -> Result<(), BtError> {
         let mut prepared = self.prepare_write(content)?;
         prepared.commit(snapshot_needed, check)
+    }
+
+    /// 轻量能力检查：不建立连接、不读取剪贴板内容。
+    pub fn capability(&self) -> Result<(), BtError> {
+        clipboard_capability()
+    }
+
+    /// 单次持锁、单次连接、单次 TARGETS 查询后读取共享内容（文件优先，其次纯文本）。
+    pub fn read_share_content(&self) -> Result<Option<ClipboardContent>, BtError> {
+        #[cfg(target_os = "linux")]
+        {
+            ensure_linux_clipboard_supported()?;
+            let _guard = linux_clipboard_lock()?;
+            let clipboard = x11::X11Clipboard::open()?;
+            let targets = clipboard.targets()?;
+            let mut reader = X11SnapshotReader { clipboard: &clipboard };
+            read_linux_share_content(Ok(targets), &mut reader)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let clipboard = shared_clipboard()?;
+            let mut clipboard = clipboard.lock().map_err(|_| BtError::internal("剪贴板锁被投毒"))?;
+            match clipboard.get().file_list() {
+                Ok(paths) if !paths.is_empty() => return Ok(Some(ClipboardContent::Paths(paths))),
+                Ok(_) => {}
+                Err(arboard::Error::ContentNotAvailable) => {}
+                Err(error) => return Err(clipboard_error("读取文件列表", error)),
+            }
+            match clipboard.get().text() {
+                Ok(text) => Ok(Some(ClipboardContent::Text(text))),
+                Err(arboard::Error::ContentNotAvailable) => Ok(None),
+                Err(error) => Err(clipboard_error("读取文本", error)),
+            }
+        }
     }
 }
 
@@ -527,6 +594,26 @@ fn read_linux_snapshot<R: SnapshotReader>(
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn read_linux_share_content<R: SnapshotReader>(
+    targets: Result<Vec<String>, BtError>,
+    reader: &mut R,
+) -> Result<Option<ClipboardContent>, BtError> {
+    let targets = targets?;
+    match classify_clipboard_targets(&targets) {
+        LinuxTargetPlan::Files => {
+            let paths = reader.read_files(&targets)?;
+            if paths.is_empty() {
+                Err(clipboard_read_error("剪贴板文件列表为空"))
+            } else {
+                Ok(Some(ClipboardContent::Paths(paths)))
+            }
+        }
+        LinuxTargetPlan::PlainText => Ok(Some(ClipboardContent::Text(reader.read_text(&targets)?))),
+        LinuxTargetPlan::Other | LinuxTargetPlan::Empty => Ok(None),
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn read_linux_snapshot_x11() -> Result<ClipboardSnapshot, BtError> {
     ensure_linux_clipboard_supported()?;
@@ -536,31 +623,43 @@ fn read_linux_snapshot_x11() -> Result<ClipboardSnapshot, BtError> {
     read_linux_snapshot(Ok(targets), &mut reader)
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn validate_linux_payload_len(len: usize) -> Result<(), BtError> {
+    if len > CLIPBOARD_MAX_BYTES {
+        Err(BtError::invalid("剪贴板内容超过 64MB 上限"))
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn prepare_linux_selection(content: &ClipboardContent) -> Result<x11::PreparedSelection, BtError> {
-    let targets = match content {
+    let mut targets: Vec<(String, Arc<[u8]>)> = Vec::new();
+    match content {
         ClipboardContent::Text(text) => {
-            let bytes = text.as_bytes().to_vec();
-            let mut targets = vec![
-                ("UTF8_STRING".to_string(), bytes.clone()),
-                ("text/plain;charset=utf-8".to_string(), bytes.clone()),
-                ("text/plain".to_string(), bytes.clone()),
-                ("TEXT".to_string(), bytes),
-            ];
+            validate_linux_payload_len(text.len())?;
+            let bytes: Arc<[u8]> = Arc::from(text.as_bytes());
+            targets.push(("UTF8_STRING".to_string(), bytes.clone()));
+            targets.push(("text/plain;charset=utf-8".to_string(), bytes.clone()));
+            targets.push(("text/plain".to_string(), bytes.clone()));
+            targets.push(("TEXT".to_string(), bytes.clone()));
             if text.is_ascii() {
-                targets.push(("STRING".to_string(), text.as_bytes().to_vec()));
+                targets.push(("STRING".to_string(), bytes));
             }
-            targets
         }
         ClipboardContent::Paths(paths) => {
-            let payload = encode_linux_file_payload(paths);
-            vec![
-                ("text/uri-list".to_string(), payload.uri_list),
-                ("x-special/gnome-copied-files".to_string(), payload.gnome),
-            ]
+            let payload = encode_linux_file_payload(paths)?;
+            validate_linux_payload_len(payload.uri_list.len())?;
+            validate_linux_payload_len(payload.gnome.len())?;
+            targets.push(("text/uri-list".to_string(), Arc::from(payload.uri_list)));
+            targets.push(("x-special/gnome-copied-files".to_string(), Arc::from(payload.gnome)));
         }
-        ClipboardContent::Image(image) => vec![("image/png".to_string(), encode_png_image(image)?)],
-    };
+        ClipboardContent::Image(image) => {
+            let png = encode_png_image(image)?;
+            validate_linux_payload_len(png.len())?;
+            targets.push(("image/png".to_string(), Arc::from(png)));
+        }
+    }
     x11::PreparedSelection::prepare(targets)
 }
 
@@ -612,12 +711,15 @@ fn commit_linux_selection(
 
 #[cfg(any(target_os = "linux", test))]
 fn encode_png_image(image: &ClipboardImage) -> Result<Vec<u8>, BtError> {
-    let buffer = image::RgbaImage::from_raw(image.width as u32, image.height as u32, image.rgba.clone())
-        .ok_or_else(|| BtError::invalid("图片尺寸与像素数据不一致"))?;
+    if image.width == 0 || image.height == 0 || image.rgba.len() != image.width * image.height * 4 {
+        return Err(BtError::invalid("图片尺寸与像素数据不一致"));
+    }
+    use image::ImageEncoder;
+    let width = u32::try_from(image.width).map_err(|_| BtError::invalid("图片尺寸超出支持范围"))?;
+    let height = u32::try_from(image.height).map_err(|_| BtError::invalid("图片尺寸超出支持范围"))?;
     let mut bytes = Vec::new();
-    let mut cursor = std::io::Cursor::new(&mut bytes);
-    buffer
-        .write_to(&mut cursor, image::ImageFormat::Png)
+    image::codecs::png::PngEncoder::new(&mut bytes)
+        .write_image(&image.rgba, width, height, image::ExtendedColorType::Rgba8)
         .map_err(|error| BtError::new(bt_core::BtErrorKind::Io, format!("图片编码失败：{error}")))?;
     Ok(bytes)
 }
@@ -655,26 +757,36 @@ fn check_before_publish<T>(
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn encode_linux_file_payload(paths: &[PathBuf]) -> LinuxFilePayload {
-    let uris: Vec<String> = paths.iter().map(|path| file_uri(path)).collect();
-    let uri_list = uris.join("\r\n").into_bytes();
+fn encode_linux_file_payload(paths: &[PathBuf]) -> Result<LinuxFilePayload, BtError> {
+    let mut uris = Vec::with_capacity(paths.len());
+    for path in paths {
+        uris.push(file_uri(path)?);
+    }
+    let mut uri_list = uris.join("\r\n").into_bytes();
+    if !uris.is_empty() {
+        uri_list.extend_from_slice(b"\r\n");
+    }
     let mut gnome = String::from("copy\n");
     for uri in &uris {
         gnome.push_str(uri);
         gnome.push('\n');
     }
-    LinuxFilePayload {
+    Ok(LinuxFilePayload {
         uri_list,
         gnome: gnome.into_bytes(),
-    }
+    })
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn file_uri(path: &Path) -> String {
+fn file_uri(path: &Path) -> Result<String, BtError> {
     #[cfg(unix)]
     let bytes = {
         use std::os::unix::ffi::OsStrExt;
-        path.as_os_str().as_bytes().to_vec()
+        let bytes = path.as_os_str().as_bytes();
+        if !bytes.starts_with(b"/") {
+            return Err(BtError::invalid("待复制文件路径不是绝对路径"));
+        }
+        bytes.to_vec()
     };
     #[cfg(not(unix))]
     let bytes = path.to_string_lossy().as_bytes().to_vec();
@@ -707,7 +819,7 @@ fn file_uri(path: &Path) -> String {
             encoded.push(char::from(byte));
         }
     }
-    encoded
+    Ok(encoded)
 }
 
 fn clipboard_read_error(message: &'static str) -> BtError {
@@ -1412,17 +1524,22 @@ pub fn platform_clipboard() -> Box<dyn Clipboard> {
     Box::new(SystemClipboard)
 }
 
-/// 在界面线程预热剪贴板，避免首次操作发生在后台线程导致 Linux 选区归属异常。
-#[cfg(target_os = "linux")]
-pub fn warmup() -> Result<(), BtError> {
-    ensure_linux_clipboard_supported()
+/// 轻量剪贴板能力检查：Linux 只校验 DISPLAY 语法，非 Linux 只初始化共享实例，不读取内容。
+pub fn clipboard_capability() -> Result<(), BtError> {
+    #[cfg(target_os = "linux")]
+    {
+        ensure_linux_clipboard_supported()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = shared()?;
+        Ok(())
+    }
 }
 
-#[cfg(not(target_os = "linux"))]
+/// 预热剪贴板能力检查；实际连接与选区由各次操作按需建立。
 pub fn warmup() -> Result<(), BtError> {
-    let clipboard = shared_clipboard()?;
-    let _guard = clipboard.lock().map_err(|_| BtError::internal("剪贴板锁被投毒"))?;
-    Ok(())
+    clipboard_capability()
 }
 
 /// 把 PNG/JPEG 等常见图片读成 RGBA；超过 64MB 不解码，避免占用大量内存。
@@ -1455,10 +1572,12 @@ pub fn save_png(path: &Path, image: &ClipboardImage) -> Result<(), BtError> {
             std::fs::create_dir_all(parent)?;
         }
     }
-    let buffer = image::RgbaImage::from_raw(image.width as u32, image.height as u32, image.rgba.clone())
-        .ok_or_else(|| BtError::invalid("图片尺寸与像素数据不一致"))?;
-    buffer
-        .save_with_format(path, image::ImageFormat::Png)
+    use image::ImageEncoder;
+    let width = u32::try_from(image.width).map_err(|_| BtError::invalid("图片尺寸超出支持范围"))?;
+    let height = u32::try_from(image.height).map_err(|_| BtError::invalid("图片尺寸超出支持范围"))?;
+    let file = std::fs::File::create(path)?;
+    image::codecs::png::PngEncoder::new(std::io::BufWriter::new(file))
+        .write_image(&image.rgba, width, height, image::ExtendedColorType::Rgba8)
         .map_err(|error| BtError::new(bt_core::BtErrorKind::Io, format!("写入图片失败：{error}")))
 }
 
@@ -1669,6 +1788,18 @@ mod tests {
         assert!(unsupported.message().contains("X11/XWayland"));
         let empty = linux_clipboard_supported(Some(OsStr::new("")), Some(OsStr::new("wayland-0"))).unwrap_err();
         assert_eq!(empty.kind(), bt_core::BtErrorKind::Unsupported);
+        #[cfg(target_os = "linux")]
+        {
+            let malformed = linux_clipboard_supported(Some(OsStr::new("bad-display")), None).unwrap_err();
+            assert_eq!(malformed.kind(), bt_core::BtErrorKind::Unsupported);
+            assert!(malformed.message().contains("X11/XWayland"));
+            assert_eq!(
+                revision_for_display(Some(OsStr::new("bad-display")), None, || panic!(
+                    "非法 DISPLAY 不得访问 X11"
+                )),
+                None
+            );
+        }
         assert_eq!(
             revision_for_display(Some(OsStr::new(":0")), Some(OsStr::new("wayland-0")), || Some(42)),
             Some(42),
@@ -1707,10 +1838,11 @@ mod tests {
 
     #[test]
     fn linux_file_list_payload_encodes_all_files_and_rejects_missing_paths() {
-        let payload = encode_linux_file_payload(&[PathBuf::from("/tmp/空 格/a.txt"), PathBuf::from("/tmp/b#c.txt")]);
+        let payload =
+            encode_linux_file_payload(&[PathBuf::from("/tmp/空 格/a.txt"), PathBuf::from("/tmp/b#c.txt")]).unwrap();
         assert_eq!(
             String::from_utf8(payload.uri_list.clone()).unwrap(),
-            "file:///tmp/%E7%A9%BA%20%E6%A0%BC/a.txt\r\nfile:///tmp/b%23c.txt"
+            "file:///tmp/%E7%A9%BA%20%E6%A0%BC/a.txt\r\nfile:///tmp/b%23c.txt\r\n"
         );
         assert_eq!(
             String::from_utf8(payload.gnome.clone()).unwrap(),
@@ -1728,7 +1860,7 @@ mod tests {
         let ClipboardContent::Paths(paths) = normalized else {
             panic!("应保留文件列表");
         };
-        let encoded = encode_linux_file_payload(&paths);
+        let encoded = encode_linux_file_payload(&paths).unwrap();
         let uri_text = String::from_utf8(encoded.uri_list.clone()).unwrap();
         assert_eq!(uri_text.lines().count(), 2, "所有文件必须全部编码，不得静默跳过");
         assert!(uri_text.contains("%E7%AC%AC%E4%B8%80%20%E4%B8%AA.txt"));
@@ -1749,7 +1881,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_file_commit_checks_before_publishing_preencoded_bytes_only() {
-        let mut payload = encode_linux_file_payload(&[PathBuf::from("/tmp/a b.txt"), PathBuf::from("/tmp/文件.txt")]);
+        let mut payload =
+            encode_linux_file_payload(&[PathBuf::from("/tmp/a b.txt"), PathBuf::from("/tmp/文件.txt")]).unwrap();
         let order = std::cell::RefCell::new(Vec::new());
         check_before_publish(
             Some(&ClipboardSnapshot::Empty),
@@ -1786,6 +1919,88 @@ mod tests {
         assert!(!error.maybe_applied());
         assert!(discarded.get(), "最终核对失败必须清理预建 X11 资源");
         assert!(!blocked.get(), "最终核对失败后不得夺权或发布载荷");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_file_uri_rejects_relative_path_and_encodes_non_utf8() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let error = file_uri(Path::new("relative/path.txt")).unwrap_err();
+        assert_eq!(error.kind(), bt_core::BtErrorKind::InvalidArgument);
+        let path = PathBuf::from(OsString::from_vec(b"/tmp/\xFF".to_vec()));
+        assert_eq!(file_uri(&path).unwrap(), "file:///tmp/%FF");
+    }
+
+    #[test]
+    fn linux_share_content_reads_files_first_and_never_double_reads() {
+        let mut reader = FakeSnapshotReader::new(
+            Ok(vec![PathBuf::from("/tmp/a")]),
+            Err(clipboard_read_error("不应读取纯文本")),
+        );
+        let content =
+            read_linux_share_content(Ok(vec!["text/uri-list".into(), "UTF8_STRING".into()]), &mut reader).unwrap();
+        assert_eq!(content, Some(ClipboardContent::Paths(vec![PathBuf::from("/tmp/a")])));
+        assert_eq!(reader.file_reads.get(), 1);
+        assert_eq!(reader.text_reads.get(), 0);
+
+        let mut reader = FakeSnapshotReader::new(Ok(vec![]), Ok("共享文本".into()));
+        let content = read_linux_share_content(Ok(vec!["UTF8_STRING".into()]), &mut reader).unwrap();
+        assert_eq!(content, Some(ClipboardContent::Text("共享文本".into())));
+        assert_eq!(reader.file_reads.get(), 0);
+        assert_eq!(reader.text_reads.get(), 1);
+
+        let mut reader = FakeSnapshotReader::new(Ok(vec![PathBuf::from("/tmp/不应读取")]), Ok("不应读取".into()));
+        assert_eq!(
+            read_linux_share_content(Ok(vec!["text/html".into()]), &mut reader).unwrap(),
+            None
+        );
+        assert_eq!(reader.file_reads.get(), 0);
+        assert_eq!(reader.text_reads.get(), 0);
+        assert_eq!(read_linux_share_content(Ok(vec![]), &mut reader).unwrap(), None);
+        assert_eq!(reader.text_reads.get(), 0);
+
+        let mut reader = FakeSnapshotReader::new(Ok(vec![]), Ok("不应读取".into()));
+        assert_eq!(
+            read_linux_share_content(Ok(vec!["text/uri-list".into()]), &mut reader)
+                .unwrap_err()
+                .kind(),
+            bt_core::BtErrorKind::Io,
+            "文件 target 返回空列表必须报错而非降级"
+        );
+        assert_eq!(reader.text_reads.get(), 0);
+    }
+
+    #[test]
+    fn linux_payload_size_limit_is_shared_64mb_constant() {
+        assert_eq!(CLIPBOARD_MAX_BYTES, 64 * 1024 * 1024);
+        validate_linux_payload_len(CLIPBOARD_MAX_BYTES).unwrap();
+        let error = validate_linux_payload_len(CLIPBOARD_MAX_BYTES + 1).unwrap_err();
+        assert_eq!(error.kind(), bt_core::BtErrorKind::InvalidArgument);
+        assert!(!error.maybe_applied());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_capability_checks_display_without_connecting_or_reading_content() {
+        let previous = std::env::var_os("DISPLAY");
+        std::env::set_var("DISPLAY", ":599");
+        let valid = clipboard_capability();
+        assert!(
+            valid.is_ok(),
+            "语法合法的 DISPLAY 即使没有 X 服务器也必须通过轻量能力检查，证明零 socket I/O"
+        );
+        let clipboard = SystemClipboard;
+        assert!(clipboard.capability().is_ok());
+        assert!(warmup().is_ok());
+        std::env::set_var("DISPLAY", "bad-display");
+        let invalid = clipboard_capability().unwrap_err();
+        assert_eq!(invalid.kind(), bt_core::BtErrorKind::Unsupported);
+        assert!(invalid.message().contains("X11/XWayland"));
+        match previous {
+            Some(value) => std::env::set_var("DISPLAY", value),
+            None => std::env::remove_var("DISPLAY"),
+        }
     }
 
     #[test]
