@@ -181,11 +181,17 @@ struct ActiveRequest {
     cancel: async_channel::Sender<()>,
 }
 
+#[derive(Default)]
+struct ActiveRequests {
+    active: Vec<ActiveRequest>,
+    early_cancel: bool,
+}
+
 struct Agent {
     prompt_handler: Arc<Mutex<Option<PromptHandler>>>,
     cancel_handler: Arc<Mutex<Option<PromptCancelHandler>>>,
     active_pair_target: Arc<Mutex<Option<DeviceId>>>,
-    active_requests: Mutex<Vec<ActiveRequest>>,
+    active_requests: Mutex<ActiveRequests>,
 }
 
 impl Agent {
@@ -193,17 +199,22 @@ impl Agent {
         let token = PairRequestToken::new();
         let (cancel_tx, cancel_rx) = async_channel::bounded(1);
         if let Ok(mut slot) = self.active_requests.lock() {
-            slot.push(ActiveRequest {
-                token: token.clone(),
-                cancel: cancel_tx,
-            });
+            if slot.early_cancel {
+                slot.early_cancel = false;
+                token.cancel();
+            } else {
+                slot.active.push(ActiveRequest {
+                    token: token.clone(),
+                    cancel: cancel_tx,
+                });
+            }
         }
         (token, cancel_rx)
     }
 
     fn remove_request(&self, id: u64) {
         if let Ok(mut slot) = self.active_requests.lock() {
-            slot.retain(|request| request.token.id() != id);
+            slot.active.retain(|request| request.token.id() != id);
         }
     }
 
@@ -259,7 +270,15 @@ impl Agent {
             .active_requests
             .lock()
             .ok()
-            .map(|mut slot| std::mem::take(&mut *slot))
+            .map(|mut slot| {
+                if slot.active.is_empty() {
+                    slot.early_cancel = true;
+                    Vec::new()
+                } else {
+                    slot.early_cancel = false;
+                    std::mem::take(&mut slot.active)
+                }
+            })
             .unwrap_or_default();
         let handler = self.cancel_handler.lock().ok().and_then(|slot| slot.clone());
         for request in active {
@@ -517,7 +536,7 @@ impl BlueZTransport {
                     prompt_handler: prompt_handler.clone(),
                     cancel_handler: prompt_cancel_handler.clone(),
                     active_pair_target: active_pair_target.clone(),
-                    active_requests: Mutex::new(Vec::new()),
+                    active_requests: Mutex::new(ActiveRequests::default()),
                 },
             );
             let manager =
@@ -1682,7 +1701,7 @@ mod tests {
             })))),
             cancel_handler: Arc::new(Mutex::new(None)),
             active_pair_target: Arc::new(Mutex::new(None)),
-            active_requests: Mutex::new(Vec::new()),
+            active_requests: Mutex::new(ActiveRequests::default()),
         };
         let device = OwnedObjectPath::try_from("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01").unwrap();
         assert!(futures_lite::future::block_on(agent.request_confirmation(device, 123456)).is_ok());
@@ -1695,7 +1714,7 @@ mod tests {
             prompt_handler: Arc::new(Mutex::new(Some(Arc::new(|_prompt: PairPrompt| PairAnswer::Reject)))),
             cancel_handler: Arc::new(Mutex::new(None)),
             active_pair_target: Arc::new(Mutex::new(None)),
-            active_requests: Mutex::new(Vec::new()),
+            active_requests: Mutex::new(ActiveRequests::default()),
         };
         let device = OwnedObjectPath::try_from("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01").unwrap();
         assert!(futures_lite::future::block_on(agent.request_confirmation(device, 123456)).is_err());
@@ -1711,7 +1730,7 @@ mod tests {
                 flag.lock().unwrap().push(token.id());
             })))),
             active_pair_target: Arc::new(Mutex::new(None)),
-            active_requests: Mutex::new(Vec::new()),
+            active_requests: Mutex::new(ActiveRequests::default()),
         };
         let (token, cancel_rx) = agent.register_request();
         agent.cancel_pending();
@@ -1743,6 +1762,60 @@ mod tests {
     }
 
     #[test]
+    fn agent_early_cancel_before_registration_latches_and_rejects_next_request() {
+        let canceled = Arc::new(Mutex::new(Vec::new()));
+        let flag = canceled.clone();
+        let agent = Agent {
+            prompt_handler: Arc::new(Mutex::new(None)),
+            cancel_handler: Arc::new(Mutex::new(Some(Arc::new(move |token: PairRequestToken| {
+                flag.lock().unwrap().push(token.id());
+            })))),
+            active_pair_target: Arc::new(Mutex::new(None)),
+            active_requests: Mutex::new(ActiveRequests::default()),
+        };
+        agent.cancel_pending();
+        let (token, cancel_rx) = agent.register_request();
+        assert!(token.is_canceled(), "早到 Cancel 必须在随后登记时锁存取消");
+        assert!(canceled.lock().unwrap().is_empty(), "未登记请求不应触发取消回调");
+        assert!(
+            agent.active_requests.lock().unwrap().active.is_empty(),
+            "早取消不得遗留 active_requests"
+        );
+        let (result_tx, result_rx) = async_channel::bounded(1);
+        result_tx.try_send(PairAnswer::Accept).unwrap();
+        assert_eq!(
+            futures_lite::future::block_on(await_pair_answer(&token, &cancel_rx, &result_rx)),
+            PairAnswer::Reject,
+            "早取消锁存的请求即使应答就绪也必须拒绝"
+        );
+        let called = Arc::new(AtomicBool::new(false));
+        let called_thread = called.clone();
+        let handler: PromptHandler = Arc::new(move |_prompt: PairPrompt| {
+            called_thread.store(true, Ordering::SeqCst);
+            PairAnswer::Accept
+        });
+        let (prompt_tx, _prompt_rx) = async_channel::bounded(1);
+        assert!(
+            !agent.spawn_prompt(
+                handler,
+                PairPrompt {
+                    device: DeviceId::from_bytes([0u8; 6]),
+                    kind: PairPromptKind::Confirm,
+                    active_pairing: false,
+                    request: token,
+                },
+                prompt_tx,
+            ),
+            "早取消锁存的请求不得调用 PromptHandler"
+        );
+        let (next_token, _next_cancel_rx) = agent.register_request();
+        assert!(!next_token.is_canceled(), "早取消锁存是一次性的，不得污染后续新请求");
+        assert_eq!(agent.active_requests.lock().unwrap().active.len(), 1);
+        agent.remove_request(next_token.id());
+        assert!(agent.active_requests.lock().unwrap().active.is_empty());
+    }
+
+    #[test]
     fn agent_async_request_yields_and_cancel_unblocks_while_handler_waits() {
         let (entered_tx, entered_rx) = async_channel::bounded(1);
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -1759,7 +1832,7 @@ mod tests {
                 let _ = release_tx.send(());
             })))),
             active_pair_target: Arc::new(Mutex::new(None)),
-            active_requests: Mutex::new(Vec::new()),
+            active_requests: Mutex::new(ActiveRequests::default()),
         });
         let device = OwnedObjectPath::try_from("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01").unwrap();
         let cancel_agent = agent.clone();
@@ -1893,7 +1966,7 @@ mod tests {
             })))),
             cancel_handler: Arc::new(Mutex::new(None)),
             active_pair_target: Arc::new(Mutex::new(None)),
-            active_requests: Mutex::new(Vec::new()),
+            active_requests: Mutex::new(ActiveRequests::default()),
         });
         let device = OwnedObjectPath::try_from("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01").unwrap();
         let cancel_agent = agent.clone();

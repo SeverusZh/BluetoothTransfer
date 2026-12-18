@@ -1,19 +1,64 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crossbeam_channel::{unbounded, Receiver, TryRecvError};
 
+#[derive(Debug)]
+pub struct InputLine {
+    pub seq: u64,
+    pub text: String,
+}
+
+impl Drop for InputLine {
+    fn drop(&mut self) {
+        scrub_secret(&mut self.text);
+    }
+}
+
+/// 覆写并清空可能包含 PIN 或提示应答的字符串，避免原文留在堆内存或错误路径中。
+pub(crate) fn scrub_secret(text: &mut String) {
+    if text.is_empty() {
+        return;
+    }
+    // 安全性：把原 UTF-8 字节全部覆写为零字节（合法 UTF-8）后再清空。
+    unsafe {
+        text.as_bytes_mut().fill(0);
+    }
+    text.clear();
+}
+
 pub enum LineStatus {
-    Line(std::io::Result<String>),
+    Line(std::io::Result<InputLine>),
     Empty,
     Closed,
 }
 
+struct RawLine {
+    seq: u64,
+    result: std::io::Result<String>,
+}
+
+impl RawLine {
+    fn into_result(self) -> std::io::Result<InputLine> {
+        self.result.map(|text| InputLine { seq: self.seq, text })
+    }
+
+    fn discard(self) {
+        if let Ok(mut text) = self.result {
+            scrub_secret(&mut text);
+        }
+    }
+}
+
 struct SharedInputInner {
     reader: Mutex<Option<Box<dyn Read + Send>>>,
-    lines: OnceLock<Receiver<std::io::Result<String>>>,
-    unread: Mutex<VecDeque<std::io::Result<String>>>,
+    lines: OnceLock<Receiver<RawLine>>,
+    next_seq: Arc<AtomicU64>,
+    staged: Mutex<VecDeque<RawLine>>,
+    retired: Mutex<Vec<(u64, u64)>>,
+    prompts_started: AtomicU64,
 }
 
 /// 终端输入的唯一读取者；REPL 与交互配对共享同一行通道，非交互路径按需启动。
@@ -28,7 +73,10 @@ impl SharedInput {
             inner: Arc::new(SharedInputInner {
                 reader: Mutex::new(Some(Box::new(reader))),
                 lines: OnceLock::new(),
-                unread: Mutex::new(VecDeque::new()),
+                next_seq: Arc::new(AtomicU64::new(1)),
+                staged: Mutex::new(VecDeque::new()),
+                retired: Mutex::new(Vec::new()),
+                prompts_started: AtomicU64::new(0),
             }),
         }
     }
@@ -38,11 +86,12 @@ impl SharedInput {
         STDIN.get_or_init(|| Self::from_reader(std::io::stdin())).clone()
     }
 
-    fn lines(&self) -> &Receiver<std::io::Result<String>> {
+    fn lines(&self) -> &Receiver<RawLine> {
         self.inner.lines.get_or_init(|| {
             let (tx, rx) = unbounded();
             let reader = self.inner.reader.lock().ok().and_then(|mut slot| slot.take());
             if let Some(reader) = reader {
+                let next_seq = self.inner.next_seq.clone();
                 let _ = std::thread::Builder::new().name("bt-input".into()).spawn(move || {
                     let mut reader = BufReader::new(reader);
                     loop {
@@ -50,12 +99,17 @@ impl SharedInput {
                         match reader.read_line(&mut line) {
                             Ok(0) => break,
                             Ok(_) => {
-                                if tx.send(Ok(line)).is_err() {
+                                let seq = next_seq.fetch_add(1, Ordering::SeqCst);
+                                if tx.send(RawLine { seq, result: Ok(line) }).is_err() {
                                     break;
                                 }
                             }
                             Err(error) => {
-                                let _ = tx.send(Err(error));
+                                let seq = next_seq.fetch_add(1, Ordering::SeqCst);
+                                let _ = tx.send(RawLine {
+                                    seq,
+                                    result: Err(error),
+                                });
                                 break;
                             }
                         }
@@ -70,31 +124,359 @@ impl SharedInput {
         self.inner.lines.get().is_some()
     }
 
-    pub fn push_back(&self, line: std::io::Result<String>) {
-        if let Ok(mut unread) = self.inner.unread.lock() {
-            unread.push_front(line);
+    /// 在打印配对提示之前捕获输入归属边界：此前从输入流读出的行属于 REPL。
+    pub fn begin_prompt(&self) -> PromptInputLease {
+        self.inner.prompts_started.fetch_add(1, Ordering::SeqCst);
+        let floor = self.inner.next_seq.load(Ordering::SeqCst);
+        PromptInputLease {
+            input: self.clone(),
+            floor,
+            echo: None,
         }
     }
 
-    fn take_unread(&self) -> Option<std::io::Result<String>> {
-        self.inner.unread.lock().ok().and_then(|mut unread| unread.pop_front())
+    fn is_retired(&self, seq: u64) -> bool {
+        self.inner
+            .retired
+            .lock()
+            .map(|ranges| ranges.iter().any(|(start, end)| *start <= seq && seq < *end))
+            .unwrap_or(false)
     }
 
-    pub fn next_line(&self) -> Option<std::io::Result<String>> {
-        if let Some(line) = self.take_unread() {
-            return Some(line);
+    fn filter_retired(&self, item: RawLine) -> Option<RawLine> {
+        if self.is_retired(item.seq) {
+            item.discard();
+            None
+        } else {
+            Some(item)
         }
-        self.lines().recv().ok()
+    }
+
+    pub fn next_line(&self) -> Option<std::io::Result<InputLine>> {
+        loop {
+            let staged = if let Ok(mut staged) = self.inner.staged.lock() {
+                staged.pop_front()
+            } else {
+                None
+            };
+            let item = match staged {
+                Some(item) => item,
+                None => self.lines().recv().ok()?,
+            };
+            if let Some(item) = self.filter_retired(item) {
+                return Some(item.into_result());
+            }
+        }
     }
 
     pub fn try_next_line(&self) -> LineStatus {
-        if let Some(line) = self.take_unread() {
-            return LineStatus::Line(line);
+        loop {
+            let staged = if let Ok(mut staged) = self.inner.staged.lock() {
+                staged.pop_front()
+            } else {
+                None
+            };
+            let item = match staged {
+                Some(item) => item,
+                None => match self.lines().try_recv() {
+                    Ok(item) => item,
+                    Err(TryRecvError::Empty) => return LineStatus::Empty,
+                    Err(TryRecvError::Disconnected) => return LineStatus::Closed,
+                },
+            };
+            if let Some(item) = self.filter_retired(item) {
+                return LineStatus::Line(item.into_result());
+            }
         }
-        match self.lines().try_recv() {
-            Ok(line) => LineStatus::Line(line),
-            Err(TryRecvError::Empty) => LineStatus::Empty,
-            Err(TryRecvError::Disconnected) => LineStatus::Closed,
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lines_issued(&self) -> u64 {
+        self.inner.next_seq.load(Ordering::SeqCst).saturating_sub(1)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prompts_started(&self) -> u64 {
+        self.inner.prompts_started.load(Ordering::SeqCst)
+    }
+}
+
+/// 配对提示对共享输入流的租约：只消费 floor 之后读到的行，预输入命令原位保留给 REPL。
+pub struct PromptInputLease {
+    input: SharedInput,
+    floor: u64,
+    echo: Option<EchoGuard>,
+}
+
+impl Drop for PromptInputLease {
+    fn drop(&mut self) {
+        let end = self.input.inner.next_seq.load(Ordering::SeqCst);
+        if self.floor < end {
+            if let Ok(mut retired) = self.input.inner.retired.lock() {
+                retired.push((self.floor, end));
+                retired.sort_by_key(|range| range.0);
+                let mut merged: Vec<(u64, u64)> = Vec::new();
+                for (start, stop) in retired.drain(..) {
+                    if let Some(last) = merged.last_mut() {
+                        if start <= last.1 {
+                            last.1 = last.1.max(stop);
+                            continue;
+                        }
+                    }
+                    merged.push((start, stop));
+                }
+                *retired = merged;
+            }
         }
+        let started = self.input.is_started();
+        if let Ok(mut staged) = self.input.inner.staged.lock() {
+            if started {
+                while let Ok(item) = self.input.lines().try_recv() {
+                    staged.push_back(item);
+                }
+            }
+            let mut kept = VecDeque::new();
+            while let Some(item) = staged.pop_front() {
+                if self.input.is_retired(item.seq) {
+                    item.discard();
+                } else {
+                    kept.push_back(item);
+                }
+            }
+            *staged = kept;
+        }
+    }
+}
+
+impl PromptInputLease {
+    pub fn try_next_line(&self) -> LineStatus {
+        let mut staged = match self.input.inner.staged.lock() {
+            Ok(staged) => staged,
+            Err(_) => return LineStatus::Closed,
+        };
+        loop {
+            if let Some(index) = staged.iter().position(|line| line.seq >= self.floor) {
+                let Some(item) = staged.remove(index) else {
+                    return LineStatus::Empty;
+                };
+                return LineStatus::Line(item.into_result());
+            }
+            match self.input.lines().try_recv() {
+                Ok(item) => staged.push_back(item),
+                Err(TryRecvError::Empty) => return LineStatus::Empty,
+                Err(TryRecvError::Disconnected) => return LineStatus::Closed,
+            }
+        }
+    }
+
+    /// 交互式 PIN 输入期间关闭终端回显；租约析构时自动恢复。
+    pub fn suppress_echo(&mut self) {
+        if self.echo.is_none() {
+            self.echo = Some(EchoGuard::suppress());
+        }
+    }
+}
+
+/// 终端回显抑制句柄；Drop 时恢复进入前的 termios 配置。
+pub struct EchoGuard {
+    #[cfg(target_os = "linux")]
+    saved: Option<Termios>,
+}
+
+impl EchoGuard {
+    pub fn suppress() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::IsTerminal;
+
+            if !std::io::stdin().is_terminal() {
+                return Self { saved: None };
+            }
+            let mut original = unsafe { std::mem::zeroed::<Termios>() };
+            // 安全性：STDIN 是有效文件描述符，original 为当前进程栈上可写 termios。
+            if unsafe { tcgetattr(STDIN_FILENO, &mut original) } != 0 {
+                return Self { saved: None };
+            }
+            let mut muted = original;
+            muted.c_lflag &= !ECHO;
+            // 安全性：同上，termios 结构在此调用期间保持有效。
+            if unsafe { tcsetattr(STDIN_FILENO, TCSANOW, &muted) } != 0 {
+                return Self { saved: None };
+            }
+            Self { saved: Some(original) }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(saved) = self.saved.take() {
+            // 安全性：恢复进入提示前保存的 termios；失败时终端仍保持无回显之外的其余设置。
+            let _ = unsafe { tcsetattr(STDIN_FILENO, TCSANOW, &saved) };
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+use std::os::raw::c_int;
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Termios {
+    c_iflag: u32,
+    c_oflag: u32,
+    c_cflag: u32,
+    c_lflag: u32,
+    c_line: u8,
+    c_cc: [u8; 32],
+    c_ispeed: u32,
+    c_ospeed: u32,
+}
+
+#[cfg(target_os = "linux")]
+const STDIN_FILENO: c_int = 0;
+#[cfg(target_os = "linux")]
+const TCSANOW: c_int = 0;
+#[cfg(target_os = "linux")]
+const ECHO: u32 = 0o10;
+
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn tcgetattr(fd: c_int, termios_p: *mut Termios) -> c_int;
+    fn tcsetattr(fd: c_int, optional_actions: c_int, termios_p: *const Termios) -> c_int;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    struct ChannelReader {
+        rx: crossbeam_channel::Receiver<String>,
+        pending: Vec<u8>,
+    }
+
+    impl Read for ChannelReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self.pending.is_empty() {
+                match self.rx.recv() {
+                    Ok(line) => self.pending = line.into_bytes(),
+                    Err(_) => return Ok(0),
+                }
+            }
+            let count = buffer.len().min(self.pending.len());
+            buffer[..count].copy_from_slice(&self.pending[..count]);
+            self.pending.drain(..count);
+            Ok(count)
+        }
+    }
+
+    fn scripted() -> (crossbeam_channel::Sender<String>, SharedInput) {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let input = SharedInput::from_reader(ChannelReader {
+            rx,
+            pending: Vec::new(),
+        });
+        assert!(matches!(input.try_next_line(), LineStatus::Empty));
+        (tx, input)
+    }
+
+    fn wait_issued(input: &SharedInput, count: u64) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while input.lines_issued() < count {
+            assert!(Instant::now() < deadline, "输入线程未读取预期行数");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn line_sequence_is_monotonic_and_shared_input_consumes_in_order() {
+        let (tx, input) = scripted();
+        tx.send("first\n".into()).unwrap();
+        tx.send("second\n".into()).unwrap();
+        wait_issued(&input, 2);
+        let first = input.next_line().unwrap().unwrap();
+        assert_eq!((first.seq, first.text.trim()), (1, "first"));
+        let second = input.next_line().unwrap().unwrap();
+        assert_eq!((second.seq, second.text.trim()), (2, "second"));
+    }
+
+    #[test]
+    fn prompt_lease_preserves_preprompt_lines_and_consumes_only_new_lines() {
+        let (tx, input) = scripted();
+        tx.send("devices list --sort name\n".into()).unwrap();
+        wait_issued(&input, 1);
+        let lease = input.begin_prompt();
+        tx.send("1234\n".into()).unwrap();
+        wait_issued(&input, 2);
+        match lease.try_next_line() {
+            LineStatus::Line(Ok(line)) => {
+                assert_eq!(line.seq, 2);
+                assert_eq!(line.text.trim(), "1234");
+            }
+            _ => panic!("提示租约应消费 floor 之后的新行"),
+        }
+        assert_eq!(
+            input.next_line().unwrap().unwrap().text.trim(),
+            "devices list --sort name",
+            "floor 之前的预输入行必须保留给 REPL"
+        );
+    }
+
+    #[test]
+    fn prompt_lease_never_consumes_preprompt_line_even_when_it_is_only_input() {
+        let (tx, input) = scripted();
+        tx.send("devices list\n".into()).unwrap();
+        wait_issued(&input, 1);
+        let lease = input.begin_prompt();
+        assert!(matches!(lease.try_next_line(), LineStatus::Empty));
+        drop(lease);
+        assert_eq!(input.next_line().unwrap().unwrap().text.trim(), "devices list");
+    }
+
+    #[test]
+    fn consumed_prompt_line_is_permanently_dropped_and_scrubbed() {
+        let (tx, input) = scripted();
+        let lease = input.begin_prompt();
+        tx.send("135790\n".into()).unwrap();
+        wait_issued(&input, 1);
+        let line = match lease.try_next_line() {
+            LineStatus::Line(Ok(line)) => line,
+            _ => panic!("提示租约应读到新行"),
+        };
+        assert_eq!(line.text.trim(), "135790");
+        drop(line);
+        drop(lease);
+        tx.send("next\n".into()).unwrap();
+        wait_issued(&input, 2);
+        assert_eq!(input.next_line().unwrap().unwrap().text.trim(), "next");
+
+        let mut secret = String::from("246813");
+        scrub_secret(&mut secret);
+        assert!(secret.is_empty());
+    }
+
+    #[test]
+    fn prompt_lease_drops_consumed_lines_when_closed_and_keeps_preprompt_line() {
+        let (tx, input) = scripted();
+        tx.send("early\n".into()).unwrap();
+        wait_issued(&input, 1);
+        let lease = input.begin_prompt();
+        tx.send("9999\n".into()).unwrap();
+        wait_issued(&input, 2);
+        let consumed = match lease.try_next_line() {
+            LineStatus::Line(Ok(line)) => line,
+            _ => panic!("应读到提示行"),
+        };
+        assert_eq!(consumed.text.trim(), "9999");
+        drop(consumed);
+        drop(lease);
+        assert_eq!(input.next_line().unwrap().unwrap().text.trim(), "early");
     }
 }
