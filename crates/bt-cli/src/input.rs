@@ -1,7 +1,10 @@
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+#[cfg(target_os = "linux")]
+use std::cell::Cell;
 
 use crossbeam_channel::{unbounded, Receiver, TryRecvError};
 
@@ -52,13 +55,79 @@ impl RawLine {
     }
 }
 
+#[derive(Default)]
+struct PendingLine {
+    bytes: Vec<u8>,
+    started_in_prompt: bool,
+    tainted: bool,
+}
+
+impl PendingLine {
+    fn scrub(&mut self) {
+        scrub_bytes(&mut self.bytes);
+        self.started_in_prompt = false;
+        self.tainted = false;
+    }
+}
+
+#[derive(Default)]
+struct PromptAssembly {
+    active_prompts: u64,
+    line: PendingLine,
+}
+
+impl PromptAssembly {
+    fn finish_line(&mut self, next_seq: &AtomicU64) -> Option<RawLine> {
+        let discard = self.line.tainted || (self.line.started_in_prompt && self.active_prompts == 0);
+        if discard {
+            self.line.scrub();
+            return None;
+        }
+        let bytes = std::mem::take(&mut self.line.bytes);
+        self.line.started_in_prompt = false;
+        self.line.tainted = false;
+        match String::from_utf8(bytes) {
+            Ok(text) => {
+                let seq = next_seq.fetch_add(1, Ordering::SeqCst);
+                Some(RawLine { seq, result: Ok(text) })
+            }
+            Err(error) => {
+                let mut bytes = error.into_bytes();
+                scrub_bytes(&mut bytes);
+                let seq = next_seq.fetch_add(1, Ordering::SeqCst);
+                Some(RawLine {
+                    seq,
+                    result: Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "stream did not contain valid UTF-8",
+                    )),
+                })
+            }
+        }
+    }
+}
+
+fn scrub_bytes(bytes: &mut Vec<u8>) {
+    if !bytes.is_empty() {
+        bytes.fill(0);
+    }
+    bytes.clear();
+}
+
 struct SharedInputInner {
     reader: Mutex<Option<Box<dyn Read + Send>>>,
     lines: OnceLock<Receiver<RawLine>>,
     next_seq: Arc<AtomicU64>,
     staged: Mutex<VecDeque<RawLine>>,
     retired: Mutex<Vec<(u64, u64)>>,
+    assembly: Arc<Mutex<PromptAssembly>>,
     prompts_started: AtomicU64,
+}
+
+impl SharedInputInner {
+    fn lock_assembly(&self) -> MutexGuard<'_, PromptAssembly> {
+        self.assembly.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
 }
 
 /// 终端输入的唯一读取者；REPL 与交互配对共享同一行通道，非交互路径按需启动。
@@ -76,6 +145,7 @@ impl SharedInput {
                 next_seq: Arc::new(AtomicU64::new(1)),
                 staged: Mutex::new(VecDeque::new()),
                 retired: Mutex::new(Vec::new()),
+                assembly: Arc::new(Mutex::new(PromptAssembly::default())),
                 prompts_started: AtomicU64::new(0),
             }),
         }
@@ -92,19 +162,51 @@ impl SharedInput {
             let reader = self.inner.reader.lock().ok().and_then(|mut slot| slot.take());
             if let Some(reader) = reader {
                 let next_seq = self.inner.next_seq.clone();
+                let assembly = self.inner.assembly.clone();
                 let _ = std::thread::Builder::new().name("bt-input".into()).spawn(move || {
-                    let mut reader = BufReader::new(reader);
+                    let mut reader = reader;
+                    let mut chunk = [0u8; 64];
                     loop {
-                        let mut line = String::new();
-                        match reader.read_line(&mut line) {
-                            Ok(0) => break,
-                            Ok(_) => {
-                                let seq = next_seq.fetch_add(1, Ordering::SeqCst);
-                                if tx.send(RawLine { seq, result: Ok(line) }).is_err() {
-                                    break;
+                        match reader.read(&mut chunk) {
+                            Ok(0) => {
+                                let mut state = assembly.lock().unwrap_or_else(|poison| poison.into_inner());
+                                if !state.line.bytes.is_empty() {
+                                    let finished = state.finish_line(&next_seq);
+                                    drop(state);
+                                    if let Some(raw) = finished {
+                                        let _ = tx.send(raw);
+                                    }
+                                }
+                                break;
+                            }
+                            Ok(count) => {
+                                let mut outputs = Vec::new();
+                                {
+                                    let mut state = assembly.lock().unwrap_or_else(|poison| poison.into_inner());
+                                    for &byte in &chunk[..count] {
+                                        if state.line.bytes.is_empty() {
+                                            state.line.started_in_prompt = state.active_prompts > 0;
+                                            state.line.tainted = false;
+                                        }
+                                        state.line.bytes.push(byte);
+                                        if byte == b'\n' {
+                                            if let Some(raw) = state.finish_line(&next_seq) {
+                                                outputs.push(raw);
+                                            }
+                                        }
+                                    }
+                                }
+                                for raw in outputs {
+                                    if tx.send(raw).is_err() {
+                                        return;
+                                    }
                                 }
                             }
                             Err(error) => {
+                                {
+                                    let mut state = assembly.lock().unwrap_or_else(|poison| poison.into_inner());
+                                    state.line.scrub();
+                                }
                                 let seq = next_seq.fetch_add(1, Ordering::SeqCst);
                                 let _ = tx.send(RawLine {
                                     seq,
@@ -127,7 +229,14 @@ impl SharedInput {
     /// 在打印配对提示之前捕获输入归属边界：此前从输入流读出的行属于 REPL。
     pub fn begin_prompt(&self) -> PromptInputLease {
         self.inner.prompts_started.fetch_add(1, Ordering::SeqCst);
-        let floor = self.inner.next_seq.load(Ordering::SeqCst);
+        let floor = {
+            let mut assembly = self.inner.lock_assembly();
+            assembly.active_prompts = assembly.active_prompts.saturating_add(1);
+            if !assembly.line.bytes.is_empty() {
+                assembly.line.tainted = true;
+            }
+            self.inner.next_seq.load(Ordering::SeqCst)
+        };
         PromptInputLease {
             input: self.clone(),
             floor,
@@ -199,6 +308,11 @@ impl SharedInput {
     pub(crate) fn prompts_started(&self) -> u64 {
         self.inner.prompts_started.load(Ordering::SeqCst)
     }
+
+    #[cfg(test)]
+    pub(crate) fn partial_line_len(&self) -> usize {
+        self.inner.lock_assembly().line.bytes.len()
+    }
 }
 
 /// 配对提示对共享输入流的租约：只消费 floor 之后读到的行，预输入命令原位保留给 REPL。
@@ -210,7 +324,14 @@ pub struct PromptInputLease {
 
 impl Drop for PromptInputLease {
     fn drop(&mut self) {
-        let end = self.input.inner.next_seq.load(Ordering::SeqCst);
+        let end = {
+            let mut assembly = self.input.inner.lock_assembly();
+            assembly.active_prompts = assembly.active_prompts.saturating_sub(1);
+            if !assembly.line.bytes.is_empty() {
+                assembly.line.tainted = true;
+            }
+            self.input.inner.next_seq.load(Ordering::SeqCst)
+        };
         if self.floor < end {
             if let Ok(mut retired) = self.input.inner.retired.lock() {
                 retired.push((self.floor, end));
@@ -259,13 +380,25 @@ impl PromptInputLease {
                 let Some(item) = staged.remove(index) else {
                     return LineStatus::Empty;
                 };
-                return LineStatus::Line(item.into_result());
+                return match item.into_result() {
+                    Ok(line) => {
+                        self.note_line_consumed();
+                        LineStatus::Line(Ok(line))
+                    }
+                    Err(error) => LineStatus::Line(Err(error)),
+                };
             }
             match self.input.lines().try_recv() {
                 Ok(item) => staged.push_back(item),
                 Err(TryRecvError::Empty) => return LineStatus::Empty,
                 Err(TryRecvError::Disconnected) => return LineStatus::Closed,
             }
+        }
+    }
+
+    fn note_line_consumed(&self) {
+        if let Some(echo) = self.echo.as_ref() {
+            echo.mark_completed();
         }
     }
 
@@ -280,7 +413,11 @@ impl PromptInputLease {
 /// 终端回显抑制句柄；Drop 时恢复进入前的 termios 配置。
 pub struct EchoGuard {
     #[cfg(target_os = "linux")]
+    fd: c_int,
+    #[cfg(target_os = "linux")]
     saved: Option<Termios>,
+    #[cfg(target_os = "linux")]
+    completed: Cell<bool>,
 }
 
 impl EchoGuard {
@@ -290,25 +427,51 @@ impl EchoGuard {
             use std::io::IsTerminal;
 
             if !std::io::stdin().is_terminal() {
-                return Self { saved: None };
+                return Self {
+                    fd: STDIN_FILENO,
+                    saved: None,
+                    completed: Cell::new(false),
+                };
             }
-            let mut original = unsafe { std::mem::zeroed::<Termios>() };
-            // 安全性：STDIN 是有效文件描述符，original 为当前进程栈上可写 termios。
-            if unsafe { tcgetattr(STDIN_FILENO, &mut original) } != 0 {
-                return Self { saved: None };
-            }
-            let mut muted = original;
-            muted.c_lflag &= !ECHO;
-            // 安全性：同上，termios 结构在此调用期间保持有效。
-            if unsafe { tcsetattr(STDIN_FILENO, TCSANOW, &muted) } != 0 {
-                return Self { saved: None };
-            }
-            Self { saved: Some(original) }
+            Self::suppress_fd(STDIN_FILENO)
         }
         #[cfg(not(target_os = "linux"))]
         {
             Self {}
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn suppress_fd(fd: c_int) -> Self {
+        let mut original = unsafe { std::mem::zeroed::<Termios>() };
+        // 安全性：fd 为有效终端描述符，original 指向本栈可写 termios。
+        if unsafe { tcgetattr(fd, &mut original) } != 0 {
+            return Self {
+                fd,
+                saved: None,
+                completed: Cell::new(false),
+            };
+        }
+        let mut muted = original;
+        muted.c_lflag &= !ECHO;
+        // 安全性：termios 结构在本调用期间保持有效。
+        if unsafe { tcsetattr(fd, TCSANOW, &muted) } != 0 {
+            return Self {
+                fd,
+                saved: None,
+                completed: Cell::new(false),
+            };
+        }
+        Self {
+            fd,
+            saved: Some(original),
+            completed: Cell::new(false),
+        }
+    }
+
+    fn mark_completed(&self) {
+        #[cfg(target_os = "linux")]
+        self.completed.set(true);
     }
 }
 
@@ -316,8 +479,12 @@ impl Drop for EchoGuard {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
         if let Some(saved) = self.saved.take() {
-            // 安全性：恢复进入提示前保存的 termios；失败时终端仍保持无回显之外的其余设置。
-            let _ = unsafe { tcsetattr(STDIN_FILENO, TCSANOW, &saved) };
+            if !self.completed.get() {
+                // 安全性：fd 是构造时成功获取 termios 的终端；先清空内核未送达的用户态半行输入，再恢复回显。
+                let _ = unsafe { tcflush(self.fd, TCIFLUSH) };
+            }
+            // 安全性：恢复进入提示前保存的 termios。
+            let _ = unsafe { tcsetattr(self.fd, TCSANOW, &saved) };
         }
     }
 }
@@ -345,11 +512,14 @@ const STDIN_FILENO: c_int = 0;
 const TCSANOW: c_int = 0;
 #[cfg(target_os = "linux")]
 const ECHO: u32 = 0o10;
+#[cfg(target_os = "linux")]
+const TCIFLUSH: c_int = 0;
 
 #[cfg(target_os = "linux")]
 extern "C" {
     fn tcgetattr(fd: c_int, termios_p: *mut Termios) -> c_int;
     fn tcsetattr(fd: c_int, optional_actions: c_int, termios_p: *const Termios) -> c_int;
+    fn tcflush(fd: c_int, queue_selector: c_int) -> c_int;
 }
 
 #[cfg(test)]
@@ -391,6 +561,14 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(1);
         while input.lines_issued() < count {
             assert!(Instant::now() < deadline, "输入线程未读取预期行数");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn wait_partial(input: &SharedInput, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while input.partial_line_len() != count {
+            assert!(Instant::now() < deadline, "输入线程未读取半行字节");
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -478,5 +656,160 @@ mod tests {
         drop(consumed);
         drop(lease);
         assert_eq!(input.next_line().unwrap().unwrap().text.trim(), "early");
+    }
+    #[test]
+    fn half_line_started_during_prompt_is_discarded_after_lease_close() {
+        let (tx, input) = scripted();
+        tx.send("status\n".into()).unwrap();
+        wait_issued(&input, 1);
+        let lease = input.begin_prompt();
+        tx.send("123".into()).unwrap();
+        wait_partial(&input, 3);
+        drop(lease);
+        tx.send("456\n".into()).unwrap();
+        tx.send("help\n".into()).unwrap();
+        wait_issued(&input, 2);
+        assert_eq!(input.lines_issued(), 2, "废弃半行不得分配有效 seq");
+        let status = input.next_line().unwrap().unwrap();
+        assert_eq!((status.seq, status.text.trim()), (1, "status"));
+        let help = input.next_line().unwrap().unwrap();
+        assert_eq!((help.seq, help.text.trim()), (2, "help"));
+        assert!(matches!(input.try_next_line(), LineStatus::Empty));
+    }
+
+    #[test]
+    fn prompt_close_without_partial_input_keeps_fresh_help_command() {
+        let (tx, input) = scripted();
+        let lease = input.begin_prompt();
+        drop(lease);
+        tx.send("help\n".into()).unwrap();
+        wait_issued(&input, 1);
+        let line = input.next_line().unwrap().unwrap();
+        assert_eq!((line.seq, line.text.trim()), (1, "help"));
+    }
+
+    #[test]
+    fn partial_line_started_before_prompt_is_tainted() {
+        let (tx, input) = scripted();
+        tx.send("sta".into()).unwrap();
+        wait_partial(&input, 3);
+        let lease = input.begin_prompt();
+        tx.send("tus\n".into()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while input.partial_line_len() != 0 {
+            assert!(Instant::now() < deadline, "跨提示半行未被丢弃");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(input.lines_issued(), 0, "跨越提示边界的半行不得分配 seq");
+        drop(lease);
+        tx.send("help\n".into()).unwrap();
+        wait_issued(&input, 1);
+        let help = input.next_line().unwrap().unwrap();
+        assert_eq!((help.seq, help.text.trim()), (1, "help"));
+    }
+
+    #[test]
+    fn partial_line_scrubbed_when_discarded_at_eof() {
+        let (tx, input) = scripted();
+        let lease = input.begin_prompt();
+        tx.send("123".into()).unwrap();
+        wait_partial(&input, 3);
+        drop(lease);
+        drop(tx);
+        assert!(input.next_line().is_none(), "EOF 结束的废弃半行必须静默丢弃");
+        assert_eq!(input.lines_issued(), 0);
+    }
+    #[cfg(target_os = "linux")]
+    mod pty_tests {
+        use super::*;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::raw::{c_char, c_int, c_void};
+
+        const O_RDWR: c_int = 2;
+        const O_NOCTTY: c_int = 0o400;
+
+        extern "C" {
+            fn posix_openpt(flags: c_int) -> c_int;
+            fn grantpt(fd: c_int) -> c_int;
+            fn unlockpt(fd: c_int) -> c_int;
+            fn ptsname_r(fd: c_int, buffer: *mut c_char, length: usize) -> c_int;
+            fn open(path: *const c_char, flags: c_int, ...) -> c_int;
+            fn read(fd: c_int, buffer: *mut c_void, count: usize) -> isize;
+            fn write(fd: c_int, buffer: *const c_void, count: usize) -> isize;
+        }
+
+        fn open_pty_pair() -> Option<(OwnedFd, OwnedFd)> {
+            let master = unsafe { posix_openpt(O_RDWR | O_NOCTTY) };
+            if master < 0 {
+                return None;
+            }
+            let master = unsafe { OwnedFd::from_raw_fd(master) };
+            if unsafe { grantpt(master.as_raw_fd()) } != 0 || unsafe { unlockpt(master.as_raw_fd()) } != 0 {
+                return None;
+            }
+            let mut name = [0 as c_char; 128];
+            if unsafe { ptsname_r(master.as_raw_fd(), name.as_mut_ptr(), name.len()) } != 0 {
+                return None;
+            }
+            let slave = unsafe { open(name.as_ptr(), O_RDWR | O_NOCTTY) };
+            if slave < 0 {
+                return None;
+            }
+            Some((master, unsafe { OwnedFd::from_raw_fd(slave) }))
+        }
+
+        fn read_termios(fd: c_int) -> Termios {
+            let mut termios = unsafe { std::mem::zeroed::<Termios>() };
+            assert_eq!(unsafe { tcgetattr(fd, &mut termios) }, 0);
+            termios
+        }
+
+        fn write_all(fd: c_int, bytes: &[u8]) {
+            let written = unsafe { write(fd, bytes.as_ptr() as *const c_void, bytes.len()) };
+            assert_eq!(written, bytes.len() as isize);
+        }
+
+        #[test]
+        fn echo_guard_flushes_cancelled_half_line_and_restores_echo() {
+            let Some((master, slave)) = open_pty_pair() else {
+                eprintln!("跳过：当前环境不支持伪终端");
+                return;
+            };
+            let original = read_termios(slave.as_raw_fd());
+            assert_ne!(original.c_lflag & ECHO, 0, "伪终端默认应开启回显");
+            let guard = EchoGuard::suppress_fd(slave.as_raw_fd());
+            let muted = read_termios(slave.as_raw_fd());
+            assert_eq!(muted.c_lflag & ECHO, 0, "提示期间必须关闭回显");
+            write_all(master.as_raw_fd(), b"123");
+            std::thread::sleep(Duration::from_millis(20));
+            drop(guard);
+            let restored = read_termios(slave.as_raw_fd());
+            assert_ne!(restored.c_lflag & ECHO, 0, "取消后必须恢复回显");
+            write_all(master.as_raw_fd(), b"help\n");
+            let mut buffer = [0u8; 64];
+            let count = unsafe { read(slave.as_raw_fd(), buffer.as_mut_ptr() as *mut c_void, buffer.len()) };
+            assert!(count > 0, "恢复后应能读取新命令");
+            let text = std::str::from_utf8(&buffer[..count as usize]).unwrap();
+            assert_eq!(text, "help\n", "取消的提示必须先清空内核半行输入缓冲");
+        }
+
+        #[test]
+        fn echo_guard_restores_echo_when_prompt_panics() {
+            let Some((_master, slave)) = open_pty_pair() else {
+                eprintln!("跳过：当前环境不支持伪终端");
+                return;
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = EchoGuard::suppress_fd(slave.as_raw_fd());
+                assert_eq!(read_termios(slave.as_raw_fd()).c_lflag & ECHO, 0);
+                panic!("模拟提示异常早退");
+            }));
+            assert!(result.is_err());
+            assert_ne!(
+                read_termios(slave.as_raw_fd()).c_lflag & ECHO,
+                0,
+                "panic 路径必须恢复终端回显"
+            );
+        }
     }
 }

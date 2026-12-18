@@ -6,7 +6,6 @@ use clap::Parser;
 use serde::Serialize;
 
 use crate::backend::Context;
-use crate::clap_message;
 use crate::cli::{Cli, Command};
 use crate::error::CliError;
 use crate::input::{LineStatus, SharedInput};
@@ -57,7 +56,7 @@ pub fn run(cli: &Cli) -> i32 {
         }
         let line = loop {
             match input.try_next_line() {
-                LineStatus::Line(Ok(line)) => break Some(line.text.trim().to_string()),
+                LineStatus::Line(Ok(line)) => break Some(line),
                 LineStatus::Line(Err(error)) => {
                     eprintln!("读取输入失败：{error}");
                     break None;
@@ -72,18 +71,18 @@ pub fn run(cli: &Cli) -> i32 {
         let Some(line) = line else {
             break;
         };
-        let line = line.as_str();
-        if line.is_empty() {
+        let line_text = line.text.trim();
+        if line_text.is_empty() {
             continue;
         }
-        if matches!(line, "quit" | "exit" | ":q") {
+        if matches!(line_text, "quit" | "exit" | ":q") {
             break;
         }
-        if matches!(line, "help" | "?" | ":help") {
+        if matches!(line_text, "help" | "?" | ":help") {
             print_help(mode);
             continue;
         }
-        let tokens = split_args(line);
+        let tokens = split_args(line_text);
         if tokens.is_empty() {
             continue;
         }
@@ -91,11 +90,12 @@ pub fn run(cli: &Cli) -> i32 {
         let parsed = match Cli::try_parse_from(std::iter::once("bt".to_string()).chain(tokens)) {
             Ok(parsed) => parsed,
             Err(error) => {
+                let message = repl_parse_error_message(&error);
                 let output_mode = if line_mode.is_human() { mode } else { line_mode };
                 if output_mode.is_human() {
-                    eprintln!("{error}");
+                    eprintln!("{message}");
                 } else {
-                    let _ = CliError::usage(clap_message(&error))
+                    let _ = CliError::usage(message)
                         .with_hint("在 repl 中输入 help 查看命令")
                         .report(output_mode, "bt");
                 }
@@ -201,6 +201,20 @@ fn print_help(mode: OutputMode) {
     eprintln!("输入中的双引号可保留空格，例如 send text AA:BB:CC:00:00:01 \"hello world\"");
 }
 
+fn repl_parse_error_message(error: &clap::Error) -> String {
+    use clap::error::ErrorKind;
+    match error.kind() {
+        ErrorKind::InvalidSubcommand => "未知子命令".to_string(),
+        ErrorKind::UnknownArgument => "未知参数".to_string(),
+        ErrorKind::InvalidValue => "参数值无效".to_string(),
+        ErrorKind::MissingRequiredArgument => "缺少必需参数".to_string(),
+        ErrorKind::MissingSubcommand => "缺少子命令".to_string(),
+        ErrorKind::TooManyValues => "参数值过多".to_string(),
+        ErrorKind::TooFewValues | ErrorKind::WrongNumberOfValues => "参数值数量不正确".to_string(),
+        _ => "命令或参数无效".to_string(),
+    }
+}
+
 /// 最小引号分词：双引号与单引号内的空白不拆分。
 pub fn split_args(line: &str) -> Vec<String> {
     let mut tokens = Vec::new();
@@ -231,6 +245,16 @@ mod tests {
     use bt_api::{Backend, Device, PinPromptKind, PinRequest, PinRequestId};
     use bt_core::DeviceId;
     use std::sync::Arc;
+
+    #[test]
+    fn repl_parse_errors_never_echo_input_tokens() {
+        let cases: &[&[&str]] = &[&["bt", "123456"], &["bt", "devices", "list", "--bogus", "123456"]];
+        for args in cases {
+            let error = Cli::try_parse_from(args.iter().copied()).unwrap_err();
+            let message = repl_parse_error_message(&error);
+            assert!(!message.contains("123456"), "解析错误不得回显输入：{message}");
+        }
+    }
 
     #[test]
     fn split_args_keeps_quoted_spaces() {

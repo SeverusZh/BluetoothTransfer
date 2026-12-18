@@ -1257,6 +1257,34 @@ fn repl_events_reports_errors_as_ndjson() {
 }
 
 #[test]
+fn repl_parse_errors_never_echo_residual_input_tokens() {
+    let env = Env::new();
+    let output = run_with_stdin(&env, "bt", &["repl", "--json"], Some("123456 secret\nquit\n"));
+    assert_eq!(code(&output), 0);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stdout.contains("123456"), "解析错误不得回显残余输入：{stdout}");
+    assert!(!stdout.contains("secret"), "解析错误不得回显残余输入：{stdout}");
+    assert!(!stderr.contains("123456"), "stderr 不得回显残余输入：{stderr}");
+    let lines = ndjson(&output);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["type"], "error");
+    assert_eq!(lines[0]["error"]["kind"], "invalid_argument");
+
+    let human = run_with_stdin(&env, "bt", &["repl"], Some("123456 secret\nquit\n"));
+    assert_eq!(code(&human), 0);
+    let human_stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        !human_stderr.contains("123456"),
+        "人类错误输出不得回显残余输入：{human_stderr}"
+    );
+    assert!(
+        !human_stderr.contains("secret"),
+        "人类错误输出不得回显残余输入：{human_stderr}"
+    );
+}
+
+#[test]
 fn repl_honors_line_level_events_on_parse_errors() {
     let env = Env::new();
     let output = run_with_stdin(&env, "bt", &["repl"], Some("frobnicate --events\nquit\n"));
