@@ -902,6 +902,7 @@ fn zip_cancel_keeps_payload_and_resume_run_finishes_it() {
         paths: paths.clone(),
         mode: OutputMode::Json,
         repl: false,
+        input: None,
     };
     let args = SendPathsArgs {
         device: PHONE.to_string(),
@@ -959,6 +960,7 @@ fn zip_cancel_keeps_payload_and_resume_run_finishes_it() {
         paths: paths.clone(),
         mode: OutputMode::Json,
         repl: false,
+        input: None,
     };
     assert_eq!(
         bt_cli::commands::resume::run(&resume_ctx).unwrap(),
@@ -993,6 +995,7 @@ fn zip_cancel_keeps_payload_and_resume_run_finishes_it() {
         paths: paths.clone(),
         mode: OutputMode::Json,
         repl: false,
+        input: None,
     };
     assert_eq!(bt_cli::commands::resume::cancel(&cancel_ctx).unwrap(), 0);
     cancel_backend.shutdown();

@@ -1,6 +1,10 @@
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bt_core::{BtError, BtErrorKind};
 use x11rb::connection::Connection;
 use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
 use x11rb::protocol::xproto::{
@@ -10,6 +14,28 @@ use x11rb::protocol::xproto::{
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
+
+pub(crate) const X11_COMMIT_TIMEOUT: Duration = Duration::from_secs(2);
+const COMMIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CancelToken {
+    canceled: Arc<AtomicBool>,
+}
+
+impl CancelToken {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.canceled.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_canceled(&self) -> bool {
+        self.canceled.load(Ordering::SeqCst)
+    }
+}
 
 struct Observer {
     connection: RustConnection,
@@ -162,20 +188,320 @@ fn query_targets(
     Ok(names)
 }
 
-/// 在独立 X11 连接上设置文件列表选区并服务 TARGETS、text/uri-list 与 gnome-copied-files 请求。
-pub fn set_file_list(uri_list: Vec<u8>, gnome: Vec<u8>) -> Result<(), ()> {
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
-    std::thread::Builder::new()
-        .name("bt-x11-file-clipboard".into())
-        .spawn(move || {
-            if run_file_list_owner(&uri_list, &gnome, &ready_tx).is_err() {
-                let _ = ready_tx.try_send(Err(()));
-            }
+/// 在独立 X11 连接上预建选区所有者资源，不获取选区所有权。
+pub(crate) struct PreparedFileList {
+    connection: RustConnection,
+    window: u32,
+    clipboard: u32,
+    targets: u32,
+    timestamp: u32,
+    uri_list_atom: u32,
+    gnome_atom: u32,
+    uri_list: Vec<u8>,
+    gnome: Vec<u8>,
+}
+
+impl PreparedFileList {
+    pub(crate) fn prepare(uri_list: Vec<u8>, gnome: Vec<u8>) -> Result<Self, ()> {
+        let (connection, screen) = x11rb::connect(None).map_err(|_| ())?;
+        let root = connection.setup().roots.get(screen).ok_or(())?.root;
+        let clipboard = intern(&connection, b"CLIPBOARD")?;
+        let targets = intern(&connection, b"TARGETS")?;
+        let timestamp = intern(&connection, b"TIMESTAMP")?;
+        let uri_list_atom = intern(&connection, b"text/uri-list")?;
+        let gnome_atom = intern(&connection, b"x-special/gnome-copied-files")?;
+        let window = connection.generate_id().map_err(|_| ())?;
+        connection
+            .create_window(
+                0,
+                window,
+                root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .map_err(|_| ())?
+            .check()
+            .map_err(|_| ())?;
+        Ok(Self {
+            connection,
+            window,
+            clipboard,
+            targets,
+            timestamp,
+            uri_list_atom,
+            gnome_atom,
+            uri_list,
+            gnome,
         })
-        .map_err(|_| ())?;
-    match ready_rx.recv_timeout(Duration::from_secs(2)) {
-        Ok(result) => result,
-        Err(_) => Err(()),
+    }
+
+    pub(crate) fn discard(self) {
+        let _ = self.connection.destroy_window(self.window);
+        let _ = self.connection.flush();
+    }
+
+    pub(crate) fn commit(self, cancel: &CancelToken, timeout: Duration) -> Result<(), BtError> {
+        commit_session(self, cancel, timeout)
+    }
+
+    fn take_ownership(&mut self) -> Result<(), BtError> {
+        self.connection
+            .set_selection_owner(self.window, self.clipboard, x11rb::CURRENT_TIME)
+            .map_err(|_| commit_error(BtErrorKind::Io, true))?
+            .check()
+            .map_err(|_| commit_error(BtErrorKind::Io, true))?;
+        let owner = self
+            .connection
+            .get_selection_owner(self.clipboard)
+            .map_err(|_| commit_error(BtErrorKind::Io, true))?
+            .reply()
+            .map_err(|_| commit_error(BtErrorKind::Io, true))?
+            .owner;
+        if owner != self.window {
+            return Err(commit_error(BtErrorKind::Io, true));
+        }
+        Ok(())
+    }
+
+    fn relinquish_if_owned(&mut self) {
+        if let Ok(cookie) = self.connection.get_selection_owner(self.clipboard) {
+            if let Ok(reply) = cookie.reply() {
+                if reply.owner == self.window {
+                    if let Ok(cookie) =
+                        self.connection
+                            .set_selection_owner(x11rb::NONE, self.clipboard, x11rb::CURRENT_TIME)
+                    {
+                        let _ = cookie.check();
+                    }
+                    let _ = self.connection.flush();
+                }
+            }
+        }
+    }
+}
+
+trait OwnerSession: Send + 'static {
+    #[cfg(test)]
+    fn before_takeover(&mut self) {}
+
+    fn take_ownership(&mut self) -> Result<(), BtError>;
+
+    fn cancel_after_send(&mut self);
+
+    fn serve(self);
+
+    fn destroy(self);
+}
+
+impl OwnerSession for PreparedFileList {
+    fn take_ownership(&mut self) -> Result<(), BtError> {
+        PreparedFileList::take_ownership(self)
+    }
+
+    fn cancel_after_send(&mut self) {
+        self.relinquish_if_owned();
+    }
+
+    fn serve(self) {
+        let _ = serve_file_list(
+            &self.connection,
+            self.window,
+            self.clipboard,
+            self.targets,
+            self.timestamp,
+            self.uri_list_atom,
+            self.gnome_atom,
+            &self.uri_list,
+            &self.gnome,
+        );
+        let _ = self.connection.destroy_window(self.window);
+        let _ = self.connection.flush();
+    }
+
+    fn destroy(self) {
+        PreparedFileList::discard(self);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnershipPhase {
+    Prepared,
+    Sending,
+    Owned,
+    Failed,
+    Canceled,
+}
+
+struct OwnershipState {
+    phase: OwnershipPhase,
+    cancel_requested: bool,
+}
+
+struct OwnershipControl {
+    state: Mutex<OwnershipState>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AbortOutcome {
+    BeforeSend,
+    AfterSend,
+}
+
+impl OwnershipControl {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(OwnershipState {
+                phase: OwnershipPhase::Prepared,
+                cancel_requested: false,
+            }),
+        }
+    }
+
+    fn begin_takeover(&self, cancel: &CancelToken) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if cancel.is_canceled() || state.phase != OwnershipPhase::Prepared {
+            state.phase = OwnershipPhase::Canceled;
+            return false;
+        }
+        state.phase = OwnershipPhase::Sending;
+        true
+    }
+
+    fn finish_takeover(&self, success: bool) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if !success {
+            state.phase = OwnershipPhase::Failed;
+            return false;
+        }
+        if state.cancel_requested || state.phase == OwnershipPhase::Canceled {
+            return false;
+        }
+        state.phase = OwnershipPhase::Owned;
+        true
+    }
+
+    fn abort_during_commit(&self) -> AbortOutcome {
+        let Ok(mut state) = self.state.lock() else {
+            return AbortOutcome::AfterSend;
+        };
+        match state.phase {
+            OwnershipPhase::Prepared => {
+                state.phase = OwnershipPhase::Canceled;
+                AbortOutcome::BeforeSend
+            }
+            OwnershipPhase::Sending | OwnershipPhase::Owned | OwnershipPhase::Failed | OwnershipPhase::Canceled => {
+                state.cancel_requested = true;
+                AbortOutcome::AfterSend
+            }
+        }
+    }
+}
+
+fn commit_error(kind: BtErrorKind, maybe_applied: bool) -> BtError {
+    let message = match kind {
+        BtErrorKind::Canceled => "剪贴板文件列表写入已取消",
+        BtErrorKind::Timeout => "剪贴板文件列表写入超时",
+        _ => "剪贴板文件列表写入失败",
+    };
+    let error = BtError::new(kind, message);
+    if maybe_applied {
+        error.with_maybe_applied()
+    } else {
+        error
+    }
+}
+
+fn run_owner_session<S: OwnerSession>(
+    mut session: S,
+    control: Arc<OwnershipControl>,
+    cancel: CancelToken,
+    result_tx: SyncSender<Result<(), BtError>>,
+) {
+    #[cfg(test)]
+    session.before_takeover();
+    if !control.begin_takeover(&cancel) {
+        let _ = result_tx.send(Err(commit_error(BtErrorKind::Canceled, false)));
+        session.destroy();
+        return;
+    }
+    match session.take_ownership() {
+        Ok(()) => {
+            if !control.finish_takeover(true) {
+                session.cancel_after_send();
+                let _ = result_tx.send(Err(commit_error(BtErrorKind::Canceled, true)));
+                session.destroy();
+                return;
+            }
+            let _ = result_tx.send(Ok(()));
+            session.serve();
+        }
+        Err(error) => {
+            control.finish_takeover(false);
+            let _ = result_tx.send(Err(error));
+            session.destroy();
+        }
+    }
+}
+
+fn commit_session<S: OwnerSession>(session: S, cancel: &CancelToken, timeout: Duration) -> Result<(), BtError> {
+    if cancel.is_canceled() {
+        session.destroy();
+        return Err(commit_error(BtErrorKind::Canceled, false));
+    }
+    let control = Arc::new(OwnershipControl::new());
+    let (result_tx, result_rx) = sync_channel(1);
+    let worker_control = control.clone();
+    let worker_cancel = cancel.clone();
+    let spawned = std::thread::Builder::new()
+        .name("bt-x11-file-clipboard".into())
+        .spawn(move || run_owner_session(session, worker_control, worker_cancel, result_tx));
+    if spawned.is_err() {
+        return Err(commit_error(BtErrorKind::Io, false));
+    }
+    let deadline = Instant::now().checked_add(timeout).unwrap_or_else(Instant::now);
+    loop {
+        if cancel.is_canceled() {
+            if let Ok(result) = result_rx.try_recv() {
+                return result;
+            }
+            let outcome = control.abort_during_commit();
+            return Err(match outcome {
+                AbortOutcome::BeforeSend => commit_error(BtErrorKind::Canceled, false),
+                AbortOutcome::AfterSend => commit_error(BtErrorKind::Canceled, true),
+            });
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            if let Ok(result) = result_rx.try_recv() {
+                return result;
+            }
+            cancel.cancel();
+            let outcome = control.abort_during_commit();
+            return Err(match outcome {
+                AbortOutcome::BeforeSend => commit_error(BtErrorKind::Timeout, false),
+                AbortOutcome::AfterSend => commit_error(BtErrorKind::Timeout, true),
+            });
+        }
+        let wait = (deadline - now).min(COMMIT_POLL_INTERVAL);
+        match result_rx.recv_timeout(wait) {
+            Ok(result) => return result,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => {
+                let outcome = control.abort_during_commit();
+                let maybe_applied = outcome == AbortOutcome::AfterSend;
+                return Err(commit_error(BtErrorKind::Io, maybe_applied));
+            }
+        }
     }
 }
 
@@ -250,79 +576,11 @@ fn serve_file_list(
     }
 }
 
-fn run_file_list_owner(
-    uri_list: &[u8],
-    gnome: &[u8],
-    ready: &std::sync::mpsc::SyncSender<Result<(), ()>>,
-) -> Result<(), ()> {
-    let (connection, screen) = x11rb::connect(None).map_err(|_| ())?;
-    let root = connection.setup().roots.get(screen).ok_or(())?.root;
-    let clipboard = intern(&connection, b"CLIPBOARD")?;
-    let targets = intern(&connection, b"TARGETS")?;
-    let timestamp = intern(&connection, b"TIMESTAMP")?;
-    let uri_list_atom = intern(&connection, b"text/uri-list")?;
-    let gnome_atom = intern(&connection, b"x-special/gnome-copied-files")?;
-    let window = connection.generate_id().map_err(|_| ())?;
-    connection
-        .create_window(
-            0,
-            window,
-            root,
-            0,
-            0,
-            1,
-            1,
-            0,
-            WindowClass::INPUT_OUTPUT,
-            0,
-            &CreateWindowAux::new(),
-        )
-        .map_err(|_| ())?
-        .check()
-        .map_err(|_| ())?;
-    if connection
-        .set_selection_owner(window, clipboard, x11rb::CURRENT_TIME)
-        .map_err(|_| ())?
-        .check()
-        .is_err()
-    {
-        let _ = connection.destroy_window(window);
-        let _ = connection.flush();
-        return Err(());
-    }
-    connection.flush().map_err(|_| ())?;
-    let owner = connection
-        .get_selection_owner(clipboard)
-        .map_err(|_| ())?
-        .reply()
-        .map_err(|_| ())?
-        .owner;
-    if owner != window {
-        let _ = connection.destroy_window(window);
-        let _ = connection.flush();
-        return Err(());
-    }
-    let _ = ready.send(Ok(()));
-    let result = serve_file_list(
-        &connection,
-        window,
-        clipboard,
-        targets,
-        timestamp,
-        uri_list_atom,
-        gnome_atom,
-        uri_list,
-        gnome,
-    );
-    let _ = connection.destroy_window(window);
-    let _ = connection.flush();
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::clipboard::{Clipboard, ClipboardContent, SystemClipboard};
+    use std::sync::mpsc::Sender;
 
     #[test]
     #[ignore = "需要专用 Xvfb，测试会修改该虚拟桌面的剪贴板"]
@@ -345,5 +603,159 @@ mod tests {
         clipboard.set(ClipboardContent::Paths(files.clone())).unwrap();
         assert_ne!(revision(), Some(last));
         assert_eq!(clipboard.get_paths().unwrap(), files);
+    }
+
+    #[derive(Default)]
+    struct FakeLog {
+        takeovers: Mutex<usize>,
+        relinquished: Mutex<usize>,
+        destroyed: Mutex<usize>,
+        served: Mutex<usize>,
+    }
+
+    struct FakeSession {
+        log: Arc<FakeLog>,
+        before_tx: Option<Sender<()>>,
+        before_release: Option<std::sync::mpsc::Receiver<()>>,
+        started_tx: Option<Sender<()>>,
+        release: Option<std::sync::mpsc::Receiver<()>>,
+        result: Option<Result<(), BtError>>,
+    }
+
+    impl FakeSession {
+        fn new(log: Arc<FakeLog>) -> Self {
+            Self {
+                log,
+                before_tx: None,
+                before_release: None,
+                started_tx: None,
+                release: None,
+                result: Some(Ok(())),
+            }
+        }
+    }
+
+    impl OwnerSession for FakeSession {
+        fn before_takeover(&mut self) {
+            if let Some(tx) = self.before_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.before_release.take() {
+                let _ = rx.recv();
+            }
+        }
+
+        fn take_ownership(&mut self) -> Result<(), BtError> {
+            *self.log.takeovers.lock().unwrap() += 1;
+            if let Some(tx) = self.started_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.take() {
+                let _ = rx.recv();
+            }
+            self.result.take().unwrap_or(Ok(()))
+        }
+
+        fn cancel_after_send(&mut self) {
+            *self.log.relinquished.lock().unwrap() += 1;
+        }
+
+        fn serve(self) {
+            *self.log.served.lock().unwrap() += 1;
+        }
+
+        fn destroy(self) {
+            *self.log.destroyed.lock().unwrap() += 1;
+        }
+    }
+
+    #[test]
+    fn canceled_before_takeover_never_sends_selection_owner() {
+        let log = Arc::new(FakeLog::default());
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let error = commit_session(FakeSession::new(log.clone()), &cancel, Duration::from_secs(1)).unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Canceled);
+        assert!(!error.maybe_applied());
+        assert_eq!(*log.takeovers.lock().unwrap(), 0);
+        assert_eq!(*log.destroyed.lock().unwrap(), 1);
+
+        let control = OwnershipControl::new();
+        assert_eq!(control.abort_during_commit(), AbortOutcome::BeforeSend);
+        assert!(!control.begin_takeover(&CancelToken::new()));
+    }
+
+    #[test]
+    fn cancel_while_waiting_before_takeover_prevents_late_ownership_grab() {
+        let log = Arc::new(FakeLog::default());
+        let (before_tx, before_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let session = FakeSession {
+            before_tx: Some(before_tx),
+            before_release: Some(release_rx),
+            ..FakeSession::new(log.clone())
+        };
+        let cancel = CancelToken::new();
+        let cancel_thread = cancel.clone();
+        let commit_thread = std::thread::spawn(move || {
+            let started = Instant::now();
+            let error = commit_session(session, &cancel, Duration::from_secs(2)).unwrap_err();
+            (started.elapsed(), error)
+        });
+        before_rx.recv().unwrap();
+        cancel_thread.cancel();
+        let (elapsed, error) = commit_thread.join().unwrap();
+        assert!(elapsed < Duration::from_secs(1));
+        assert_eq!(error.kind(), BtErrorKind::Canceled);
+        assert!(!error.maybe_applied());
+        let _ = release_tx.send(());
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while *log.destroyed.lock().unwrap() == 0 {
+            assert!(Instant::now() < deadline, "工作线程未退出");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*log.takeovers.lock().unwrap(), 0, "取消后不得迟到夺权");
+    }
+
+    #[test]
+    fn timeout_after_takeover_started_is_maybe_applied_and_relinquishes() {
+        let log = Arc::new(FakeLog::default());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let session = FakeSession {
+            started_tx: Some(started_tx),
+            release: Some(release_rx),
+            ..FakeSession::new(log.clone())
+        };
+        let started = Instant::now();
+        let error = commit_session(session, &CancelToken::new(), Duration::from_millis(80)).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(error.kind(), BtErrorKind::Timeout);
+        assert!(error.maybe_applied(), "已发出夺权后的不确定超时必须标记 maybe_applied");
+        assert!(started_rx.recv_timeout(Duration::from_secs(1)).is_ok());
+        assert_eq!(*log.takeovers.lock().unwrap(), 1);
+        let _ = release_tx.send(());
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while *log.relinquished.lock().unwrap() == 0 || *log.destroyed.lock().unwrap() == 0 {
+            assert!(Instant::now() < deadline, "取消后未释放选区或窗口");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn successful_commit_takes_ownership_once_and_serves() {
+        let log = Arc::new(FakeLog::default());
+        commit_session(
+            FakeSession::new(log.clone()),
+            &CancelToken::new(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(*log.takeovers.lock().unwrap(), 1);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while *log.served.lock().unwrap() == 0 {
+            assert!(Instant::now() < deadline, "服务线程未启动");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }

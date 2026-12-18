@@ -9,8 +9,8 @@ use std::time::Duration;
 use bt_core::{BtError, BtErrorKind, DeviceId};
 
 use crate::{
-    AcceptHandler, DiscoveredDevice, Discovery, PairAnswer, PairPrompt, PairPromptKind, Pairing, PromptCancelHandler,
-    PromptHandler, RfcommConnector, RfcommService, TransportResult, TransportStream,
+    AcceptHandler, DiscoveredDevice, Discovery, PairAnswer, PairPrompt, PairPromptKind, PairRequestToken, Pairing,
+    PromptCancelHandler, PromptHandler, RfcommConnector, RfcommService, TransportResult, TransportStream,
 };
 
 #[derive(Debug, Default)]
@@ -231,6 +231,7 @@ pub struct MockTransport {
     scan_count: AtomicUsize,
     pair_handler: Mutex<Option<PromptHandler>>,
     pair_cancel_handler: Mutex<Option<PromptCancelHandler>>,
+    active_prompt_tokens: Arc<Mutex<Vec<PairRequestToken>>>,
     fail_next_pair: AtomicBool,
     pair_prompt: Mutex<PairPromptKind>,
     last_pair_answer: Mutex<Option<PairAnswer>>,
@@ -261,6 +262,7 @@ impl Default for MockTransport {
             scan_count: AtomicUsize::new(0),
             pair_handler: Mutex::new(None),
             pair_cancel_handler: Mutex::new(None),
+            active_prompt_tokens: Arc::new(Mutex::new(Vec::new())),
             fail_next_pair: AtomicBool::new(false),
             pair_prompt: Mutex::new(PairPromptKind::Confirm),
             last_pair_answer: Mutex::new(None),
@@ -378,9 +380,18 @@ impl MockTransport {
 
     /// 模拟系统配对 Agent 取消当前交互。
     pub fn cancel_pair_prompt(&self) {
+        let tokens = self
+            .active_prompt_tokens
+            .lock()
+            .ok()
+            .map(|mut slot| std::mem::take(&mut *slot))
+            .unwrap_or_default();
         let handler = self.pair_cancel_handler.lock().ok().and_then(|slot| slot.clone());
-        if let Some(handler) = handler {
-            handler();
+        for token in tokens {
+            token.cancel();
+            if let Some(handler) = handler.as_ref() {
+                handler(token);
+            }
         }
     }
 
@@ -391,12 +402,23 @@ impl MockTransport {
         kind: PairPromptKind,
     ) -> Option<std::thread::JoinHandle<PairAnswer>> {
         let handler = self.pair_handler.lock().ok().and_then(|slot| slot.clone())?;
+        let token = PairRequestToken::new();
+        let active = self.active_prompt_tokens.clone();
+        if let Ok(mut slot) = active.lock() {
+            slot.push(token.clone());
+        }
+        let request = token.clone();
         Some(std::thread::spawn(move || {
-            handler(PairPrompt {
+            let answer = handler(PairPrompt {
                 device,
                 kind,
                 active_pairing: false,
-            })
+                request,
+            });
+            if let Ok(mut slot) = active.lock() {
+                slot.retain(|item| item.id() != token.id());
+            }
+            answer
         }))
     }
 
@@ -572,11 +594,19 @@ impl Pairing for MockTransport {
                 .lock()
                 .map(|kind| *kind)
                 .unwrap_or(PairPromptKind::Confirm);
+            let token = PairRequestToken::new();
+            if let Ok(mut slot) = self.active_prompt_tokens.lock() {
+                slot.push(token.clone());
+            }
             let answer = handler(PairPrompt {
                 device: *device,
                 kind,
                 active_pairing: true,
+                request: token.clone(),
             });
+            if let Ok(mut slot) = self.active_prompt_tokens.lock() {
+                slot.retain(|item| item.id() != token.id());
+            }
             if let Ok(mut last) = self.last_pair_answer.lock() {
                 *last = Some(answer.clone());
             }

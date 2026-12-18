@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bt_api::{
     AskId, Backend, ConfigPatch, CopyItem, CopyKind, CopyPlan, Device, Event, EventBus, ExportFormat, ExportSummary,
@@ -25,7 +25,9 @@ use bt_store::{
     export_records, load_config, read_legacy_journal, save_config, DeviceRecord, MigrateTarget, Store,
     LEGACY_JOURNAL_FILE,
 };
-use bt_transport::{BluetoothTransport, PairAnswer, PairPrompt, PairPromptKind, PromptCancelHandler, PromptHandler};
+use bt_transport::{
+    BluetoothTransport, PairAnswer, PairPrompt, PairPromptKind, PairRequestToken, PromptCancelHandler, PromptHandler,
+};
 use crossbeam_channel::Receiver;
 
 use crate::paths::AppPaths;
@@ -35,6 +37,7 @@ const PAIR_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 #[cfg(test)]
 const PAIR_PROMPT_TIMEOUT: Duration = Duration::from_millis(100);
 const SCAN_POLL: Duration = Duration::from_millis(250);
+const PROMPT_CANCEL_LATCH_LIMIT: usize = 128;
 
 struct ScanState {
     generation: u64,
@@ -53,6 +56,7 @@ struct PendingPrompt {
     id: u64,
     kind: PinPromptKind,
     sender: Sender<PromptReply>,
+    request_id: u64,
 }
 
 #[derive(Default)]
@@ -66,6 +70,25 @@ struct PromptState {
 struct PromptLifecycle {
     pending: Option<PendingPrompt>,
     active_pair: Option<(PairOperationId, DeviceId)>,
+    cancelled_requests: HashMap<u64, Instant>,
+}
+
+impl PromptLifecycle {
+    fn prune_cancelled(&mut self, now: Instant) {
+        self.cancelled_requests
+            .retain(|_, at| now.saturating_duration_since(*at) <= PAIR_PROMPT_TIMEOUT);
+        while self.cancelled_requests.len() > PROMPT_CANCEL_LATCH_LIMIT {
+            let Some(oldest) = self
+                .cancelled_requests
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(id, _)| *id)
+            else {
+                break;
+            };
+            self.cancelled_requests.remove(&oldest);
+        }
+    }
 }
 
 pub struct RealBackend {
@@ -257,9 +280,9 @@ impl Inner {
             None => PairAnswer::Reject,
         });
         let weak_cancel = Arc::downgrade(&self);
-        let cancel: PromptCancelHandler = Arc::new(move || {
+        let cancel: PromptCancelHandler = Arc::new(move |token: PairRequestToken| {
             if let Some(inner) = weak_cancel.upgrade() {
-                inner.handle_prompt_cancel();
+                inner.handle_prompt_cancel(token);
             }
         });
         transport.set_prompt_handler(Some(handler));
@@ -267,6 +290,7 @@ impl Inner {
     }
 
     fn handle_pair_prompt(&self, prompt: PairPrompt) -> PairAnswer {
+        let request_id = prompt.request.id();
         let id = self.prompt.next.fetch_add(1, Ordering::SeqCst) + 1;
         let device = self.device_snapshot(&prompt.device);
         let kind = match prompt.kind {
@@ -284,6 +308,13 @@ impl Inner {
             let Ok(mut lifecycle) = self.prompt.lifecycle.lock() else {
                 return PairAnswer::Reject;
             };
+            let now = Instant::now();
+            lifecycle.prune_cancelled(now);
+            let early_cancel =
+                prompt.request.is_canceled() || lifecycle.cancelled_requests.remove(&request_id).is_some();
+            if early_cancel {
+                return PairAnswer::Reject;
+            }
             let operation = match lifecycle.active_pair {
                 Some((operation, target)) => {
                     if !prompt.active_pairing || target != prompt.device {
@@ -301,7 +332,12 @@ impl Inner {
             if lifecycle.pending.is_some() {
                 return PairAnswer::Reject;
             }
-            lifecycle.pending = Some(PendingPrompt { id, kind, sender });
+            lifecycle.pending = Some(PendingPrompt {
+                id,
+                kind,
+                sender,
+                request_id,
+            });
             self.bus.emit(Event::PairPrompt {
                 request,
                 device,
@@ -328,18 +364,32 @@ impl Inner {
         }
     }
 
-    fn handle_prompt_cancel(&self) {
+    fn handle_prompt_cancel(&self, token: PairRequestToken) {
+        token.cancel();
         let pending = {
             let Ok(mut lifecycle) = self.prompt.lifecycle.lock() else {
                 return;
             };
-            let Some(pending) = lifecycle.pending.take() else {
+            let now = Instant::now();
+            lifecycle.prune_cancelled(now);
+            let matches_pending = lifecycle
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.request_id == token.id());
+            if matches_pending {
+                let Some(pending) = lifecycle.pending.take() else {
+                    return;
+                };
+                lifecycle.cancelled_requests.remove(&token.id());
+                self.bus.emit(Event::PairPromptClosed {
+                    request: PinRequestId(pending.id),
+                });
+                pending
+            } else {
+                lifecycle.cancelled_requests.insert(token.id(), now);
+                lifecycle.prune_cancelled(now);
                 return;
-            };
-            self.bus.emit(Event::PairPromptClosed {
-                request: PinRequestId(pending.id),
-            });
-            pending
+            }
         };
         let _ = pending.sender.send(PromptReply::Canceled);
     }
@@ -1763,18 +1813,125 @@ mod tests {
     }
 
     #[test]
+    fn early_agent_cancel_before_pending_registration_emits_nothing_and_leaves_no_orphan() {
+        let dir = TestDir::new("early-cancel");
+        let transport = Arc::new(MockTransport::new(Vec::new()));
+        let backend = RealBackend::open_with_transport(AppPaths::under(&dir.0), Some(transport)).unwrap();
+        let events = backend.subscribe();
+        let token = PairRequestToken::new();
+        backend.inner.handle_prompt_cancel(token.clone());
+        let started = std::time::Instant::now();
+        let answer = backend.inner.handle_pair_prompt(PairPrompt {
+            device: peer(),
+            kind: PairPromptKind::Confirm,
+            active_pairing: false,
+            request: token,
+        });
+        assert_eq!(answer, PairAnswer::Reject);
+        assert!(
+            started.elapsed() < PAIR_PROMPT_TIMEOUT / 2,
+            "早取消必须立即返回，不得等待 120s 孤儿提示超时：{:?}",
+            started.elapsed()
+        );
+        assert!(
+            events.recv_timeout(Duration::from_millis(40)).is_err(),
+            "早取消不得发布 PairPrompt 或 PairPromptClosed"
+        );
+        assert!(
+            backend.inner.prompt.lifecycle.lock().unwrap().pending.is_none(),
+            "早取消不得遗留 pending 槽位"
+        );
+
+        let token = PairRequestToken::new();
+        let inner = backend.inner.clone();
+        let prompt_token = token.clone();
+        let handle = std::thread::spawn(move || {
+            inner.handle_pair_prompt(PairPrompt {
+                device: peer(),
+                kind: PairPromptKind::Confirm,
+                active_pairing: false,
+                request: prompt_token,
+            })
+        });
+        let Some(Event::PairPrompt { request, .. }) =
+            wait_event(&events, |event| matches!(event, Event::PairPrompt { .. }))
+        else {
+            panic!("早取消清理后应允许新的正常提示");
+        };
+        backend.answer_prompt(request.id, false).unwrap();
+        assert_eq!(handle.join().unwrap(), PairAnswer::Reject);
+        let _ = token;
+    }
+
+    #[test]
+    fn prompt_cancel_latches_are_pruned_and_bounded() {
+        let mut lifecycle = PromptLifecycle::default();
+        let now = Instant::now();
+        lifecycle
+            .cancelled_requests
+            .insert(1, now.checked_sub(Duration::from_secs(300)).unwrap());
+        lifecycle.prune_cancelled(now);
+        assert!(lifecycle.cancelled_requests.is_empty());
+        for id in 0..(PROMPT_CANCEL_LATCH_LIMIT as u64 + 10) {
+            lifecycle.cancelled_requests.insert(id, now);
+        }
+        lifecycle.prune_cancelled(now);
+        assert!(lifecycle.cancelled_requests.len() <= PROMPT_CANCEL_LATCH_LIMIT);
+    }
+
+    #[test]
+    fn second_same_device_prompt_while_slot_occupied_is_rejected_without_disturbing_active() {
+        let dir = TestDir::new("same-source-slot");
+        let transport = Arc::new(MockTransport::new(Vec::new()));
+        transport.set_pair_prompt(PairPromptKind::Confirm);
+        let backend = RealBackend::open_with_transport(AppPaths::under(&dir.0), Some(transport)).unwrap();
+        let events = backend.subscribe();
+        let target = peer();
+        let operation = backend.pair(&target).unwrap();
+        let Some(Event::PairPrompt {
+            request: active_request,
+            operation: Some(prompt_operation),
+            ..
+        }) = wait_event(&events, |event| matches!(event, Event::PairPrompt { .. }))
+        else {
+            panic!("未收到主动配对提示");
+        };
+        assert_eq!(prompt_operation, operation);
+        let answer = backend.inner.handle_pair_prompt(PairPrompt {
+            device: target,
+            kind: PairPromptKind::Confirm,
+            active_pairing: true,
+            request: PairRequestToken::new(),
+        });
+        assert_eq!(answer, PairAnswer::Reject, "单 pending 槽位必须串行拒绝冲突请求");
+        assert!(
+            events.recv_timeout(Duration::from_millis(80)).is_err(),
+            "冲突请求不得发布事件或替换活动提示"
+        );
+        backend.answer_prompt(active_request.id, false).unwrap();
+        let result = wait_event(
+            &events,
+            |event| matches!(event, Event::PairResult { operation: op, ok: false, .. } if *op == operation),
+        );
+        assert!(result.is_some(), "原主动配对应正常结束");
+    }
+
+    #[test]
     fn cancel_and_prompt_creation_race_never_publishes_closed_before_prompt() {
         let dir = TestDir::new("prompt-order");
         let transport = Arc::new(MockTransport::new(Vec::new()));
         let backend = RealBackend::open_with_transport(AppPaths::under(&dir.0), Some(transport)).unwrap();
         for iteration in 0..8 {
             let events = backend.subscribe();
+            let token = PairRequestToken::new();
+            let prompt_token = token.clone();
             let inner = backend.inner.clone();
             let prompt_thread = std::thread::spawn(move || {
                 inner.handle_pair_prompt(PairPrompt {
                     device: peer(),
                     kind: PairPromptKind::Confirm,
                     active_pairing: false,
+                    request: prompt_token,
                 })
             });
             if iteration % 2 == 0 {
@@ -1782,32 +1939,25 @@ mod tests {
             } else {
                 std::thread::sleep(Duration::from_micros(40));
             }
-            backend.inner.handle_prompt_cancel();
+            backend.inner.handle_prompt_cancel(token);
             assert_eq!(prompt_thread.join().unwrap(), PairAnswer::Reject);
 
             let mut order = Vec::new();
-            let deadline = std::time::Instant::now() + Duration::from_secs(1);
-            while std::time::Instant::now() < deadline {
-                match events.recv_timeout(Duration::from_millis(20)) {
-                    Ok(Event::PairPrompt { .. }) => order.push("prompt"),
-                    Ok(Event::PairPromptClosed { .. }) => {
-                        order.push("closed");
-                        break;
-                    }
-                    Ok(_) => continue,
-                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
-                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            while let Ok(event) = events.try_recv() {
+                match event {
+                    Event::PairPrompt { .. } => order.push("prompt"),
+                    Event::PairPromptClosed { .. } => order.push("closed"),
+                    _ => {}
                 }
             }
-            assert_eq!(
+            assert_ne!(
                 order.first(),
-                Some(&"prompt"),
-                "事件流第一项必须是 PairPrompt：{order:?}"
-            );
-            assert_eq!(
-                order,
-                vec!["prompt", "closed"],
+                Some(&"closed"),
                 "PairPromptClosed 不得先于 PairPrompt：{order:?}"
+            );
+            assert!(
+                order.is_empty() || order == ["prompt", "closed"],
+                "早取消不得发布事件，已发布必须先 Prompt 后 Closed：{order:?}"
             );
         }
     }

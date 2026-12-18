@@ -1727,6 +1727,21 @@ mod tests {
     }
 
     #[test]
+    fn mixed_format_read_failure_preserves_baseline_and_never_offers_old_text() {
+        let board = Arc::new(SnapshotFailBoard::new(Snapshot::Text("旧内容".into())));
+        let mut watch = Watch::baseline(board.clone()).unwrap();
+        *board.snapshot.lock().unwrap() = Err(BtError::new(BtErrorKind::Io, "混合格式读取失败"));
+        assert_eq!(watch.next().unwrap(), None, "混合格式读取失败当轮不得 Offer");
+        assert_eq!(watch.baseline_snapshot, Some(Snapshot::Text("旧内容".into())));
+        *board.snapshot.lock().unwrap() = Ok(Snapshot::Text("旧内容".into()));
+        assert_eq!(watch.next().unwrap(), None, "恢复后与可信基线一致不得反向 Offer 旧内容");
+        assert_eq!(watch.baseline_snapshot, Some(Snapshot::Text("旧内容".into())));
+        *board.snapshot.lock().unwrap() = Ok(Snapshot::Text("新内容".into()));
+        assert_eq!(watch.next().unwrap(), Some(Content::Text("新内容".into())));
+        assert_eq!(watch.baseline_snapshot, Some(Snapshot::Text("新内容".into())));
+    }
+
+    #[test]
     fn initial_snapshot_failure_builds_baseline_on_first_recovery_only() {
         let board = Arc::new(SnapshotFailBoard::new(Snapshot::Text("旧内容".into())));
         *board.snapshot.lock().unwrap() = Err(BtError::new(BtErrorKind::Io, "读取失败"));

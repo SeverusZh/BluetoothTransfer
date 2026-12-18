@@ -7,6 +7,7 @@ pub mod backend;
 pub mod cli;
 pub mod commands;
 pub mod error;
+pub mod input;
 pub mod output;
 pub mod signal;
 

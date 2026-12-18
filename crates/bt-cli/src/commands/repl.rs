@@ -1,4 +1,4 @@
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{IsTerminal, Write};
 
 use clap::Parser;
 use serde::Serialize;
@@ -7,6 +7,7 @@ use crate::backend::Context;
 use crate::clap_message;
 use crate::cli::{Cli, Command};
 use crate::error::CliError;
+use crate::input::SharedInput;
 use crate::output::{emit_result, OutputMode};
 use crate::signal;
 
@@ -41,14 +42,14 @@ pub fn run(cli: &Cli) -> i32 {
     if interactive {
         eprintln!("交互模式：输入 help 查看命令，quit 退出");
     }
-    let stdin = std::io::stdin();
-    let mut lines = stdin.lock().lines();
+    let input = SharedInput::stdin();
+    ctx.input = Some(input.clone());
     loop {
         if interactive {
             eprint!("bt> ");
             let _ = std::io::stderr().flush();
         }
-        let line = match lines.next() {
+        let line = match input.next_line() {
             Some(Ok(line)) => line,
             Some(Err(error)) => {
                 eprintln!("读取输入失败：{error}");

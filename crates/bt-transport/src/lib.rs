@@ -12,6 +12,7 @@ pub mod linux;
 pub mod windows;
 
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,12 +31,56 @@ pub enum PairPromptKind {
     Passkey(u32),
 }
 
+/// 单个配对请求的唯一取消令牌，供传输层与后端在登记前锁存早取消。
+#[derive(Debug, Clone)]
+pub struct PairRequestToken {
+    id: u64,
+    canceled: Arc<AtomicBool>,
+}
+
+impl PairRequestToken {
+    pub fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, Ordering::SeqCst),
+            canceled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn cancel(&self) {
+        self.canceled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_canceled(&self) -> bool {
+        self.canceled.load(Ordering::SeqCst)
+    }
+}
+
+impl Default for PairRequestToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PartialEq for PairRequestToken {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for PairRequestToken {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairPrompt {
     pub device: DeviceId,
     pub kind: PairPromptKind,
     /// 是否由主动 `pair()` 操作触发；被动入站请求为 `false`。
     pub active_pairing: bool,
+    pub request: PairRequestToken,
 }
 
 /// 配对交互应答：确认接受、拒绝，或携带用户输入的 PIN。
@@ -62,8 +107,8 @@ impl PairAnswer {
 /// 配对交互回调：返回应答；PIN 类请求必须回填 PIN。
 pub type PromptHandler = Arc<dyn Fn(PairPrompt) -> PairAnswer + Send + Sync>;
 
-/// 系统配对 Agent 取消当前交互时的通知回调。
-pub type PromptCancelHandler = Arc<dyn Fn() + Send + Sync>;
+/// 系统配对 Agent 取消当前交互时的通知回调，携带被取消请求的唯一令牌。
+pub type PromptCancelHandler = Arc<dyn Fn(PairRequestToken) + Send + Sync>;
 
 /// 扫描结果条目。
 #[derive(Debug, Clone, PartialEq, Eq)]

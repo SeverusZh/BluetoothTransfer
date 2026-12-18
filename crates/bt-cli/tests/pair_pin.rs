@@ -23,6 +23,7 @@ fn context() -> (tempfile::TempDir, Arc<bt_api::MockBackend>, Context) {
         paths,
         mode: OutputMode::Json,
         repl: false,
+        input: None,
     };
     (root, mock, ctx)
 }

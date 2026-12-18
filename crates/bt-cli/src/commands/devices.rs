@@ -1,5 +1,4 @@
 use std::io::{IsTerminal, Write};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bt_api::{Device, Event, PinPromptKind, PinRequestId, ScanOptions};
@@ -10,6 +9,7 @@ use serde::Serialize;
 use crate::backend::{find_device, Context};
 use crate::cli::{AliasArgs, DetectArgs, FavoriteArgs, ListArgs, PairArgs, ScanArgs, SortArg};
 use crate::error::{CliError, EXIT_FAILED, EXIT_NOT_FOUND, EXIT_OK};
+use crate::input::{LineStatus, SharedInput};
 use crate::output::{emit_event, emit_result, event_to_json, Table};
 use crate::signal;
 
@@ -159,28 +159,18 @@ pub fn scan(ctx: &Context, args: &ScanArgs) -> Result<u8, CliError> {
     Ok(EXIT_OK)
 }
 
-type PairInputReader = Arc<dyn Fn() -> std::io::Result<String> + Send + Sync>;
-
 struct PendingCliInput {
     request: PinRequestId,
-    receiver: crossbeam_channel::Receiver<Result<PairReply, CliError>>,
+    pin_prompt: bool,
 }
 
 pub fn pair(ctx: &Context, args: &PairArgs) -> Result<u8, CliError> {
-    let stdin_reader: PairInputReader = Arc::new(|| {
-        let mut line = String::new();
-        let read = std::io::stdin().read_line(&mut line)?;
-        if read == 0 {
-            Ok(String::new())
-        } else {
-            Ok(line)
-        }
-    });
+    let input = ctx.input.clone().unwrap_or_else(SharedInput::stdin);
     pair_with_io(
         ctx,
         args,
         std::io::stdin().is_terminal(),
-        stdin_reader,
+        input,
         Duration::from_secs(60),
     )
 }
@@ -189,7 +179,7 @@ fn pair_with_io(
     ctx: &Context,
     args: &PairArgs,
     interactive: bool,
-    input: PairInputReader,
+    input: SharedInput,
     timeout: Duration,
 ) -> Result<u8, CliError> {
     let id = parse_device(&args.address)?;
@@ -209,10 +199,12 @@ fn pair_with_io(
             return Err(CliError::canceled("配对被取消"));
         }
         if let Some(pending) = pending_input.as_ref() {
-            match pending.receiver.try_recv() {
-                Ok(Ok(reply)) => {
+            match input.try_next_line() {
+                LineStatus::Line(Ok(line)) => {
                     let request = pending.request;
+                    let pin_prompt = pending.pin_prompt;
                     pending_input = None;
+                    let reply = parse_prompt_reply(&line, pin_prompt)?;
                     match reply {
                         PairReply::Accept => ctx
                             .backend
@@ -233,17 +225,17 @@ fn pair_with_io(
                     }
                     continue;
                 }
-                Ok(Err(error)) => {
+                LineStatus::Line(Err(error)) => {
                     let request = pending.request;
                     let _ = ctx.backend.answer_prompt(request, false);
-                    return Err(error);
+                    return Err(CliError::from(error));
                 }
-                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                LineStatus::Closed => {
                     let request = pending.request;
                     let _ = ctx.backend.answer_prompt(request, false);
                     return Err(CliError::failed("读取配对输入失败"));
                 }
-                Err(crossbeam_channel::TryRecvError::Empty) => {}
+                LineStatus::Empty => {}
             }
         }
         let now = Instant::now();
@@ -327,20 +319,9 @@ fn pair_with_io(
                             PromptPlan::ReadInput { prompt, pin_prompt } => {
                                 eprint!("{prompt}");
                                 let _ = std::io::stderr().flush();
-                                let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
-                                let reader = input.clone();
-                                std::thread::Builder::new()
-                                    .name("bt-pair-input".into())
-                                    .spawn(move || {
-                                        let parsed = reader()
-                                            .map_err(CliError::from)
-                                            .and_then(|line| parse_prompt_reply(&line, pin_prompt));
-                                        let _ = reply_tx.send(parsed);
-                                    })
-                                    .map_err(|error| CliError::failed(format!("无法启动输入读取线程：{error}")))?;
                                 pending_input = Some(PendingCliInput {
                                     request: request.id,
-                                    receiver: reply_rx,
+                                    pin_prompt,
                                 });
                             }
                         }
@@ -675,6 +656,7 @@ pub fn assistant_label(state: AssistantState) -> &'static str {
 mod tests {
     use super::*;
     use crate::error::EXIT_USAGE;
+    use std::sync::Arc;
 
     #[test]
     fn detect_maps_three_states_to_exit_codes() {
@@ -745,8 +727,40 @@ mod tests {
             paths,
             mode: crate::output::OutputMode::Json,
             repl: false,
+            input: None,
         };
         (root, mock, ctx)
+    }
+
+    struct ScriptReader {
+        rx: crossbeam_channel::Receiver<String>,
+        pending: Vec<u8>,
+    }
+
+    impl std::io::Read for ScriptReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self.pending.is_empty() {
+                match self.rx.recv() {
+                    Ok(line) => self.pending = line.into_bytes(),
+                    Err(_) => return Ok(0),
+                }
+            }
+            let count = buffer.len().min(self.pending.len());
+            buffer[..count].copy_from_slice(&self.pending[..count]);
+            self.pending.drain(..count);
+            Ok(count)
+        }
+    }
+
+    fn scripted_input() -> (crossbeam_channel::Sender<String>, SharedInput) {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        (
+            tx,
+            SharedInput::from_reader(ScriptReader {
+                rx,
+                pending: Vec::new(),
+            }),
+        )
     }
 
     #[test]
@@ -757,28 +771,22 @@ mod tests {
             address: "AA:BB:CC:00:00:01".to_string(),
             pin: None,
         };
-        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
-        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
-        let input: PairInputReader = Arc::new(move || {
-            let _ = entered_tx.send(());
-            let _ = release_rx.recv();
-            Ok("y".to_string())
-        });
+        let (_tx, input) = scripted_input();
         let mock_clone = mock.clone();
         let started = Instant::now();
         let handle = std::thread::spawn(move || pair_with_io(&ctx, &args, true, input, Duration::from_secs(5)));
-        assert!(
-            entered_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
-            "应进入阻塞输入等待"
-        );
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !mock_clone.has_call("pair") {
+            assert!(Instant::now() < deadline, "未发起配对");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         mock_clone.cancel_pair_prompt();
         let result = handle.join().unwrap();
         assert!(result.is_err());
         assert!(
             started.elapsed() < Duration::from_secs(1),
-            "PairPromptClosed 必须立即打断 stdin 等待"
+            "PairPromptClosed 必须立即打断输入等待"
         );
-        let _ = release_tx.send(());
     }
 
     #[test]
@@ -789,21 +797,78 @@ mod tests {
             address: "AA:BB:CC:00:00:01".to_string(),
             pin: None,
         };
-        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
-        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
-        let input: PairInputReader = Arc::new(move || {
-            let _ = entered_tx.send(());
-            let _ = release_rx.recv();
-            Ok("y".to_string())
-        });
+        let (_tx, input) = scripted_input();
         let started = Instant::now();
         let error = pair_with_io(&ctx, &args, true, input, Duration::from_millis(80)).unwrap_err();
         assert_eq!(error.kind(), BtErrorKind::Timeout);
         assert!(
             started.elapsed() < Duration::from_millis(500),
-            "超时必须立即结束等待，不能被 read_line 卡死"
+            "超时必须立即结束等待，不能被输入读取卡死"
         );
-        assert!(entered_rx.recv_timeout(Duration::from_secs(1)).is_ok());
-        let _ = release_tx.send(());
+    }
+
+    #[test]
+    fn repl_shared_input_answers_pair_and_preserves_next_line_after_interrupt() {
+        let (_root, mock, mut ctx) = cli_context();
+        ctx.repl = true;
+        mock.set_pair_prompt(PinPromptKind::Confirm);
+        let args = PairArgs {
+            address: "AA:BB:CC:00:00:01".to_string(),
+            pin: None,
+        };
+        let (tx, input) = scripted_input();
+        ctx.input = Some(input.clone());
+        tx.send("y\n".into()).unwrap();
+        let code = pair_with_io(&ctx, &args, true, input.clone(), Duration::from_secs(2)).unwrap();
+        assert_eq!(code, 0);
+        tx.send("records list\n".into()).unwrap();
+        assert_eq!(
+            input.next_line().unwrap().unwrap().trim(),
+            "records list",
+            "配对成功后 REPL 必须继续读取下一行"
+        );
+
+        let (_root2, mock2, mut ctx2) = cli_context();
+        ctx2.repl = true;
+        mock2.set_pair_prompt(PinPromptKind::Confirm);
+        let args2 = PairArgs {
+            address: "AA:BB:CC:00:00:01".to_string(),
+            pin: None,
+        };
+        let (tx2, input2) = scripted_input();
+        ctx2.input = Some(input2.clone());
+        let pair_input2 = input2.clone();
+        let handle = std::thread::spawn(move || pair_with_io(&ctx2, &args2, true, pair_input2, Duration::from_secs(5)));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !mock2.has_call("pair") {
+            assert!(Instant::now() < deadline, "未发起配对");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        mock2.cancel_pair_prompt();
+        assert!(handle.join().unwrap().is_err());
+        tx2.send("next command\n".into()).unwrap();
+        assert_eq!(
+            input2.next_line().unwrap().unwrap().trim(),
+            "next command",
+            "PairPromptClosed 打断后 REPL 必须读到下一行"
+        );
+
+        let (_root3, mock3, mut ctx3) = cli_context();
+        ctx3.repl = true;
+        mock3.set_pair_prompt(PinPromptKind::Confirm);
+        let args3 = PairArgs {
+            address: "AA:BB:CC:00:00:01".to_string(),
+            pin: None,
+        };
+        let (tx3, input3) = scripted_input();
+        ctx3.input = Some(input3.clone());
+        let error = pair_with_io(&ctx3, &args3, true, input3.clone(), Duration::from_millis(80)).unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Timeout);
+        tx3.send("after timeout\n".into()).unwrap();
+        assert_eq!(
+            input3.next_line().unwrap().unwrap().trim(),
+            "after timeout",
+            "超时打断后 REPL 必须读到下一行"
+        );
     }
 }

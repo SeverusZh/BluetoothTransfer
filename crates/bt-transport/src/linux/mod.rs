@@ -15,8 +15,9 @@ use zbus::blocking::{Connection, Proxy};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Str};
 
 use crate::{
-    AcceptHandler, DiscoveredDevice, Discovery, PairAnswer, PairPrompt, PairPromptKind, Pairing, PromptCancelHandler,
-    PromptHandler, RfcommConnector, RfcommService, ServiceOptions, TransportResult, TransportStream,
+    AcceptHandler, DiscoveredDevice, Discovery, PairAnswer, PairPrompt, PairPromptKind, PairRequestToken, Pairing,
+    PromptCancelHandler, PromptHandler, RfcommConnector, RfcommService, ServiceOptions, TransportResult,
+    TransportStream,
 };
 
 mod sdp;
@@ -175,17 +176,58 @@ impl TransportStream for FdStream {
     }
 }
 
+struct ActiveRequest {
+    token: PairRequestToken,
+    cancel: async_channel::Sender<()>,
+}
+
 struct Agent {
     prompt_handler: Arc<Mutex<Option<PromptHandler>>>,
     cancel_handler: Arc<Mutex<Option<PromptCancelHandler>>>,
     active_pair_target: Arc<Mutex<Option<DeviceId>>>,
-    active_requests: Mutex<Vec<(u64, async_channel::Sender<()>)>>,
-    next_request: AtomicU64,
+    active_requests: Mutex<Vec<ActiveRequest>>,
 }
 
 impl Agent {
+    fn register_request(&self) -> (PairRequestToken, async_channel::Receiver<()>) {
+        let token = PairRequestToken::new();
+        let (cancel_tx, cancel_rx) = async_channel::bounded(1);
+        if let Ok(mut slot) = self.active_requests.lock() {
+            slot.push(ActiveRequest {
+                token: token.clone(),
+                cancel: cancel_tx,
+            });
+        }
+        (token, cancel_rx)
+    }
+
+    fn remove_request(&self, id: u64) {
+        if let Ok(mut slot) = self.active_requests.lock() {
+            slot.retain(|request| request.token.id() != id);
+        }
+    }
+
+    fn spawn_prompt(
+        &self,
+        handler: PromptHandler,
+        prompt: PairPrompt,
+        result_tx: async_channel::Sender<PairAnswer>,
+    ) -> bool {
+        if prompt.request.is_canceled() {
+            return false;
+        }
+        std::thread::Builder::new()
+            .name("bt-agent-prompt".into())
+            .spawn(move || {
+                let answer = handler(prompt);
+                let _ = result_tx.send_blocking(answer);
+            })
+            .is_ok()
+    }
+
     async fn ask_async(&self, device: &str, kind: PairPromptKind) -> PairAnswer {
         let device = device_id_from_path(device);
+        // BlueZ Agent 回调不携带主动/被动来源字段，同设备并发时只能按目标推断并靠单槽位串行拒绝冲突。
         let active_pairing = self
             .active_pair_target
             .lock()
@@ -196,25 +238,16 @@ impl Agent {
             return PairAnswer::Reject;
         };
         let (result_tx, result_rx) = async_channel::bounded(1);
+        let (token, cancel_rx) = self.register_request();
         let prompt = PairPrompt {
             device,
             kind,
             active_pairing,
+            request: token.clone(),
         };
-        if std::thread::Builder::new()
-            .name("bt-agent-prompt".into())
-            .spawn(move || {
-                let answer = handler(prompt);
-                let _ = result_tx.send_blocking(answer);
-            })
-            .is_err()
-        {
+        if !self.spawn_prompt(handler, prompt, result_tx) {
+            self.remove_request(token.id());
             return PairAnswer::Reject;
-        }
-        let (cancel_tx, cancel_rx) = async_channel::bounded(1);
-        let token = self.next_request.fetch_add(1, Ordering::SeqCst) + 1;
-        if let Ok(mut slot) = self.active_requests.lock() {
-            slot.push((token, cancel_tx));
         }
         let answer =
             futures_lite::future::race(async { result_rx.recv().await.unwrap_or(PairAnswer::Reject) }, async {
@@ -225,9 +258,7 @@ impl Agent {
                 }
             })
             .await;
-        if let Ok(mut slot) = self.active_requests.lock() {
-            slot.retain(|(id, _)| *id != token);
-        }
+        self.remove_request(token.id());
         answer
     }
 
@@ -238,12 +269,13 @@ impl Agent {
             .ok()
             .map(|mut slot| std::mem::take(&mut *slot))
             .unwrap_or_default();
-        for (_, sender) in active {
-            let _ = sender.try_send(());
-        }
         let handler = self.cancel_handler.lock().ok().and_then(|slot| slot.clone());
-        if let Some(handler) = handler {
-            handler();
+        for request in active {
+            request.token.cancel();
+            let _ = request.cancel.try_send(());
+            if let Some(handler) = handler.as_ref() {
+                handler(request.token);
+            }
         }
     }
 }
@@ -307,6 +339,7 @@ struct ProfileIface {
     handler: Arc<Mutex<Option<AcceptHandler>>>,
     role: TransportRole,
     adapter: String,
+    connection: Option<Connection>,
     diagnostics: Option<ProfileDiagnostics>,
 }
 
@@ -370,29 +403,27 @@ impl ProfileIface {
             self.report_reject("profile_handler", 5, 0);
             return;
         };
+        let Some(connection) = self.connection.clone() else {
+            self.report_reject("profile_pairing", 8, 0);
+            return;
+        };
         let stream = Box::new(FdStream::from_fd(fd, Some(peer)));
         let device_path = device.as_str().to_string();
         let diagnostics = self.diagnostics.clone();
-        let clipboard = self.role.is_clipboard();
+        let deadline = clipboard_query_deadline(CLIPBOARD_PAIR_QUERY_TIMEOUT);
         std::thread::spawn(move || {
-            let result: Result<bool, i64> = match Connection::system() {
-                Ok(connection) => device_paired_path(&connection, &device_path).map_err(|_| 1i64),
-                Err(error) => Err(errno_from_zbus(&error)),
-            };
+            let result: Result<bool, i64> = device_paired_path_until(&connection, &device_path, deadline)
+                .map_err(|error| if error.kind() == BtErrorKind::Timeout { 110 } else { 1 });
             match result {
                 Ok(true) => handler(stream),
                 Ok(false) => {
-                    if clipboard {
-                        if let Some(diagnostics) = diagnostics.as_ref() {
-                            diagnostics(profile_reject_error("profile_pairing", 6, 0));
-                        }
+                    if let Some(diagnostics) = diagnostics.as_ref() {
+                        diagnostics(profile_reject_error("profile_pairing", 6, 0));
                     }
                 }
                 Err(code) => {
-                    if clipboard {
-                        if let Some(diagnostics) = diagnostics.as_ref() {
-                            diagnostics(profile_reject_error("profile_pairing", 7, code));
-                        }
+                    if let Some(diagnostics) = diagnostics.as_ref() {
+                        diagnostics(profile_reject_error("profile_pairing", 7, code));
                     }
                 }
             }
@@ -455,7 +486,6 @@ impl BlueZTransport {
                     cancel_handler: prompt_cancel_handler.clone(),
                     active_pair_target: active_pair_target.clone(),
                     active_requests: Mutex::new(Vec::new()),
-                    next_request: AtomicU64::new(1),
                 },
             );
             let manager =
@@ -491,9 +521,9 @@ impl BlueZTransport {
         Ok(objects)
     }
 
-    fn managed_objects_with_timeout(&self, timeout: Duration) -> Result<ManagedObjects, BtError> {
+    fn managed_objects_until(&self, deadline: Instant) -> Result<ManagedObjects, BtError> {
         let connection = self.connection.inner().clone();
-        bounded_query(
+        bounded_query_until(
             async move {
                 let proxy = zbus::Proxy::new(&connection, "org.bluez", "/", "org.freedesktop.DBus.ObjectManager")
                     .await
@@ -503,7 +533,7 @@ impl BlueZTransport {
                     .await
                     .map_err(dbus_error)
             },
-            timeout,
+            deadline,
         )
     }
 
@@ -626,11 +656,12 @@ impl Discovery for BlueZTransport {
 
     fn query_paired(&self, device: &DeviceId) -> TransportResult<bool> {
         if self.role.is_clipboard() {
-            let objects = self.managed_objects_with_timeout(CLIPBOARD_PAIR_QUERY_TIMEOUT)?;
+            let deadline = clipboard_query_deadline(CLIPBOARD_PAIR_QUERY_TIMEOUT);
+            let objects = self.managed_objects_until(deadline)?;
             let Some(path) = device_path_from_objects(&objects, &self.adapter, device) else {
                 return Ok(false);
             };
-            return device_paired_path_with_timeout(&self.connection, &path, CLIPBOARD_PAIR_QUERY_TIMEOUT);
+            return device_paired_path_until(&self.connection, &path, deadline);
         }
         let objects = self.managed_objects()?;
         let Some(path) = device_path_from_objects(&objects, &self.adapter, device) else {
@@ -740,6 +771,7 @@ impl BlueZTransport {
             handler: handler_slot.clone(),
             role: self.role,
             adapter: self.adapter.clone(),
+            connection: Some(self.connection.clone()),
             diagnostics: diagnostics.clone(),
         };
         self.connection
@@ -795,7 +827,27 @@ impl RfcommService for BlueZTransport {
         let profile_path = self.role.profile_path();
         let uuid = self.profile_uuid.lock().ok().and_then(|mut slot| slot.take());
         if let Some(uuid) = uuid {
-            if let Ok(manager) = Proxy::new(&self.connection, "org.bluez", "/org/bluez", "org.bluez.ProfileManager1") {
+            if let Some(timeout) = profile_unregister_timeout(self.role) {
+                let connection = self.connection.inner().clone();
+                let path = profile_path.to_string();
+                let _ = clipboard_bounded_query(
+                    async move {
+                        let manager =
+                            zbus::Proxy::new(&connection, "org.bluez", "/org/bluez", "org.bluez.ProfileManager1")
+                                .await
+                                .map_err(dbus_error)?;
+                        let profile_path = ObjectPath::try_from(path.as_str())
+                            .map_err(|error| BtError::internal(format!("非法对象路径：{error}")))?;
+                        manager
+                            .call::<_, _, ()>("UnregisterProfile", &(profile_path,))
+                            .await
+                            .map_err(dbus_error)
+                    },
+                    timeout,
+                );
+            } else if let Ok(manager) =
+                Proxy::new(&self.connection, "org.bluez", "/org/bluez", "org.bluez.ProfileManager1")
+            {
                 if let Ok(profile_path) = ObjectPath::try_from(profile_path) {
                     let _: Result<(), zbus::Error> = manager.call("UnregisterProfile", &(profile_path,));
                 }
@@ -852,14 +904,6 @@ fn ensure_clipboard_paired(transport: &BlueZTransport, device: &DeviceId) -> Tra
         Err(_) => Err(BtError::permission(
             "无法确认共享主机配对状态；请确认蓝牙服务正常后重试",
         )),
-    }
-}
-
-fn errno_from_zbus(error: &zbus::Error) -> i64 {
-    match error {
-        zbus::Error::InputOutput(_) => 2,
-        zbus::Error::InterfaceNotFound => 3,
-        _ => 1,
     }
 }
 
@@ -1395,27 +1439,46 @@ impl Drop for ActivePairGuard {
     }
 }
 
-fn bounded_query<F, T>(future: F, timeout: Duration) -> Result<T, BtError>
+fn clipboard_query_deadline(timeout: Duration) -> Instant {
+    Instant::now() + timeout
+}
+
+fn profile_unregister_timeout(role: TransportRole) -> Option<Duration> {
+    role.is_clipboard().then_some(CLIPBOARD_PAIR_QUERY_TIMEOUT)
+}
+
+fn clipboard_bounded_query<F, T>(future: F, timeout: Duration) -> Result<T, BtError>
 where
     F: std::future::Future<Output = Result<T, BtError>>,
 {
+    bounded_query_until(future, clipboard_query_deadline(timeout))
+}
+
+fn bounded_query_until<F, T>(future: F, deadline: Instant) -> Result<T, BtError>
+where
+    F: std::future::Future<Output = Result<T, BtError>>,
+{
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(BtError::new(BtErrorKind::Timeout, "配对状态查询超时"));
+    }
     futures_lite::future::block_on(futures_lite::future::or(future, async move {
-        async_io::Timer::after(timeout).await;
+        async_io::Timer::after(remaining).await;
         Err(BtError::new(BtErrorKind::Timeout, "配对状态查询超时"))
     }))
 }
 
-fn device_paired_path_with_timeout(connection: &Connection, path: &str, timeout: Duration) -> Result<bool, BtError> {
+fn device_paired_path_until(connection: &Connection, path: &str, deadline: Instant) -> Result<bool, BtError> {
     let connection = connection.inner().clone();
     let path = path.to_string();
-    bounded_query(
+    bounded_query_until(
         async move {
             let proxy = zbus::Proxy::new(&connection, "org.bluez", path, "org.bluez.Device1")
                 .await
                 .map_err(dbus_error)?;
             proxy.get_property::<bool>("Paired").await.map_err(dbus_error)
         },
-        timeout,
+        deadline,
     )
 }
 
@@ -1463,7 +1526,6 @@ mod tests {
             cancel_handler: Arc::new(Mutex::new(None)),
             active_pair_target: Arc::new(Mutex::new(None)),
             active_requests: Mutex::new(Vec::new()),
-            next_request: AtomicU64::new(1),
         };
         let device = OwnedObjectPath::try_from("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01").unwrap();
         assert!(futures_lite::future::block_on(agent.request_confirmation(device, 123456)).is_ok());
@@ -1477,28 +1539,50 @@ mod tests {
             cancel_handler: Arc::new(Mutex::new(None)),
             active_pair_target: Arc::new(Mutex::new(None)),
             active_requests: Mutex::new(Vec::new()),
-            next_request: AtomicU64::new(1),
         };
         let device = OwnedObjectPath::try_from("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01").unwrap();
         assert!(futures_lite::future::block_on(agent.request_confirmation(device, 123456)).is_err());
     }
 
     #[test]
-    fn agent_cancel_invokes_cancel_handler() {
-        let canceled = Arc::new(Mutex::new(0usize));
+    fn agent_cancel_latches_registered_token_before_worker_starts() {
+        let canceled = Arc::new(Mutex::new(Vec::new()));
         let flag = canceled.clone();
         let agent = Agent {
             prompt_handler: Arc::new(Mutex::new(None)),
-            cancel_handler: Arc::new(Mutex::new(Some(Arc::new(move || {
-                *flag.lock().unwrap() += 1;
+            cancel_handler: Arc::new(Mutex::new(Some(Arc::new(move |token: PairRequestToken| {
+                flag.lock().unwrap().push(token.id());
             })))),
             active_pair_target: Arc::new(Mutex::new(None)),
             active_requests: Mutex::new(Vec::new()),
-            next_request: AtomicU64::new(1),
         };
+        let (token, cancel_rx) = agent.register_request();
         agent.cancel_pending();
+        assert!(token.is_canceled(), "Cancel 必须在登记后立即锁存取消状态");
+        assert_eq!(*canceled.lock().unwrap(), vec![token.id()]);
+        assert!(cancel_rx.try_recv().is_ok(), "Cancel 必须解除异步等待");
         agent.cancel_pending();
-        assert_eq!(*canceled.lock().unwrap(), 2);
+        assert_eq!(canceled.lock().unwrap().len(), 1, "无活动请求时不得重复通知陈旧令牌");
+
+        let called = Arc::new(AtomicBool::new(false));
+        let called_thread = called.clone();
+        let handler: PromptHandler = Arc::new(move |_prompt: PairPrompt| {
+            called_thread.store(true, Ordering::SeqCst);
+            PairAnswer::Accept
+        });
+        let (result_tx, _result_rx) = async_channel::bounded(1);
+        let prompt = PairPrompt {
+            device: DeviceId::from_bytes([0u8; 6]),
+            kind: PairPromptKind::Confirm,
+            active_pairing: false,
+            request: token,
+        };
+        assert!(
+            !agent.spawn_prompt(handler, prompt, result_tx),
+            "工作线程启动前已取消的请求不得再调用 PromptHandler"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!called.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -1514,12 +1598,11 @@ mod tests {
                 }
                 PairAnswer::Reject
             })))),
-            cancel_handler: Arc::new(Mutex::new(Some(Arc::new(move || {
+            cancel_handler: Arc::new(Mutex::new(Some(Arc::new(move |_token: PairRequestToken| {
                 let _ = release_tx.send(());
             })))),
             active_pair_target: Arc::new(Mutex::new(None)),
             active_requests: Mutex::new(Vec::new()),
-            next_request: AtomicU64::new(1),
         });
         let device = OwnedObjectPath::try_from("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01").unwrap();
         let cancel_agent = agent.clone();
@@ -1542,12 +1625,66 @@ mod tests {
 
     #[test]
     fn clipboard_dbus_query_timeout_is_bounded() {
-        assert!(CLIPBOARD_PAIR_QUERY_TIMEOUT <= Duration::from_secs(3));
+        assert_eq!(CLIPBOARD_PAIR_QUERY_TIMEOUT, Duration::from_millis(1500));
         let started = Instant::now();
-        let error =
-            bounded_query(std::future::pending::<Result<(), BtError>>(), Duration::from_millis(40)).unwrap_err();
+        let error = clipboard_bounded_query(std::future::pending::<Result<(), BtError>>(), Duration::from_millis(40))
+            .unwrap_err();
         assert_eq!(error.kind(), BtErrorKind::Timeout);
         assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            profile_unregister_timeout(TransportRole::Clipboard),
+            Some(CLIPBOARD_PAIR_QUERY_TIMEOUT)
+        );
+        assert_eq!(profile_unregister_timeout(TransportRole::Standard), None);
+        let expired = Instant::now();
+        let error = bounded_query_until(
+            std::future::pending::<Result<(), BtError>>(),
+            Instant::now().checked_sub(Duration::from_millis(1)).unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Timeout);
+        assert!(expired.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn clipboard_inbound_and_profile_unregister_queries_are_bounded() {
+        let timeout = profile_unregister_timeout(TransportRole::Clipboard).expect("剪贴板注销必须限时");
+        assert_eq!(timeout, CLIPBOARD_PAIR_QUERY_TIMEOUT);
+        assert_eq!(profile_unregister_timeout(TransportRole::Standard), None);
+        let started = Instant::now();
+        let error = clipboard_bounded_query(std::future::pending::<Result<(), BtError>>(), Duration::from_millis(40))
+            .unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Timeout);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let deadline = clipboard_query_deadline(timeout);
+        assert!(bounded_query_until(async { Ok::<u8, BtError>(7) }, deadline).is_ok());
+    }
+
+    #[test]
+    fn clipboard_query_stages_share_single_deadline() {
+        let deadline = Instant::now() + Duration::from_millis(220);
+        let started = Instant::now();
+        bounded_query_until(
+            async {
+                async_io::Timer::after(Duration::from_millis(150)).await;
+                Ok::<(), BtError>(())
+            },
+            deadline,
+        )
+        .unwrap();
+        let second_started = Instant::now();
+        let error = bounded_query_until(std::future::pending::<Result<(), BtError>>(), deadline).unwrap_err();
+        let second_elapsed = second_started.elapsed();
+        assert_eq!(error.kind(), BtErrorKind::Timeout);
+        assert!(
+            second_elapsed < Duration::from_millis(160),
+            "第二段只能使用剩余预算，不得重新获得完整 1.5s：{second_elapsed:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(360),
+            "两段总耗时不得超过共享截止时间：{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
@@ -1564,6 +1701,7 @@ mod tests {
             handler: Arc::new(Mutex::new(None)),
             role: TransportRole::Clipboard,
             adapter: "/org/bluez/hci0".to_string(),
+            connection: None,
             diagnostics: Some(Arc::new(move |error| sink.lock().unwrap().push(error))),
         };
         iface.report_reject("profile_security", 3, 1);
@@ -1577,6 +1715,7 @@ mod tests {
             handler: Arc::new(Mutex::new(None)),
             role: TransportRole::Standard,
             adapter: "/org/bluez/hci0".to_string(),
+            connection: None,
             diagnostics: iface.diagnostics.clone(),
         };
         standard.report_reject("profile_security", 3, 1);

@@ -27,8 +27,8 @@ use windows::Networking::Sockets::{SocketProtectionLevel, StreamSocket, StreamSo
 use windows::Storage::Streams::{DataReader, DataWriter, InputStreamOptions};
 
 use crate::{
-    AcceptHandler, DiscoveredDevice, Discovery, PairAnswer, PairPrompt, PairPromptKind, Pairing, PromptHandler,
-    RfcommConnector, RfcommService, ServiceOptions, TransportResult, TransportStream,
+    AcceptHandler, DiscoveredDevice, Discovery, PairAnswer, PairPrompt, PairPromptKind, PairRequestToken, Pairing,
+    PromptHandler, RfcommConnector, RfcommService, ServiceOptions, TransportResult, TransportStream,
 };
 
 use crate::policy::{
@@ -484,6 +484,7 @@ fn handle_pairing_request(
                     device,
                     kind,
                     active_pairing: true,
+                    request: PairRequestToken::new(),
                 })
             })
             .unwrap_or(PairAnswer::Reject)

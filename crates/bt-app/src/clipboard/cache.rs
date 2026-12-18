@@ -20,16 +20,29 @@ pub(super) fn prune_at(cache: &Path, clipboard: &dyn Clipboard, now: SystemTime)
     let Ok(entries) = fs::read_dir(&cache_root) else {
         return;
     };
-    let expired = entries.flatten().filter(|entry| {
-        entry.file_type().is_ok_and(|t| t.is_dir())
-            && entry.file_name().to_str().is_some_and(batch_name)
-            && entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .is_ok_and(|mtime| now.duration_since(mtime).is_ok_and(|age| age > RETENTION))
-    });
-    let mut expired = expired.peekable();
-    if expired.peek().is_none() {
+    let mut expired = Vec::new();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !batch_name(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        if meta
+            .modified()
+            .is_ok_and(|mtime| now.duration_since(mtime).is_ok_and(|age| age > RETENTION))
+        {
+            expired.push(path);
+        }
+    }
+    if expired.is_empty() {
         return;
     }
     let Ok(Some(Content::Files(current))) = clipboard.read() else {
@@ -37,10 +50,35 @@ pub(super) fn prune_at(cache: &Path, clipboard: &dyn Clipboard, now: SystemTime)
     };
     let current: Vec<PathBuf> = current.iter().map(|file| normalized_path(file)).collect();
     for entry in expired {
-        let path = normalized_path(&entry.path());
-        if !current.iter().any(|file| file.starts_with(&path)) {
-            let _ = fs::remove_dir_all(path);
-        }
+        delete_expired_entry(&cache_root, &entry, &current);
+    }
+}
+
+pub(super) fn delete_expired_entry(cache_root: &Path, entry: &Path, current: &[PathBuf]) {
+    if entry.parent() != Some(cache_root) {
+        return;
+    }
+    let Ok(meta) = fs::symlink_metadata(entry) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        let _ = fs::remove_file(entry);
+        return;
+    }
+    if !meta.is_dir() {
+        return;
+    }
+    let Ok(canonical) = fs::canonicalize(entry) else {
+        return;
+    };
+    if canonical == cache_root || !canonical.starts_with(cache_root) {
+        return;
+    }
+    let in_use = current
+        .iter()
+        .any(|file| file.starts_with(&canonical) || file.starts_with(entry));
+    if !in_use {
+        let _ = fs::remove_dir_all(entry);
     }
 }
 

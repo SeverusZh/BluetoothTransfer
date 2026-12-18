@@ -457,6 +457,40 @@ fn relative_cache_root_preserves_current_batch_against_absolute_clipboard_paths(
     let _ = fs::remove_dir_all(&relative_root);
 }
 
+#[cfg(unix)]
+#[test]
+fn expired_cache_symlink_to_outside_directory_is_not_followed() {
+    let root = Scratch::new();
+    let cache_root = root.0.join("cache");
+    let outside = root.0.join("outside");
+    fs::create_dir(&cache_root).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), b"safe").unwrap();
+    let link = cache_root.join("clip-1765812345678-1-1");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let board = Desktop::default();
+    board.copy(Content::Files(vec![root.0.join("current.txt")]));
+    cache::prune_at(
+        &cache_root,
+        &board,
+        std::time::SystemTime::now() + Duration::from_secs(90000),
+    );
+    assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"safe");
+
+    let swapped = cache_root.join("clip-1765812345679-1-2");
+    fs::create_dir(&swapped).unwrap();
+    fs::write(swapped.join("inner.txt"), b"x").unwrap();
+    let canonical_root = fs::canonicalize(&cache_root).unwrap();
+    fs::remove_dir_all(&swapped).unwrap();
+    std::os::unix::fs::symlink(&outside, &swapped).unwrap();
+    cache::delete_expired_entry(&canonical_root, &swapped, &[]);
+    assert_eq!(
+        fs::read(outside.join("keep.txt")).unwrap(),
+        b"safe",
+        "删除阶段替换为符号链接时不得跟随删除缓存根之外的目录"
+    );
+}
+
 #[test]
 fn listener_ignores_others_and_rebaselines_on_the_next_connection() {
     let root = Scratch::new();
