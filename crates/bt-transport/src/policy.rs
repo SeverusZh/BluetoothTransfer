@@ -1,6 +1,8 @@
 //! 跨平台可测试的蓝牙策略：Windows 入站身份解析、配对确认与保护级别。
 #![cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 
+use std::collections::HashSet;
+
 use bt_core::{DeviceId, ProtectionLevel};
 
 use crate::{PairAnswer, PairPromptKind};
@@ -82,7 +84,9 @@ fn parse_whole_mac(text: &str) -> Option<DeviceId> {
 
 fn split_leading_mac(text: &str) -> Option<(&str, &str)> {
     for length in [17usize, 12usize] {
-        let candidate = text.get(..length)?;
+        let Some(candidate) = text.get(..length) else {
+            continue;
+        };
         if parse_strict_mac(candidate).is_some() {
             return Some((candidate, &text[length..]));
         }
@@ -226,6 +230,37 @@ pub(crate) fn resolve_identity(
         });
     }
     resolve_sources(&sources, local_adapter)
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PairedEnumeration {
+    pub(crate) ids: HashSet<DeviceId>,
+    pub(crate) unresolved: bool,
+}
+
+/// 逐条收集配对枚举结果：无效条目标记为不完整但不中止整个枚举。
+pub(crate) fn collect_paired_records(items: impl IntoIterator<Item = Option<DeviceId>>) -> PairedEnumeration {
+    let mut result = PairedEnumeration::default();
+    for item in items {
+        match item {
+            Some(id) => {
+                result.ids.insert(id);
+            }
+            None => result.unresolved = true,
+        }
+    }
+    result
+}
+
+/// 目标精确查询：已列出则确认已配对；未列出但枚举不完整时无法判断，返回 None 进入未知策略。
+pub(crate) fn target_pair_status(device: &DeviceId, enumeration: &PairedEnumeration) -> Option<bool> {
+    if enumeration.ids.contains(device) {
+        Some(true)
+    } else if enumeration.unresolved {
+        None
+    } else {
+        Some(false)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -528,6 +563,67 @@ mod tests {
             .unwrap_err(),
             IdentityReject::UnknownFormat
         );
+    }
+
+    #[test]
+    fn compact_composite_segments_are_accepted_without_loosening_rejection() {
+        let local = mac("AA:BB:CC:00:11:22");
+        let remote = mac("DD:EE:FF:00:11:33");
+        let compact = "Bluetooth#BluetoothAABBCC001122-DDEEFF001133";
+        assert_eq!(
+            resolve_identity(&[], &[host(false, [Some(compact), None, None])], Some(local)).unwrap(),
+            remote
+        );
+        let compact_with_suffix = "Bluetooth#BluetoothAABBCC001122-DDEEFF001133#RFCOMM:00000000";
+        assert_eq!(
+            resolve_identity(&[], &[host(true, [Some(compact_with_suffix), None, None])], Some(local)).unwrap(),
+            remote
+        );
+        let wrong_compact_local = "Bluetooth#Bluetooth112233445566-DDEEFF001133";
+        assert_eq!(
+            resolve_identity(
+                &[],
+                &[host(false, [Some(wrong_compact_local), None, None])],
+                Some(local)
+            )
+            .unwrap_err(),
+            IdentityReject::LocalAddress
+        );
+        let self_compact = "Bluetooth#BluetoothAABBCC001122-AABBCC001122";
+        assert_eq!(
+            resolve_identity(&[], &[host(false, [Some(self_compact), None, None])], Some(local)).unwrap_err(),
+            IdentityReject::LocalAddress
+        );
+        let missing_remote = "Bluetooth#BluetoothAABBCC001122-";
+        assert_eq!(
+            resolve_identity(&[], &[host(false, [Some(missing_remote), None, None])], Some(local)).unwrap_err(),
+            IdentityReject::UnknownFormat
+        );
+        let no_local_adapter = resolve_identity(&[], &[host(false, [Some(compact), None, None])], None).unwrap_err();
+        assert_eq!(no_local_adapter, IdentityReject::LocalAddress);
+    }
+
+    #[test]
+    fn partial_pairing_enumeration_does_not_break_scan_but_keeps_target_unknown() {
+        let peer = mac("DD:EE:FF:00:11:33");
+        let other = mac("11:22:33:44:55:66");
+        let collected = collect_paired_records([Some(peer), None, Some(other)]);
+        assert!(collected.ids.contains(&peer));
+        assert!(collected.ids.contains(&other));
+        assert!(collected.unresolved);
+        assert_eq!(target_pair_status(&peer, &collected), Some(true));
+        assert_eq!(target_pair_status(&other, &collected), Some(true));
+        assert_eq!(target_pair_status(&mac("AA:BB:CC:00:11:22"), &collected), None);
+
+        let complete = collect_paired_records([Some(peer)]);
+        assert!(!complete.unresolved);
+        assert_eq!(target_pair_status(&peer, &complete), Some(true));
+        assert_eq!(target_pair_status(&other, &complete), Some(false));
+
+        let broken = collect_paired_records([None, None]);
+        assert!(broken.ids.is_empty());
+        assert!(broken.unresolved);
+        assert_eq!(target_pair_status(&peer, &broken), None);
     }
 
     #[test]

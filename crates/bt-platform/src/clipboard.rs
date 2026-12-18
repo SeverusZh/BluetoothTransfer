@@ -144,6 +144,7 @@ pub(crate) fn clipboard_verify_error(error: arboard::Error) -> BtError {
     } else {
         BtError::new(bt_core::BtErrorKind::Io, format!("剪贴板复核失败：{error}"))
     }
+    .with_maybe_applied()
 }
 
 pub(crate) fn write_with_retry<W, V>(
@@ -223,6 +224,42 @@ fn verify_platform(clipboard: &mut arboard::Clipboard, content: &ClipboardConten
     }
 }
 
+#[cfg(any(windows, test))]
+fn windows_text_payload(text: &str) -> Vec<u8> {
+    text.encode_utf16()
+        .chain(std::iter::once(0))
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect()
+}
+
+#[cfg(any(windows, test))]
+fn windows_paths_payload(paths: &[PathBuf]) -> Vec<u8> {
+    let mut list: Vec<u16> = Vec::new();
+    for path in paths {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            list.extend(path.as_os_str().encode_wide());
+        }
+        #[cfg(not(windows))]
+        {
+            list.extend(path.to_string_lossy().encode_utf16());
+        }
+        list.push(0);
+    }
+    list.push(0);
+    const DROPFILES_SIZE: usize = 20;
+    let mut bytes = vec![0u8; DROPFILES_SIZE + list.len() * 2];
+    bytes[0..4].copy_from_slice(&(DROPFILES_SIZE as u32).to_le_bytes());
+    bytes[12..16].copy_from_slice(&0i32.to_le_bytes());
+    bytes[16..20].copy_from_slice(&1i32.to_le_bytes());
+    for (index, unit) in list.iter().enumerate() {
+        let start = DROPFILES_SIZE + index * 2;
+        bytes[start..start + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
 #[cfg(windows)]
 struct ClipboardLock;
 
@@ -237,11 +274,103 @@ impl Drop for ClipboardLock {
 }
 
 #[cfg(windows)]
-fn open_clipboard_locked() -> Result<ClipboardLock, arboard::Error> {
-    // 安全性：OpenClipboard 只传入空所有者窗口，无借出指针。
-    let opened = unsafe { windows_sys::Win32::System::DataExchange::OpenClipboard(std::ptr::null_mut()) };
+struct ClipboardOwnerWindow {
+    hwnd: windows_sys::Win32::Foundation::HWND,
+}
+
+#[cfg(windows)]
+impl ClipboardOwnerWindow {
+    fn create() -> Result<Self, arboard::Error> {
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, RegisterClassExW, HWND_MESSAGE, WNDCLASSEXW,
+        };
+        const CLASS_NAME: &str = "BtClipboardOwner";
+        static REGISTERED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+        let registered = REGISTERED.get_or_init(|| {
+            let class_name: Vec<u16> = CLASS_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+            // 安全性：hInstance 只在注册窗口类时传入且不借出进程外指针。
+            let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+            let class = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: 0,
+                lpfnWndProc: Some(DefWindowProcW),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: instance,
+                hIcon: std::ptr::null_mut(),
+                hCursor: std::ptr::null_mut(),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class_name.as_ptr(),
+                hIconSm: std::ptr::null_mut(),
+            };
+            // 安全性：class 与其类名字符串在调用期间有效，系统复制窗口类信息。
+            let atom = unsafe { RegisterClassExW(&class) };
+            if atom == 0 {
+                // 安全性：紧邻失败的 RegisterClassExW 查询线程最后错误。
+                let code = unsafe { GetLastError() };
+                if code != windows_sys::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS {
+                    return Err(format!(
+                        "RegisterClassExW failed: {}",
+                        std::io::Error::from_raw_os_error(code as i32)
+                    ));
+                }
+            }
+            Ok(())
+        });
+        if let Err(description) = registered {
+            return Err(arboard::Error::Unknown {
+                description: description.clone(),
+            });
+        }
+        let class_name: Vec<u16> = CLASS_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+        // 安全性：类名与模块句柄有效，HWND_MESSAGE 创建消息专用隐藏窗口，无借出指针。
+        let hwnd = unsafe {
+            let instance = GetModuleHandleW(std::ptr::null());
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                class_name.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null(),
+            )
+        };
+        if hwnd.is_null() {
+            return Err(windows_write_error("CreateWindowExW failed"));
+        }
+        Ok(Self { hwnd })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ClipboardOwnerWindow {
+    fn drop(&mut self) {
+        // 安全性：窗口句柄由本结构体唯一持有，销毁后不再使用。
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn open_clipboard_locked(owner: &ClipboardOwnerWindow) -> Result<ClipboardLock, arboard::Error> {
+    // 安全性：owner 提供有效剪贴板所有者窗口句柄，不借出指针。
+    let opened = unsafe { windows_sys::Win32::System::DataExchange::OpenClipboard(owner.hwnd) };
     if opened == 0 {
-        return Err(arboard::Error::ClipboardOccupied);
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(5) || error.raw_os_error() == Some(0) {
+            return Err(arboard::Error::ClipboardOccupied);
+        }
+        return Err(windows_write_error("OpenClipboard failed"));
     }
     Ok(ClipboardLock)
 }
@@ -279,82 +408,89 @@ fn global_from_bytes(bytes: &[u8]) -> Result<windows_sys::Win32::Foundation::HGL
 }
 
 #[cfg(windows)]
-fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<(), arboard::Error> {
-    use windows_sys::Win32::System::DataExchange::SetClipboardData;
-    let handle = global_from_bytes(bytes)?;
-    // 安全性：SetClipboardData 成功时内存所有权转交系统，失败时由本函数释放。
-    unsafe {
-        let result = SetClipboardData(format, handle);
-        if result.is_null() {
-            windows_sys::Win32::Foundation::GlobalFree(handle);
-            return Err(windows_write_error("SetClipboardData failed"));
+struct PreparedClipboard {
+    format: u32,
+    handle: Option<windows_sys::Win32::Foundation::HGLOBAL>,
+}
+
+#[cfg(windows)]
+impl PreparedClipboard {
+    fn new(content: &ClipboardContent) -> Result<Self, arboard::Error> {
+        use windows_sys::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
+        let (format, bytes) = match content {
+            ClipboardContent::Text(text) => (u32::from(CF_UNICODETEXT), windows_text_payload(text)),
+            ClipboardContent::Paths(paths) => (u32::from(CF_HDROP), windows_paths_payload(paths)),
+            ClipboardContent::Image(_) => {
+                return Err(arboard::Error::Unknown {
+                    description: "图片写入走 arboard 路径".to_string(),
+                });
+            }
+        };
+        let handle = global_from_bytes(&bytes)?;
+        Ok(Self {
+            format,
+            handle: Some(handle),
+        })
+    }
+
+    fn raw(&self) -> windows_sys::Win32::Foundation::HGLOBAL {
+        self.handle.unwrap_or(std::ptr::null_mut())
+    }
+
+    fn disarm(&mut self) {
+        self.handle = None;
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PreparedClipboard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            // 安全性：仅释放尚未移交系统所有权的独立 HGLOBAL。
+            unsafe {
+                windows_sys::Win32::Foundation::GlobalFree(handle);
+            }
         }
     }
+}
+
+#[cfg(windows)]
+fn write_windows_once(content: &ClipboardContent, check: &dyn Fn() -> Result<(), BtError>) -> Result<(), BtError> {
+    use windows_sys::Win32::System::DataExchange::{EmptyClipboard, SetClipboardData};
+    // 所有内存分配与窗口创建都在拿到系统剪贴板锁之前完成。
+    let mut prepared = PreparedClipboard::new(content).map_err(|error| clipboard_error("写入", error))?;
+    let owner = ClipboardOwnerWindow::create().map_err(|error| clipboard_error("写入", error))?;
+    let _lock = open_clipboard_locked(&owner).map_err(|error| clipboard_error("写入", error))?;
+    check()?;
+    // 安全性：持有系统剪贴板锁且所有者窗口有效。
+    let emptied = unsafe { EmptyClipboard() };
+    if emptied == 0 {
+        return Err(clipboard_error("写入", windows_write_error("EmptyClipboard failed")));
+    }
+    // 安全性：SetClipboardData 成功时内存所有权转交系统，失败时由 PreparedClipboard 释放。
+    let result = unsafe { SetClipboardData(prepared.format, prepared.raw()) };
+    if result.is_null() {
+        return Err(clipboard_error("写入", windows_write_error("SetClipboardData failed")));
+    }
+    prepared.disarm();
     Ok(())
 }
 
 #[cfg(windows)]
-fn set_windows_content(content: &ClipboardContent) -> Result<(), arboard::Error> {
-    use windows_sys::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
-    use windows_sys::Win32::UI::Shell::DROPFILES;
-    match content {
-        ClipboardContent::Text(text) => {
-            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-            let bytes: Vec<u8> = wide.iter().flat_map(|unit| unit.to_ne_bytes()).collect();
-            set_clipboard_bytes(u32::from(CF_UNICODETEXT), &bytes)
-        }
-        ClipboardContent::Paths(paths) => {
-            use std::os::windows::ffi::OsStrExt;
-            let mut list: Vec<u16> = Vec::new();
-            for path in paths {
-                list.extend(path.as_os_str().encode_wide());
-                list.push(0);
-            }
-            list.push(0);
-            let header_size = std::mem::size_of::<DROPFILES>();
-            let mut bytes = vec![0u8; header_size + list.len() * 2];
-            let header = DROPFILES {
-                pFiles: header_size as u32,
-                pt: windows_sys::Win32::Foundation::POINT { x: 0, y: 0 },
-                fNC: 0,
-                fWide: 1,
-            };
-            // 安全性：bytes 已按 DROPFILES 大小加宽字符列表分配，write_unaligned 处理 packed 结构。
-            unsafe {
-                std::ptr::write_unaligned(bytes.as_mut_ptr() as *mut DROPFILES, header);
-            }
-            for (index, unit) in list.iter().enumerate() {
-                let start = header_size + index * 2;
-                bytes[start..start + 2].copy_from_slice(&unit.to_ne_bytes());
-            }
-            set_clipboard_bytes(u32::from(CF_HDROP), &bytes)
-        }
-        ClipboardContent::Image(_) => Err(arboard::Error::Unknown {
-            description: "图片写入走 arboard 路径".to_string(),
-        }),
-    }
-}
-
-#[cfg(windows)]
 fn write_windows_checked(content: &ClipboardContent, check: &dyn Fn() -> Result<(), BtError>) -> Result<(), BtError> {
-    use windows_sys::Win32::System::DataExchange::EmptyClipboard;
     let mut attempts = 0u32;
     loop {
-        match open_clipboard_locked() {
-            Ok(_guard) => {
-                check()?;
-                // 安全性：已持系统剪贴板锁，EmptyClipboard 无指针参数。
-                let emptied = unsafe { EmptyClipboard() };
-                if emptied == 0 {
-                    return Err(clipboard_error("写入", windows_write_error("EmptyClipboard failed")));
-                }
-                return set_windows_content(content).map_err(|error| clipboard_error("写入", error));
-            }
-            Err(error) if is_clipboard_occupied(&error) && attempts < OCCUPIED_RETRIES => {
+        match write_windows_once(content, check) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if error.kind() == bt_core::BtErrorKind::Busy
+                    && error.message() == "剪贴板被占用"
+                    && attempts < OCCUPIED_RETRIES =>
+            {
                 attempts += 1;
                 std::thread::sleep(OCCUPIED_RETRY_DELAY);
             }
-            Err(error) => return Err(clipboard_error("写入", error)),
+            Err(error) => return Err(error),
         }
     }
 }
@@ -473,6 +609,27 @@ mod tests {
     }
 
     #[test]
+    fn windows_clipboard_payload_layout_is_prepared_off_lock() {
+        let text = windows_text_payload("共享");
+        assert_eq!(text.len(), 6);
+        assert_eq!(&text[..2], &('共' as u16).to_le_bytes());
+        assert_eq!(&text[4..6], &0u16.to_le_bytes());
+        let paths = windows_paths_payload(&[PathBuf::from("C:\\a.txt"), PathBuf::from("C:\\b.txt")]);
+        assert!(paths.len() > 20);
+        assert_eq!(u32::from_le_bytes(paths[0..4].try_into().unwrap()), 20);
+        assert_eq!(i32::from_le_bytes(paths[16..20].try_into().unwrap()), 1);
+        let wide: Vec<u16> = paths[20..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        assert!(wide.windows(2).any(|pair| pair == [0, 0]));
+        #[cfg(windows)]
+        assert!(PreparedClipboard::new(&ClipboardContent::Text("x".to_string())).is_ok());
+    }
+
+    #[test]
     fn occupied_failures_retry_but_other_errors_and_verify_mismatch_do_not() {
         let content = ClipboardContent::Text("共享".to_string());
         let writes = std::cell::Cell::new(0);
@@ -531,6 +688,7 @@ mod tests {
         assert_eq!(writes.get(), 1, "复核不一致不得重试写入");
         assert_eq!(verifies.get(), 1);
         assert_eq!(error.kind(), bt_core::BtErrorKind::Io);
+        assert!(error.maybe_applied(), "写入后复核失败属于可能已提交");
 
         let writes = std::cell::Cell::new(0);
         let verifies = std::cell::Cell::new(0);
@@ -551,6 +709,7 @@ mod tests {
         assert_eq!(verifies.get(), 1);
         assert_eq!(error.kind(), bt_core::BtErrorKind::Busy);
         assert_eq!(error.message(), "剪贴板占用复核失败");
+        assert!(error.maybe_applied(), "写后复核占用属于可能已提交");
 
         let writes = std::cell::Cell::new(0);
         let error = write_with_retry(
@@ -573,6 +732,7 @@ mod tests {
         let occupied = clipboard_error("写入", arboard::Error::ClipboardOccupied);
         assert_eq!(occupied.kind(), bt_core::BtErrorKind::Busy);
         assert_eq!(occupied.message(), "剪贴板被占用");
+        assert!(!occupied.maybe_applied(), "写入前占用失败确定未提交");
         assert!(is_clipboard_occupied(&arboard::Error::Unknown {
             description: "SetClipboardData failed with error: Access is denied. (os error 5)".into()
         }));

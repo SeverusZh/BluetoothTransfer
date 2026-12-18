@@ -172,9 +172,23 @@ pub fn pair(ctx: &Context, args: &PairArgs) -> Result<u8, CliError> {
         }
         match ctx.events.recv_timeout(Duration::from_millis(200)) {
             Ok(event) => {
+                match &event {
+                    Event::PairPrompt { request, device, .. } if request.device != id || device.id != id => {
+                        let _ = ctx.backend.answer_prompt(request.id, false);
+                        if ctx.mode.is_human() {
+                            eprintln!("已拒绝其他设备的配对请求：{}", device.label());
+                        }
+                        continue;
+                    }
+                    Event::PairResult { device_id, .. } if *device_id != id => continue,
+                    _ => {}
+                }
                 emit_event(ctx.mode, event_to_json(&event));
                 match event {
                     Event::PairPrompt { request, device, kind } => {
+                        if ctx.mode.is_human() {
+                            eprintln!("配对请求：{}（{}）", device.label(), prompt_label(&kind));
+                        }
                         let reply = match decide_pair(&kind, args.pin.as_deref(), interactive) {
                             Ok(reply) => reply,
                             Err(error) => {
@@ -182,9 +196,6 @@ pub fn pair(ctx: &Context, args: &PairArgs) -> Result<u8, CliError> {
                                 return Err(error);
                             }
                         };
-                        if ctx.mode.is_human() {
-                            eprintln!("配对请求：{}（{}）", device.label(), prompt_label(&kind));
-                        }
                         match reply {
                             PairReply::Accept => ctx
                                 .backend

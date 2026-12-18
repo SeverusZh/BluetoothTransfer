@@ -270,7 +270,7 @@ impl WinRtTransport {
         Self::rfcomm_services_raw(bluetooth, service_id, clipboard).map_err(|error| error.into_bt_error(clipboard))
     }
 
-    fn paired_device_ids(deadline: Instant) -> Result<HashSet<DeviceId>, BtError> {
+    fn paired_device_ids(deadline: Instant) -> Result<crate::policy::PairedEnumeration, BtError> {
         let selector = BluetoothDevice::GetDeviceSelectorFromPairingState(true).map_err(pairing_error)?;
         let operation = DeviceInformation::FindAllAsyncAqsFilter(&selector).map_err(pairing_error)?;
         let cancel = operation.clone();
@@ -282,19 +282,16 @@ impl WinRtTransport {
             deadline,
         )?;
         let size = found.Size().map_err(pairing_error)?;
-        let mut ids = HashSet::new();
+        let mut entries = Vec::with_capacity(size as usize);
         for index in 0..size {
-            let info = found.GetAt(index).map_err(pairing_error)?;
-            let id = info.Id().map_err(pairing_error)?;
-            let device = parse_mac_from_id(&id.to_string()).ok_or_else(|| {
-                BtError::new(
-                    BtErrorKind::Permission,
-                    "WinRT 连接失败：系统配对状态（设备编号无法解析）",
-                )
-            })?;
-            ids.insert(device);
+            let entry = found
+                .GetAt(index)
+                .ok()
+                .and_then(|info| info.Id().ok())
+                .and_then(|id| parse_mac_from_id(&id.to_string()));
+            entries.push(entry);
         }
-        Ok(ids)
+        Ok(crate::policy::collect_paired_records(entries))
     }
 }
 
@@ -303,7 +300,7 @@ impl Discovery for WinRtTransport {
         self.stop_watcher();
         let devices = self.devices.clone();
         let cancel = Arc::new(AtomicBool::new(false));
-        let paired = Arc::new(Self::paired_device_ids(Instant::now() + INCOMING_QUERY_TIMEOUT)?);
+        let paired = Arc::new(Self::paired_device_ids(Instant::now() + INCOMING_QUERY_TIMEOUT)?.ids);
         let selector = BluetoothDevice::GetDeviceSelector().map_err(winrt_error)?;
         let watcher = DeviceInformation::CreateWatcherAqsFilter(&selector).map_err(winrt_error)?;
         let added_store = devices.clone();
@@ -1021,11 +1018,14 @@ fn query_system_paired_result(device: &DeviceId, deadline: Instant) -> Result<bo
         return Ok(true);
     }
     let live = WinRtTransport::paired_device_ids(deadline)?;
-    live_paired_contains(device, Ok(live))
+    match crate::policy::target_pair_status(device, &live) {
+        Some(paired) => Ok(paired),
+        None => Err(pairing_incomplete_error()),
+    }
 }
 
-fn live_paired_contains(device: &DeviceId, live: Result<HashSet<DeviceId>, BtError>) -> Result<bool, BtError> {
-    live.map(|paired| paired.contains(device))
+fn pairing_incomplete_error() -> BtError {
+    clipboard_accept_error(AcceptStage::Pairing, Some("枚举结果不完整".to_string()))
 }
 
 fn pairing_error(error: windows::core::Error) -> BtError {
@@ -1132,16 +1132,26 @@ mod tests {
     }
 
     #[test]
-    fn live_pairing_resolves_aep_false_negative() {
+    fn live_pairing_resolves_aep_false_negative_and_partial_is_unknown() {
         let peer = DeviceId::parse("DD:EE:FF:00:11:33").unwrap();
-        let listed = HashSet::from([peer, DeviceId::parse("AA:BB:CC:00:11:44").unwrap()]);
-        assert!(live_paired_contains(&peer, Ok(listed.clone())).unwrap());
+        let listed = crate::policy::PairedEnumeration {
+            ids: HashSet::from([peer, DeviceId::parse("AA:BB:CC:00:11:44").unwrap()]),
+            unresolved: false,
+        };
+        assert_eq!(crate::policy::target_pair_status(&peer, &listed), Some(true));
         let other = DeviceId::parse("11:22:33:44:55:66").unwrap();
-        assert!(!live_paired_contains(&other, Ok(listed)).unwrap());
-        let error = pairing_error(windows::core::Error::from_hresult(windows::core::HRESULT(
+        assert_eq!(crate::policy::target_pair_status(&other, &listed), Some(false));
+        let partial = crate::policy::PairedEnumeration {
+            ids: HashSet::new(),
+            unresolved: true,
+        };
+        assert_eq!(crate::policy::target_pair_status(&peer, &partial), None);
+        let error = pairing_incomplete_error();
+        assert!(error.message().contains("系统配对状态"));
+        let transport_error = pairing_error(windows::core::Error::from_hresult(windows::core::HRESULT(
             0x8007_0005u32 as i32,
         )));
-        assert!(live_paired_contains(&peer, Err(error)).is_err());
+        assert!(transport_error.message().contains("系统配对状态"));
     }
 
     #[test]

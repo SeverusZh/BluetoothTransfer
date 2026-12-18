@@ -1,7 +1,7 @@
 //! 共享剪贴板独立诊断日志：固定字段、大小上限与轮转，不记录原始文本。
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -10,6 +10,7 @@ use bt_core::{now_rfc3339, BtError, BtErrorKind};
 pub(super) const LOG_FILE_NAME: &str = "clipboard.log";
 pub(super) const MAX_LOG_BYTES: u64 = 1024 * 1024;
 pub(super) const LOG_GENERATIONS: usize = 3;
+pub(super) const MAX_DIAGNOSTIC_READ_BYTES: u64 = MAX_LOG_BYTES * LOG_GENERATIONS as u64;
 
 struct Writer {
     dir: PathBuf,
@@ -172,17 +173,23 @@ fn log_files(dir: &Path) -> Vec<PathBuf> {
 
 pub(crate) fn read_text(dir: &Path) -> Result<String, BtError> {
     let mut text = String::new();
+    let mut remaining = MAX_DIAGNOSTIC_READ_BYTES;
     for path in log_files(dir) {
+        if remaining == 0 {
+            break;
+        }
         if path.is_dir() {
             continue;
         }
-        match fs::read(&path) {
-            Ok(bytes) => {
-                text.push_str(&String::from_utf8_lossy(&bytes));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
-        }
+        };
+        let mut bytes = Vec::new();
+        file.take(remaining).read_to_end(&mut bytes).map_err(BtError::from)?;
+        remaining -= bytes.len() as u64;
+        text.push_str(&String::from_utf8_lossy(&bytes));
     }
     Ok(text)
 }
@@ -218,6 +225,9 @@ fn code_after(message: &str, marker: &str) -> Option<i64> {
 
 pub(crate) fn error_reason(error: &BtError) -> &'static str {
     let message = error.message();
+    if message.contains("复核") {
+        return "verify_failed";
+    }
     if message.contains("profile 拒绝") {
         if let Some(code) = code_after(message, "原因码=") {
             return match code {
@@ -233,7 +243,9 @@ pub(crate) fn error_reason(error: &BtError) -> &'static str {
         }
         return "profile_reject";
     }
-    if message.contains("认证加密") {
+    if message.contains("取消配对") {
+        "revoked"
+    } else if message.contains("认证加密") {
         "auth_encryption"
     } else if message.contains("配对") {
         "pairing"
@@ -372,6 +384,27 @@ mod tests {
         let bytes = export(&dir, &exported).unwrap();
         assert_eq!(bytes as usize, text.len());
         assert_eq!(fs::read_to_string(&exported).unwrap(), text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_log_read_and_export_are_bounded() {
+        let dir = scratch("bounded-read");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(LOG_FILE_NAME);
+        let huge = MAX_DIAGNOSTIC_READ_BYTES + 1024 * 1024;
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(huge).unwrap();
+        let text = read_text(&dir).unwrap();
+        assert!(
+            text.len() as u64 <= MAX_DIAGNOSTIC_READ_BYTES,
+            "超限日志读取必须有界：{}",
+            text.len()
+        );
+        let destination = dir.join("bounded-export.log");
+        let written = export(&dir, &destination).unwrap();
+        assert!(written <= MAX_DIAGNOSTIC_READ_BYTES);
+        assert_eq!(fs::metadata(&destination).unwrap().len(), written);
         let _ = fs::remove_dir_all(&dir);
     }
 

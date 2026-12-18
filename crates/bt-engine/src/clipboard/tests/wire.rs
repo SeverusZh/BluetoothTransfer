@@ -597,6 +597,60 @@ fn transfer_pauses_and_aborts_when_boundary_denies_mid_data() {
 }
 
 #[test]
+fn file_send_rechecks_boundary_after_slow_read_before_data_frame() {
+    let dir = TestDir::new("slow-file-boundary");
+    let cache = dir.cache();
+    let st = settings(1, 1);
+    let source_dir = dir.source_dir();
+    let path = write_source(&source_dir.join("slow.txt"), b"payload");
+    let item = Content::Files(vec![path]);
+    let mut inbound = Vec::new();
+    inbound.extend_from_slice(&encode_frame(WireKind::Allow, &[]).unwrap());
+    inbound.extend_from_slice(&encode_frame(WireKind::ManifestOk, &[]).unwrap());
+    let mut stream = MockStream::new(None, inbound);
+    let watcher = stream.clone();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let events_sink = events.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let boundary_calls = Arc::new(AtomicUsize::new(0));
+    let boundary_counter = boundary_calls.clone();
+    let boundary = move || {
+        let current = boundary_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        current < 3
+    };
+    let authorized = move || {
+        calls.fetch_add(1, Ordering::SeqCst);
+        true
+    };
+    let emit = move |event: ShareEvent| {
+        events_sink.lock().unwrap().push(event);
+    };
+    let active = || true;
+    let transfer = Transfer {
+        settings: &st,
+        cache: &cache,
+        active: &active,
+        emit: &emit,
+    };
+    let error = transfer
+        .send_with_boundary(&mut stream, Some(&item), &authorized, &boundary)
+        .unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Canceled);
+    let frames = parse_frames(&watcher.written());
+    let kinds: Vec<WireKind> = frames.iter().map(|frame| frame.kind).collect();
+    assert!(kinds.contains(&WireKind::Offer), "{kinds:?}");
+    assert!(kinds.contains(&WireKind::Manifest), "{kinds:?}");
+    assert!(kinds.contains(&WireKind::Abort), "{kinds:?}");
+    assert_eq!(
+        kinds.iter().filter(|kind| **kind == WireKind::Data).count(),
+        0,
+        "读文件后边界拒绝不得发送 Data：{kinds:?}"
+    );
+    assert!(!kinds.contains(&WireKind::End));
+    assert!(boundary_calls.load(Ordering::SeqCst) >= 3);
+}
+
+#[test]
 fn stream_read_enforces_idle_budget_without_blocking_for_read_timeout() {
     use crate::clipboard::wire::read_frame_stream;
     use bt_transport::{TransportResult, TransportStream};

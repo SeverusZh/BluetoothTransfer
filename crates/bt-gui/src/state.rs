@@ -815,14 +815,28 @@ impl UiState {
                 None => self.devices.push(device),
             },
             Event::PairPrompt { request, device, kind } => {
+                if let Some(current) = &self.pairing {
+                    if current.request.id == request.id {
+                        return;
+                    }
+                    let _ = self.backend.answer_prompt(request.id, false);
+                    self.warn("同时收到另一配对请求，已拒绝新请求并保留原请求");
+                    return;
+                }
                 self.pin_input.clear();
                 self.pairing = Some(PairingState { request, device, kind });
                 self.focus_requested = true;
                 self.status = "等待配对确认".to_string();
             }
             Event::PairResult { device_id, ok, error } => {
-                self.pairing = None;
-                self.pin_input.clear();
+                let matches_pending = self
+                    .pairing
+                    .as_ref()
+                    .is_none_or(|pairing| pairing.device.id == device_id);
+                if matches_pending {
+                    self.pairing = None;
+                    self.pin_input.clear();
+                }
                 match (ok, error) {
                     (true, _) => self.succeed(format!("设备 {device_id} 配对成功")),
                     (false, Some(error)) => self.warn(format!("设备 {device_id} 配对失败：{error}")),
@@ -1216,6 +1230,46 @@ mod tests {
             created_at: "2026-12-14T00:00:00Z".to_string(),
             updated_at: "2026-12-14T00:00:00Z".to_string(),
         }
+    }
+
+    #[test]
+    fn concurrent_pair_prompt_is_rejected_and_keeps_existing_request() {
+        let first = DeviceId::parse("AA:BB:CC:00:00:01").unwrap();
+        let second = DeviceId::parse("AA:BB:CC:00:00:02").unwrap();
+        let backend = Arc::new(MockBackend::new(vec![
+            Device::new(first, "设备一"),
+            Device::new(second, "设备二"),
+        ]));
+        let config = backend.config();
+        let mut state = UiState::new(backend.clone(), None, None, config, bt_platform::SendRequest::default());
+        backend.set_pair_prompt(bt_api::PinPromptKind::Pin);
+        backend.pair(&first).unwrap();
+        state.poll();
+        let first_request = state.pairing.as_ref().expect("首个请求应弹出").request.id;
+        let second_event = Event::PairPrompt {
+            request: bt_api::PinRequest {
+                id: bt_api::PinRequestId(99),
+                device: second,
+                kind: bt_api::PinPromptKind::Confirm,
+            },
+            device: Device::new(second, "另一设备"),
+            kind: bt_api::PinPromptKind::Confirm,
+        };
+        state.apply_event(second_event);
+        assert_eq!(
+            state.pairing.as_ref().map(|pairing| pairing.request.id),
+            Some(first_request),
+            "并发请求不得覆盖原悬挂请求"
+        );
+        state.apply_event(Event::PairResult {
+            device_id: second,
+            ok: false,
+            error: None,
+        });
+        assert!(state.pairing.is_some(), "其他设备的配对结果不得清掉当前请求");
+        state.answer_pairing(false);
+        assert!(backend.has_call("answer_prompt"), "PIN 请求拒绝必须调用 answer_prompt");
+        assert!(state.pairing.is_none());
     }
 
     #[test]

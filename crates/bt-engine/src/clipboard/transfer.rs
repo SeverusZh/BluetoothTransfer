@@ -238,10 +238,7 @@ impl<'a> Transfer<'a> {
         let mut buffer = vec![0u8; CHUNK_SIZE];
         let mut sent = 0u64;
         for file in files {
-            if !self.is_active() {
-                let _ = write_frame_raw(stream, WireKind::Abort, &[ABORT_CANCELED]);
-                return Err(BtError::canceled("共享已停止"));
-            }
+            self.ensure_authorized(stream, boundary)?;
             let mut reader = match open_source(&file.path) {
                 Ok(reader) => reader,
                 Err(_) => return self.source_failure(stream, "源文件不可用"),
@@ -267,6 +264,7 @@ impl<'a> Transfer<'a> {
                 let Some(amount) = amount else {
                     return self.source_failure(stream, "源文件读取失败");
                 };
+                self.ensure_authorized(stream, boundary)?;
                 self.send_frame(stream, WireKind::Data, &buffer[..amount])?;
                 sent += amount as u64;
                 remaining -= amount as u64;
@@ -579,7 +577,7 @@ impl<'a> Transfer<'a> {
                 self.confirm_received(stream, Kind::Files, total)
             }
             Err(error) => {
-                if error.kind() != BtErrorKind::Canceled {
+                if error.maybe_applied() {
                     batch.keep();
                 }
                 self.apply_failed(stream, error)
@@ -602,7 +600,7 @@ impl<'a> Transfer<'a> {
             let _ = write_frame_raw(stream, WireKind::Abort, &[ABORT_CANCELED]);
             return Err(BtError::canceled("共享已停止"));
         }
-        self.emit_error(apply_failure_message(error.kind()));
+        self.emit_error(apply_failure_message(&error));
         write_frame_raw(stream, WireKind::Complete, &[COMPLETE_FAILED, COMPLETE_REASON_APPLY])?;
         Ok(())
     }
@@ -681,8 +679,11 @@ impl<'a> Transfer<'a> {
     }
 }
 
-fn apply_failure_message(kind: BtErrorKind) -> &'static str {
-    match kind {
+fn apply_failure_message(error: &BtError) -> &'static str {
+    if error.message().contains("复核") {
+        return "剪贴板写入后复核失败";
+    }
+    match error.kind() {
         BtErrorKind::Busy | BtErrorKind::Locked => "剪贴板更新冲突",
         BtErrorKind::Permission => "剪贴板写入被拒绝",
         _ => "剪贴板写入失败",

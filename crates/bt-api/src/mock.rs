@@ -58,7 +58,8 @@ pub struct MockBackend {
     next_pin: AtomicU64,
     next_record: AtomicU64,
     pair_prompt: Mutex<PinPromptKind>,
-    pending_pair: Mutex<Option<(PinRequestId, PinPromptKind)>>,
+    pair_prompt_target: Mutex<Option<DeviceId>>,
+    pending_pair: Mutex<Option<(PinRequestId, PinPromptKind, DeviceId)>>,
 }
 
 impl Default for MockBackend {
@@ -89,6 +90,7 @@ impl MockBackend {
             next_pin: AtomicU64::new(0),
             next_record: AtomicU64::new(0),
             pair_prompt: Mutex::new(PinPromptKind::Confirm),
+            pair_prompt_target: Mutex::new(None),
             pending_pair: Mutex::new(None),
         }
     }
@@ -100,13 +102,14 @@ impl MockBackend {
         }
     }
 
-    fn emit_pair_result(&self, ok: bool) -> Result<(), BtError> {
-        let device_id = self
-            .devices
-            .lock()
-            .ok()
-            .and_then(|devices| devices.first().map(|device| device.id))
-            .ok_or_else(|| BtError::not_found("没有待应答的配对请求"))?;
+    /// 测试用：让下一次配对的交互事件指向另一个设备，验证目标绑定。
+    pub fn set_pair_prompt_target(&self, target: Option<DeviceId>) {
+        if let Ok(mut current) = self.pair_prompt_target.lock() {
+            *current = target;
+        }
+    }
+
+    fn emit_pair_result(&self, device_id: DeviceId, ok: bool) -> Result<(), BtError> {
         self.bus.emit(Event::PairResult {
             device_id,
             ok,
@@ -285,8 +288,15 @@ impl Backend for MockBackend {
     }
 
     fn pair(&self, device: &DeviceId) -> Result<(), BtError> {
-        let found = self.device_or_error(device)?;
+        let mut found = self.device_or_error(device)?;
         self.push_call("pair", device.to_string());
+        if let Some(target) = self.pair_prompt_target.lock().ok().and_then(|target| *target) {
+            found = self
+                .devices()
+                .into_iter()
+                .find(|entry| entry.id == target)
+                .unwrap_or_else(|| Device::new(target, target.to_string()));
+        }
         let id = PinRequestId(self.next_pin.fetch_add(1, Ordering::SeqCst) + 1);
         let kind = self
             .pair_prompt
@@ -294,7 +304,7 @@ impl Backend for MockBackend {
             .map(|kind| *kind)
             .unwrap_or(PinPromptKind::Confirm);
         if let Ok(mut pending) = self.pending_pair.lock() {
-            *pending = Some((id, kind));
+            *pending = Some((id, kind, found.id));
         }
         let request = PinRequest {
             id,
@@ -315,23 +325,23 @@ impl Backend for MockBackend {
             .lock()
             .map_err(|_| BtError::internal("配对应答被投毒"))?
             .take();
-        let Some((id, kind)) = pending else {
+        let Some((id, kind, device)) = pending else {
             return Err(BtError::not_found("没有待应答的配对请求"));
         };
         if id != request {
             if let Ok(mut slot) = self.pending_pair.lock() {
-                *slot = Some((id, kind));
+                *slot = Some((id, kind, device));
             }
             return Err(BtError::not_found("配对请求编号不匹配"));
         }
-        if kind == PinPromptKind::Pin {
+        if kind == PinPromptKind::Pin && accept {
             if let Ok(mut slot) = self.pending_pair.lock() {
-                *slot = Some((id, kind));
+                *slot = Some((id, kind, device));
             }
             return Err(BtError::invalid("PIN 配对请使用 answer_pin"));
         }
         self.push_call("answer_prompt", format!("{} accept={accept}", request.0));
-        self.emit_pair_result(accept)
+        self.emit_pair_result(device, accept)
     }
 
     fn answer_pin(&self, request: PinRequestId, pin: &str) -> Result<(), BtError> {
@@ -347,23 +357,23 @@ impl Backend for MockBackend {
             .lock()
             .map_err(|_| BtError::internal("配对应答被投毒"))?
             .take();
-        let Some((id, kind)) = pending else {
+        let Some((id, kind, device)) = pending else {
             return Err(BtError::not_found("没有待应答的配对请求"));
         };
         if id != request {
             if let Ok(mut slot) = self.pending_pair.lock() {
-                *slot = Some((id, kind));
+                *slot = Some((id, kind, device));
             }
             return Err(BtError::not_found("配对请求编号不匹配"));
         }
         if kind != PinPromptKind::Pin {
             if let Ok(mut slot) = self.pending_pair.lock() {
-                *slot = Some((id, kind));
+                *slot = Some((id, kind, device));
             }
             return Err(BtError::invalid("该配对请求不需要 PIN"));
         }
         self.push_call("answer_pin", format!("{} len={}", request.0, pin.chars().count()));
-        self.emit_pair_result(true)
+        self.emit_pair_result(device, true)
     }
 
     fn set_alias(&self, device: &DeviceId, alias: Option<&str>) -> Result<(), BtError> {

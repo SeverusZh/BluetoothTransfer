@@ -181,7 +181,7 @@ fn transport(peer: DeviceId) -> MockTransport {
 }
 
 fn endpoint(peer: DeviceId, board: Arc<dyn Clipboard>, root: &Scratch) -> (Worker, Sharing) {
-    let (events, rx) = crossbeam_channel::unbounded();
+    let (events, rx, event_queue) = event_channel();
     let (wake, stop) = bounded(1);
     let active = Arc::new(AtomicBool::new(true));
     let interrupt = Arc::new(Mutex::new(None));
@@ -210,6 +210,7 @@ fn endpoint(peer: DeviceId, board: Arc<dyn Clipboard>, root: &Scratch) -> (Worke
             wake,
             interrupt,
             worker: None,
+            event_queue: Some(event_queue),
         },
     )
 }
@@ -515,10 +516,17 @@ fn sender_checks_pairing_again_after_remote_accepts() {
         let mut offer = [0; 13];
         peer.read_exact(&mut offer).unwrap();
         radio.set_devices(vec![]);
-        peer.write_all(&[7, 0, 0, 0, 0x43, 1, 3]).unwrap();
+        peer.write_all(&[8, 0, 0, 0, 0x43, 1, 3]).unwrap();
         let mut response = vec![];
         peer.read_to_end(&mut response).unwrap();
-        assert_eq!(response, [8, 0, 0, 0, 0x43, 1, 11, 1]);
+        assert!(
+            response.is_empty() || response == [8, 0, 0, 0, 0x43, 1, 11, 1],
+            "撤权后应立即关闭流或发送取消中止，且不得发送数据：{response:?}"
+        );
+        assert!(
+            response.len() < 7 || response[6] != 8,
+            "撤权后不得发送 Data 帧：{response:?}"
+        );
     });
 }
 
@@ -788,7 +796,7 @@ fn listener_rejects_unknown_peers_and_honors_stop() {
         assert!(wrong.is_closed());
 
         for _ in 0..128 {
-            worker.events.try_send(ShareEvent::Waiting).expect("填满事件通道");
+            worker.emit(ShareEvent::Waiting);
         }
         assert!(radio.deliver(Box::new(MockStream::new(None, Vec::new()))));
         while share.events.try_recv().is_ok() {}
@@ -1083,7 +1091,6 @@ fn sharing_stop_interrupts_blocked_stream_and_joins_before_restart() {
     wait_listening(&first);
     assert!(first.is_listening());
     drop(sharing);
-    assert!(!first.is_listening(), "旧线程必须先注销并 join 后才能复用监听");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let second = Arc::new(transport(A));
     second.set_local_address(Some(B));
@@ -1093,8 +1100,13 @@ fn sharing_stop_interrupts_blocked_stream_and_joins_before_restart() {
     };
     let sharing2 = start_with_factory(&paths, settings, Arc::new(Desktop::default()), factory2).unwrap();
     wait_listening(&second);
+    assert!(!first.is_listening(), "旧代完成注销后新代才注册监听");
     assert!(second.is_listening(), "最新一代应成功注册监听");
     drop(sharing2);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while second.is_listening() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
     assert!(!second.is_listening());
 }
 
@@ -1193,13 +1205,12 @@ fn mid_transfer_revocation_latches_and_aborts_at_next_chunk_boundary() {
 
         let before = radio.paired_queries();
         radio.set_paired_result(Some(Ok(false)));
-        let target = before + 2;
         let deadline = Instant::now() + Duration::from_secs(1);
-        while radio.paired_queries() < target {
+        while radio.paired_queries() == before {
             assert!(Instant::now() < deadline, "监控应查询到撤权");
             thread::sleep(Duration::from_millis(5));
         }
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(50));
         let started = Instant::now();
         peer.write_all(&frame(8, b"def")).unwrap();
         peer.write_all(&frame(9, &total.to_le_bytes())).unwrap();
@@ -1398,6 +1409,113 @@ fn track_text(paths: &AppPaths) -> String {
     crate::clipboard::read_diagnostics(paths).unwrap()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TestWriteMode {
+    Normal,
+    PrewriteFail,
+    VerifyFail,
+}
+
+struct TestClipboard {
+    value: Mutex<Option<Content>>,
+    read_gate: Mutex<Option<Arc<bt_transport::mock::ConnectGate>>>,
+    mode: Mutex<TestWriteMode>,
+    writes: AtomicUsize,
+}
+
+impl TestClipboard {
+    fn new() -> Self {
+        Self {
+            value: Mutex::new(None),
+            read_gate: Mutex::new(None),
+            mode: Mutex::new(TestWriteMode::Normal),
+            writes: AtomicUsize::new(0),
+        }
+    }
+
+    fn set_mode(&self, mode: TestWriteMode) {
+        *self.mode.lock().unwrap() = mode;
+    }
+
+    fn gate_next_read(&self) -> Arc<bt_transport::mock::ConnectGate> {
+        let gate = Arc::new(bt_transport::mock::ConnectGate::default());
+        *self.read_gate.lock().unwrap() = Some(gate.clone());
+        gate
+    }
+
+    fn write_raw(&self, content: Content) {
+        *self.value.lock().unwrap() = Some(content);
+        self.writes.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Clipboard for TestClipboard {
+    fn revision(&self) -> Option<u64> {
+        None
+    }
+
+    fn read(&self) -> Result<Option<Content>, BtError> {
+        let gate = self.read_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.wait();
+        }
+        Ok(self.value.lock().unwrap().clone())
+    }
+
+    fn write(&self, content: Content) -> Result<(), BtError> {
+        self.write_raw(content);
+        Ok(())
+    }
+
+    fn write_checked(&self, content: Content, check: &dyn Fn() -> Result<(), BtError>) -> Result<(), BtError> {
+        match *self.mode.lock().unwrap() {
+            TestWriteMode::Normal => {
+                check()?;
+                self.write_raw(content);
+                Ok(())
+            }
+            TestWriteMode::PrewriteFail => {
+                check()?;
+                Err(BtError::busy("本机有更新的复制，已保留本机剪贴板"))
+            }
+            TestWriteMode::VerifyFail => {
+                check()?;
+                self.write_raw(content);
+                Err(BtError::busy("剪贴板占用复核失败").with_maybe_applied())
+            }
+        }
+    }
+}
+
+fn offer_text(total: u64) -> Vec<u8> {
+    let mut offer = vec![0u8];
+    offer.extend_from_slice(&total.to_le_bytes());
+    offer.extend_from_slice(&0u32.to_le_bytes());
+    frame(2, &offer)
+}
+
+fn files_offer(name: &str, content: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let total = content.len() as u64;
+    let mut offer = vec![1u8];
+    offer.extend_from_slice(&total.to_le_bytes());
+    offer.extend_from_slice(&1u32.to_le_bytes());
+    let mut manifest = 1u32.to_le_bytes().to_vec();
+    manifest.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    manifest.extend_from_slice(name.as_bytes());
+    manifest.extend_from_slice(&total.to_le_bytes());
+    (frame(2, &offer), frame(6, &manifest), frame(8, content))
+}
+
+fn clip_batch_count(cache: &std::path::Path) -> usize {
+    let Ok(entries) = fs::read_dir(cache) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("clip-"))
+        .count()
+}
+
 fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
     let total = 7 + payload.len();
     let mut out = Vec::with_capacity(total);
@@ -1516,13 +1634,464 @@ fn session_applies_split_timeout_budgets() {
         drop(share);
     });
     let recorded = recorded.lock().unwrap().clone();
+    let handshake: Vec<_> = recorded
+        .iter()
+        .filter(|(read, write)| *read == *write && read.is_some_and(|value| value <= Duration::from_secs(10)))
+        .collect();
     assert!(
-        recorded.contains(&(Some(Duration::from_secs(10)), Some(Duration::from_secs(10)))),
-        "握手阶段应使用 10s 超时：{recorded:?}"
+        handshake
+            .first()
+            .is_some_and(|(read, _)| read
+                .is_some_and(|value| value <= Duration::from_secs(10) && value > Duration::from_secs(9))),
+        "握手阶段应共享 10s 累积截止时间：{recorded:?}"
     );
     assert!(
         recorded.contains(&(Some(Duration::from_secs(20)), Some(Duration::from_secs(15)))),
         "在线阶段应使用 20s 读 / 15s 写超时：{recorded:?}"
     );
     let _ = peer.close_stream();
+}
+
+fn assert_aborted_without_publish(peer: &mut PipeStream, board: &TestClipboard) {
+    let mut buffer = [0u8; 64];
+    match peer.read(&mut buffer) {
+        Ok(0) => {}
+        Ok(read) => {
+            assert!(read >= 8, "应收到中止帧或关闭：{read}");
+            assert_eq!(buffer[6], 11, "不得收到成功完成帧");
+            assert_eq!(buffer[7], 1, "应为取消中止");
+        }
+        Err(error) => assert!(
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            ),
+            "连接应立即中止：{error}"
+        ),
+    }
+    assert_eq!(board.writes.load(Ordering::SeqCst), 0, "不得发布到剪贴板");
+}
+
+fn wait_lock_or_read_case(unknown: bool, slow_read: bool) {
+    let root = Scratch::new();
+    let board = Arc::new(TestClipboard::new());
+    let (worker, share) = endpoint(A, board.clone(), &root);
+    let radio = transport(A);
+    let (mut peer, stream) = pipe_pair();
+    peer.set_timeouts(Some(Duration::from_secs(2)), None).unwrap();
+    thread::scope(|scope| {
+        scope.spawn(|| worker.handle(&radio, Box::new(Link(stream, A)), false));
+        peer.write_all(b"BTCLIP\x01?").unwrap();
+        let mut ack = [0u8; 8];
+        peer.read_exact(&mut ack).unwrap();
+        wait(&share, |event| *event == ShareEvent::Connected);
+        let read_gate = if slow_read { Some(board.gate_next_read()) } else { None };
+        let publication_guard = if slow_read {
+            None
+        } else {
+            Some(super::session::PUBLICATION.lock().unwrap())
+        };
+        peer.write_all(&offer_text(3)).unwrap();
+        let (allow, _) = read_wire_frame(&mut peer);
+        assert_eq!(allow, 3);
+        peer.write_all(&frame(8, b"abc")).unwrap();
+        peer.write_all(&frame(9, &3u64.to_le_bytes())).unwrap();
+        if let Some(gate) = read_gate.as_ref() {
+            assert!(gate.wait_entered(Duration::from_secs(1)), "应阻塞在慢剪贴板读取");
+        } else {
+            wait(&share, |event| {
+                matches!(
+                    event,
+                    ShareEvent::Progress {
+                        sending: false,
+                        bytes: 3,
+                        total: 3,
+                        ..
+                    }
+                )
+            });
+            thread::sleep(Duration::from_millis(40));
+        }
+        if unknown {
+            radio.set_paired_unknown("查询失败");
+        } else {
+            radio.set_paired_result(Some(Ok(false)));
+        }
+        let started = Instant::now();
+        if let Some(gate) = read_gate {
+            gate.release();
+        }
+        drop(publication_guard);
+        assert_aborted_without_publish(&mut peer, &board);
+        if unknown {
+            assert!(
+                started.elapsed() >= Duration::from_millis(100),
+                "Unknown 必须按截止时间暂停重试而非直接放行"
+            );
+        } else {
+            assert!(started.elapsed() < Duration::from_millis(300), "撤权应立即中止");
+        }
+        wait_any(&share, |event| {
+            matches!(event, ShareEvent::Disconnected | ShareEvent::Error(_))
+        });
+        assert_eq!(board.writes.load(Ordering::SeqCst), 0);
+        drop(share);
+    });
+}
+
+#[test]
+fn waiting_for_publication_lock_then_unknown_or_revoke_blocks_writeback() {
+    wait_lock_or_read_case(true, false);
+    wait_lock_or_read_case(false, false);
+}
+
+#[test]
+fn slow_clipboard_read_then_unknown_or_revoke_blocks_writeback() {
+    wait_lock_or_read_case(true, true);
+    wait_lock_or_read_case(false, true);
+}
+
+#[test]
+fn verify_failure_and_unpublished_failure_file_paths_through_session() {
+    for (mode, expected_event, expect_retained) in [
+        (TestWriteMode::VerifyFail, "剪贴板写入后复核失败", true),
+        (TestWriteMode::PrewriteFail, "剪贴板更新冲突", false),
+    ] {
+        let root = Scratch::new();
+        let board = Arc::new(TestClipboard::new());
+        board.set_mode(mode);
+        let (mut worker, share) = endpoint(A, board.clone(), &root);
+        let log_dir = root.0.join("clipboard-logs");
+        worker.logger = Some(Arc::new(super::log::ClipboardLog::open(&log_dir)));
+        let radio = transport(A);
+        let (mut peer, stream) = pipe_pair();
+        peer.set_timeouts(Some(Duration::from_secs(2)), None).unwrap();
+        let (offer, manifest, data) = files_offer("report.txt", b"verify-body");
+        thread::scope(|scope| {
+            scope.spawn(|| worker.handle(&radio, Box::new(Link(stream, A)), false));
+            peer.write_all(b"BTCLIP\x01?").unwrap();
+            let mut ack = [0u8; 8];
+            peer.read_exact(&mut ack).unwrap();
+            wait(&share, |event| *event == ShareEvent::Connected);
+            peer.write_all(&offer).unwrap();
+            let (allow, _) = read_wire_frame(&mut peer);
+            assert_eq!(allow, 3);
+            peer.write_all(&manifest).unwrap();
+            let (manifest_ok, _) = read_wire_frame(&mut peer);
+            assert_eq!(manifest_ok, 7);
+            peer.write_all(&data).unwrap();
+            peer.write_all(&frame(9, &(b"verify-body".len() as u64).to_le_bytes()))
+                .unwrap();
+            let (complete, payload) = read_wire_frame(&mut peer);
+            assert_eq!(complete, 10, "未发布的写回失败也必须回传完成失败帧");
+            assert_eq!(payload, vec![1, 1], "复核失败不得误发成功 Complete");
+            let error = wait(&share, |event| matches!(event, ShareEvent::Error(_)));
+            match error {
+                ShareEvent::Error(message) => assert_eq!(message, expected_event),
+                other => panic!("应为错误事件：{other:?}"),
+            }
+            drop(share);
+        });
+        let cache = root.0.join(A.to_hex());
+        let batches = clip_batch_count(&cache);
+        if expect_retained {
+            assert_eq!(batches, 1, "已提交但复核失败的批次必须保留");
+            assert_eq!(board.writes.load(Ordering::SeqCst), 1, "复核失败不得重复写入");
+            let paths = match board.value.lock().unwrap().clone() {
+                Some(Content::Files(paths)) => paths,
+                other => panic!("剪贴板应保存已提交的文件列表：{other:?}"),
+            };
+            assert_eq!(fs::read(&paths[0]).unwrap(), b"verify-body");
+            let diagnostics = super::log::read_text(&log_dir).unwrap();
+            assert!(
+                diagnostics.contains("stage=writeback") && diagnostics.contains("reason=verify_failed"),
+                "诊断日志应反映写后复核失败：{diagnostics}"
+            );
+        } else {
+            assert_eq!(batches, 0, "确定未发布的失败批次必须清理");
+            assert_eq!(board.writes.load(Ordering::SeqCst), 0);
+            assert!(board.value.lock().unwrap().is_none());
+        }
+    }
+}
+
+#[test]
+fn false_to_true_pairing_race_latches_revocation_and_interrupts_session() {
+    let root = Scratch::new();
+    let board = Arc::new(TestClipboard::new());
+    let (worker, share) = endpoint(A, board.clone(), &root);
+    let radio = transport(A);
+    let (mut peer, stream) = pipe_pair();
+    peer.set_timeouts(Some(Duration::from_secs(2)), None).unwrap();
+    thread::scope(|scope| {
+        scope.spawn(|| worker.handle(&radio, Box::new(Link(stream, A)), false));
+        peer.write_all(b"BTCLIP\x01?").unwrap();
+        let mut ack = [0u8; 8];
+        peer.read_exact(&mut ack).unwrap();
+        wait(&share, |event| *event == ShareEvent::Connected);
+        let gate = radio.gate_next_paired_query();
+        assert!(gate.wait_entered(Duration::from_secs(1)), "应进入周期配对查询");
+        let queries_blocked = radio.paired_queries();
+        radio.queue_paired_results([Ok(false), Ok(true)]);
+        peer.write_all(&offer_text(3)).unwrap();
+        thread::sleep(Duration::from_millis(30));
+        let started = Instant::now();
+        gate.release();
+        let mut buffer = [0u8; 64];
+        let read = peer.read(&mut buffer);
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "明确撤权必须立即中断而非等待周期"
+        );
+        match read {
+            Ok(0) => {}
+            Ok(read) => {
+                assert!(read >= 8 && buffer[6] == 11 && buffer[7] == 1, "撤权中止帧异常");
+            }
+            Err(error) => assert!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                ),
+                "撤权应中断流：{error}"
+            ),
+        }
+        thread::sleep(Duration::from_millis(40));
+        assert_eq!(
+            radio.paired_queries(),
+            queries_blocked,
+            "已锁存撤权不得再执行后续 true 查询覆盖"
+        );
+        assert_eq!(board.writes.load(Ordering::SeqCst), 0);
+        wait_any(&share, |event| {
+            matches!(event, ShareEvent::Disconnected | ShareEvent::Error(_))
+        });
+        drop(share);
+    });
+}
+
+#[test]
+fn background_generations_are_serialized_and_supersede_queued_ones() {
+    let root = Scratch::new();
+    let paths = AppPaths::under(&root.0);
+    let settings = ClipboardSettings {
+        enabled: true,
+        peer: Some(A),
+        ..Default::default()
+    };
+    let first = Arc::new(transport(A));
+    first.set_local_address(Some(B));
+    let factory_first = {
+        let first = first.clone();
+        Arc::new(move || Ok(first.clone() as Arc<dyn BluetoothTransport>))
+    };
+    let sharing_first =
+        start_with_factory(&paths, settings.clone(), Arc::new(TestClipboard::new()), factory_first).unwrap();
+    wait_listening(&first);
+    let stop_gate = first.gate_next_stop();
+    let started = Instant::now();
+    drop(sharing_first);
+    assert!(started.elapsed() < Duration::from_millis(100), "停止不得同步阻塞调用方");
+    assert!(stop_gate.wait_entered(Duration::from_secs(1)), "旧代应进入慢注销");
+    assert!(first.is_listening(), "旧代尚未完成注销");
+
+    let second = Arc::new(transport(A));
+    second.set_local_address(Some(B));
+    let second_calls = Arc::new(AtomicUsize::new(0));
+    let factory_second = {
+        let second = second.clone();
+        let calls = second_calls.clone();
+        Arc::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(second.clone() as Arc<dyn BluetoothTransport>)
+        })
+    };
+    let sharing_second =
+        start_with_factory(&paths, settings.clone(), Arc::new(TestClipboard::new()), factory_second).unwrap();
+
+    let third = Arc::new(transport(A));
+    third.set_local_address(Some(B));
+    let third_calls = Arc::new(AtomicUsize::new(0));
+    let factory_third = {
+        let third = third.clone();
+        let calls = third_calls.clone();
+        Arc::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(third.clone() as Arc<dyn BluetoothTransport>)
+        })
+    };
+    let sharing_third = start_with_factory(&paths, settings, Arc::new(TestClipboard::new()), factory_third).unwrap();
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(second_calls.load(Ordering::SeqCst), 0, "旧代未注销前不得启动新代");
+    assert_eq!(third_calls.load(Ordering::SeqCst), 0, "旧代未注销前不得启动最新代");
+    assert!(first.is_listening());
+    assert!(!second.is_listening());
+    assert!(!third.is_listening());
+
+    stop_gate.release();
+    wait_listening(&third);
+    assert_eq!(
+        second_calls.load(Ordering::SeqCst),
+        0,
+        "等待期间过时中间代次必须折叠跳过"
+    );
+    assert_eq!(third_calls.load(Ordering::SeqCst), 1);
+    assert!(!first.is_listening());
+    drop(sharing_second);
+    drop(sharing_third);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while third.is_listening() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!third.is_listening());
+}
+
+#[test]
+fn bounded_event_queue_coalesces_nonterminal_without_dropping_terminal() {
+    let root = Scratch::new();
+    let (worker, share) = endpoint(A, Arc::new(TestClipboard::new()), &root);
+    for index in 0..10_000 {
+        worker.emit(ShareEvent::ConnectionIssue(format!("监听：错误 {index}")));
+    }
+    assert_eq!(share.events.len(), 1, "连接问题事件必须合并为最新状态");
+    for index in 0..10_000 {
+        worker.emit(ShareEvent::Progress {
+            sending: true,
+            kind: Kind::Text,
+            bytes: index,
+            total: 10_000,
+        });
+    }
+    assert_eq!(share.events.len(), 2, "进度事件必须合并为最新一项");
+    worker.emit(ShareEvent::Completed {
+        sending: true,
+        kind: Kind::Text,
+        size: 10_000,
+    });
+    assert_eq!(share.events.len(), 3);
+    let events: Vec<ShareEvent> = share.events.try_iter().collect();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0], ShareEvent::ConnectionIssue("监听：错误 9999".to_string()));
+    assert_eq!(
+        events[1],
+        ShareEvent::Progress {
+            sending: true,
+            kind: Kind::Text,
+            bytes: 9999,
+            total: 10_000
+        }
+    );
+    assert_eq!(
+        events[2],
+        ShareEvent::Completed {
+            sending: true,
+            kind: Kind::Text,
+            size: 10_000
+        }
+    );
+    drop(share);
+}
+
+#[test]
+fn critical_terminal_events_apply_backpressure_without_drop() {
+    let root = Scratch::new();
+    let (worker, share) = endpoint(A, Arc::new(TestClipboard::new()), &root);
+    let sink = worker.events.clone();
+    let total = 200usize;
+    let producer = thread::spawn(move || {
+        for index in 0..total {
+            sink.emit(ShareEvent::Error(format!("终态 {index}")));
+        }
+    });
+    let mut received = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut max_pending = 0usize;
+    while received.len() < total {
+        max_pending = max_pending.max(share.events.len());
+        assert!(Instant::now() < deadline, "关键事件未全部送达：{}", received.len());
+        match share.events.recv_timeout(Duration::from_millis(50)) {
+            Ok(event) => received.push(event),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => panic!("关键事件丢失"),
+        }
+    }
+    producer.join().unwrap();
+    assert!(max_pending <= EVENT_QUEUE_CAPACITY, "事件队列必须有界：{max_pending}");
+    for (index, event) in received.iter().enumerate() {
+        assert_eq!(event, &ShareEvent::Error(format!("终态 {index}")));
+    }
+    drop(share);
+}
+
+struct SlowRecordingStream {
+    peer: DeviceId,
+    recorded: Arc<Mutex<Vec<Duration>>>,
+}
+
+impl Read for SlowRecordingStream {
+    fn read(&mut self, _bytes: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "模拟超时"))
+    }
+}
+
+impl Write for SlowRecordingStream {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        thread::sleep(Duration::from_millis(80));
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        thread::sleep(Duration::from_millis(80));
+        Ok(())
+    }
+}
+
+impl TransportStream for SlowRecordingStream {
+    fn set_timeouts(&mut self, read: Option<Duration>, _write: Option<Duration>) -> Result<(), BtError> {
+        self.recorded.lock().unwrap().push(read.unwrap_or(Duration::ZERO));
+        Ok(())
+    }
+
+    fn peer(&self) -> Option<DeviceId> {
+        Some(self.peer)
+    }
+
+    fn close_stream(&mut self) -> Result<(), BtError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn handshake_timeout_budget_decreases_across_production_steps() {
+    let root = Scratch::new();
+    let board = Arc::new(TestClipboard::new());
+    let (worker, share) = endpoint(B, board, &root);
+    let radio = transport(B);
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let stream = SlowRecordingStream {
+        peer: B,
+        recorded: recorded.clone(),
+    };
+    let started = Instant::now();
+    worker.handle(&radio, Box::new(stream), true);
+    let issue = expect_issue(&share, &["主动连接：", "等待握手应答失败", "超时"]);
+    assert!(issue.contains("超时"));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let recorded = recorded.lock().unwrap().clone();
+    assert!(recorded.len() >= 3, "握手应多次布防截止时间：{recorded:?}");
+    assert!(recorded[0] <= Duration::from_secs(10));
+    assert!(
+        recorded[1] + Duration::from_millis(50) <= recorded[0],
+        "第二次收发必须复用累计截止时间：{recorded:?}"
+    );
+    assert!(
+        recorded[2] + Duration::from_millis(50) <= recorded[1],
+        "读取步骤必须复用累计截止时间：{recorded:?}"
+    );
 }

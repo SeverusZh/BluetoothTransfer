@@ -4,17 +4,18 @@ mod cache;
 mod log;
 mod session;
 
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bt_api::clipboard::{Clipboard, Kind, ShareEvent};
 use bt_core::{BtError, BtErrorKind, ClipboardSettings, DeviceId, ProtectionLevel};
 use bt_store::config_file::{load_clipboard, save_clipboard};
 use bt_transport::{AcceptHandler, BluetoothTransport, ServiceOptions, TransportStream, CLIPBOARD_UUID};
-use crossbeam_channel::{bounded, unbounded, Receiver, Sender, TrySendError};
+use crossbeam_channel::{bounded, Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError, TrySendError};
 
 use crate::AppPaths;
 use log::{duration_ms, error_reason, numeric_code, ClipboardLog};
@@ -27,7 +28,7 @@ use session::{
 const RETRY: Duration = Duration::from_secs(4);
 #[cfg(test)]
 const RETRY: Duration = Duration::from_millis(20);
-const SHUTDOWN_JOIN_WAIT: Duration = Duration::from_millis(100);
+const EVENT_QUEUE_CAPACITY: usize = 64;
 
 pub fn load_settings(paths: &AppPaths) -> Result<ClipboardSettings, BtError> {
     load_clipboard(&paths.config_file.with_file_name("clipboard.toml"))
@@ -52,12 +53,336 @@ pub fn diagnostics_directory(paths: &AppPaths) -> &Path {
     &paths.clipboard_log_dir
 }
 
+#[derive(Clone)]
+struct EventSink {
+    store: Arc<EventStore>,
+}
+
+struct EventStore {
+    state: Mutex<EventQueueState>,
+    cv: Condvar,
+}
+
+struct EventQueueState {
+    queue: VecDeque<ShareEvent>,
+    closed: bool,
+}
+
+impl EventStore {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(EventQueueState {
+                queue: VecDeque::new(),
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn submit(&self, event: ShareEvent) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        loop {
+            if state.closed {
+                return;
+            }
+            match &event {
+                ShareEvent::Progress { .. } => {
+                    if let Some(index) = state
+                        .queue
+                        .iter()
+                        .position(|queued| matches!(queued, ShareEvent::Progress { .. }))
+                    {
+                        state.queue[index] = event;
+                    } else if state.queue.len() < EVENT_QUEUE_CAPACITY {
+                        state.queue.push_back(event);
+                    }
+                    self.cv.notify_all();
+                    return;
+                }
+                ShareEvent::ConnectionIssue(_) => {
+                    if let Some(index) = state
+                        .queue
+                        .iter()
+                        .position(|queued| matches!(queued, ShareEvent::ConnectionIssue(_)))
+                    {
+                        state.queue.remove(index);
+                    }
+                    if state.queue.len() < EVENT_QUEUE_CAPACITY {
+                        state.queue.push_back(event);
+                    }
+                    self.cv.notify_all();
+                    return;
+                }
+                ShareEvent::Waiting => {
+                    if matches!(state.queue.back(), Some(ShareEvent::Waiting)) {
+                        return;
+                    }
+                    if state.queue.len() < EVENT_QUEUE_CAPACITY {
+                        state.queue.push_back(event);
+                    }
+                    self.cv.notify_all();
+                    return;
+                }
+                _ => {
+                    if state.queue.len() < EVENT_QUEUE_CAPACITY {
+                        state.queue.push_back(event);
+                        self.cv.notify_all();
+                        return;
+                    }
+                    state = match self.cv.wait(state) {
+                        Ok(guard) => guard,
+                        Err(_) => return,
+                    };
+                }
+            }
+        }
+    }
+
+    fn try_pop(&self) -> Result<ShareEvent, TryRecvError> {
+        let Ok(mut state) = self.state.lock() else {
+            return Err(TryRecvError::Disconnected);
+        };
+        if let Some(event) = state.queue.pop_front() {
+            self.cv.notify_all();
+            return Ok(event);
+        }
+        if state.closed {
+            Err(TryRecvError::Disconnected)
+        } else {
+            Err(TryRecvError::Empty)
+        }
+    }
+
+    fn recv_until(&self, deadline: Option<std::time::Instant>) -> Result<ShareEvent, RecvTimeoutError> {
+        let Ok(mut state) = self.state.lock() else {
+            return Err(RecvTimeoutError::Disconnected);
+        };
+        loop {
+            if let Some(event) = state.queue.pop_front() {
+                self.cv.notify_all();
+                return Ok(event);
+            }
+            if state.closed {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            match deadline {
+                None => {
+                    state = match self.cv.wait(state) {
+                        Ok(guard) => guard,
+                        Err(_) => return Err(RecvTimeoutError::Disconnected),
+                    };
+                }
+                Some(deadline) => {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        return Err(RecvTimeoutError::Timeout);
+                    }
+                    let wait = deadline.saturating_duration_since(now);
+                    match self.cv.wait_timeout(state, wait) {
+                        Ok((guard, outcome)) => {
+                            state = guard;
+                            if outcome.timed_out() && state.queue.is_empty() && !state.closed {
+                                return Err(RecvTimeoutError::Timeout);
+                            }
+                        }
+                        Err(_) => return Err(RecvTimeoutError::Disconnected),
+                    }
+                }
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.state.lock().map(|state| state.queue.len()).unwrap_or(0)
+    }
+
+    fn close(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+        }
+        self.cv.notify_all();
+    }
+}
+
+impl EventSink {
+    fn emit(&self, event: ShareEvent) {
+        self.store.submit(event);
+    }
+}
+
+struct EventQueueGuard {
+    store: Arc<EventStore>,
+}
+
+impl EventQueueGuard {
+    fn close(&mut self) {
+        self.store.close();
+    }
+}
+
+impl Drop for EventQueueGuard {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// 共享事件接收端：有界队列，合并进度与连接问题等非终态事件，保留关键/终态事件。
+#[derive(Clone)]
+pub struct ShareEventReceiver {
+    source: EventSource,
+}
+
+#[derive(Clone)]
+enum EventSource {
+    Queue(Arc<EventStore>),
+    Channel(Receiver<ShareEvent>),
+}
+
+impl ShareEventReceiver {
+    /// 包装普通通道，供测试替身或适配器复用同一接收接口。
+    pub fn from_receiver(receiver: Receiver<ShareEvent>) -> Self {
+        Self {
+            source: EventSource::Channel(receiver),
+        }
+    }
+
+    pub fn try_recv(&self) -> Result<ShareEvent, TryRecvError> {
+        match &self.source {
+            EventSource::Queue(store) => store.try_pop(),
+            EventSource::Channel(receiver) => receiver.try_recv(),
+        }
+    }
+
+    pub fn recv(&self) -> Result<ShareEvent, RecvError> {
+        match &self.source {
+            EventSource::Queue(store) => store.recv_until(None).map_err(|_| RecvError),
+            EventSource::Channel(receiver) => receiver.recv(),
+        }
+    }
+
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<ShareEvent, RecvTimeoutError> {
+        match &self.source {
+            EventSource::Queue(store) => store.recv_until(Some(std::time::Instant::now() + timeout)),
+            EventSource::Channel(receiver) => receiver.recv_timeout(timeout),
+        }
+    }
+
+    pub fn recv_deadline(&self, deadline: std::time::Instant) -> Result<ShareEvent, RecvTimeoutError> {
+        match &self.source {
+            EventSource::Queue(store) => store.recv_until(Some(deadline)),
+            EventSource::Channel(receiver) => receiver.recv_deadline(deadline),
+        }
+    }
+
+    pub fn try_iter(&self) -> std::vec::IntoIter<ShareEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = self.try_recv() {
+            events.push(event);
+        }
+        events.into_iter()
+    }
+
+    pub fn len(&self) -> usize {
+        match &self.source {
+            EventSource::Queue(store) => store.len(),
+            EventSource::Channel(receiver) => receiver.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+fn event_channel() -> (EventSink, ShareEventReceiver, EventQueueGuard) {
+    let store = EventStore::new();
+    (
+        EventSink { store: store.clone() },
+        ShareEventReceiver {
+            source: EventSource::Queue(store.clone()),
+        },
+        EventQueueGuard { store },
+    )
+}
+
+struct GenerationGate {
+    state: Mutex<GenerationState>,
+    cv: Condvar,
+}
+
+struct GenerationState {
+    latest: u64,
+    active: bool,
+}
+
+struct GenerationLease {
+    gate: Arc<GenerationGate>,
+}
+
+impl Drop for GenerationLease {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.gate.state.lock() {
+            state.active = false;
+        }
+        self.gate.cv.notify_all();
+    }
+}
+
+impl GenerationGate {
+    fn register(&self) -> u64 {
+        let Ok(mut state) = self.state.lock() else {
+            return 0;
+        };
+        state.latest = state.latest.saturating_add(1);
+        let id = state.latest;
+        self.cv.notify_all();
+        id
+    }
+
+    fn acquire(self: &Arc<Self>, id: u64) -> Option<GenerationLease> {
+        let Ok(mut state) = self.state.lock() else {
+            return None;
+        };
+        loop {
+            if id == 0 || id != state.latest {
+                return None;
+            }
+            if !state.active {
+                state.active = true;
+                return Some(GenerationLease { gate: Arc::clone(self) });
+            }
+            state = self.cv.wait(state).ok()?;
+        }
+    }
+}
+
+fn generation_gate(key: &Path) -> Arc<GenerationGate> {
+    static GATES: OnceLock<Mutex<HashMap<PathBuf, Arc<GenerationGate>>>> = OnceLock::new();
+    let gates = GATES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut gates = gates.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    gates
+        .entry(key.to_path_buf())
+        .or_insert_with(|| {
+            Arc::new(GenerationGate {
+                state: Mutex::new(GenerationState {
+                    latest: 0,
+                    active: false,
+                }),
+                cv: Condvar::new(),
+            })
+        })
+        .clone()
+}
+
 pub struct Sharing {
-    pub events: Receiver<ShareEvent>,
+    pub events: ShareEventReceiver,
     active: Arc<AtomicBool>,
     wake: Sender<()>,
     interrupt: Arc<Mutex<Option<session::InterruptFn>>>,
     worker: Option<JoinHandle<()>>,
+    event_queue: Option<EventQueueGuard>,
 }
 
 impl Sharing {
@@ -68,21 +393,9 @@ impl Sharing {
         if let Some(interrupt) = interrupt {
             interrupt();
         }
-        let Some(worker) = self.worker.take() else {
-            return;
-        };
-        let deadline = Instant::now() + SHUTDOWN_JOIN_WAIT;
-        while !worker.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        if worker.is_finished() {
-            let _ = worker.join();
-        } else {
-            let _ = std::thread::Builder::new()
-                .name("bt-clipboard-reaper".into())
-                .spawn(move || {
-                    let _ = worker.join();
-                });
+        let _ = self.worker.take();
+        if let Some(mut queue) = self.event_queue.take() {
+            queue.close();
         }
     }
 }
@@ -111,17 +424,19 @@ pub(crate) fn start_with_factory(
         .peer
         .filter(|_| settings.enabled)
         .ok_or_else(|| BtError::invalid("未启用共享剪贴板"))?;
-    let (tx, events) = unbounded();
+    let (events, events_rx, event_queue) = event_channel();
     let (wake, stop) = bounded(1);
     let active = Arc::new(AtomicBool::new(true));
     let interrupt: Arc<Mutex<Option<session::InterruptFn>>> = Arc::new(Mutex::new(None));
     let logger = Arc::new(ClipboardLog::open(&paths.clipboard_log_dir));
+    let gate = generation_gate(&paths.data_dir);
+    let generation = gate.register();
     let worker = Worker {
         settings,
         peer,
         cache: paths.data_dir.join("clipboard"),
         clipboard,
-        events: tx,
+        events,
         active: active.clone(),
         stop,
         interrupt: interrupt.clone(),
@@ -129,15 +444,21 @@ pub(crate) fn start_with_factory(
         factory,
         actor: OnceLock::new(),
     };
-    let handle = std::thread::Builder::new()
-        .name("bt-clipboard".into())
-        .spawn(move || worker.run())?;
+    let handle = std::thread::Builder::new().name("bt-clipboard".into()).spawn(move || {
+        let Some(lease) = gate.acquire(generation) else {
+            return;
+        };
+        worker.run();
+        drop(worker);
+        drop(lease);
+    })?;
     Ok(Sharing {
-        events,
+        events: events_rx,
         active,
         wake,
         interrupt,
         worker: Some(handle),
+        event_queue: Some(event_queue),
     })
 }
 
@@ -146,7 +467,7 @@ struct Worker {
     peer: DeviceId,
     cache: PathBuf,
     clipboard: Arc<dyn Clipboard>,
-    events: Sender<ShareEvent>,
+    events: EventSink,
     active: Arc<AtomicBool>,
     stop: Receiver<()>,
     interrupt: Arc<Mutex<Option<session::InterruptFn>>>,
@@ -167,12 +488,6 @@ impl Worker {
     }
 
     fn emit(&self, event: ShareEvent) {
-        if matches!(event, ShareEvent::Progress { .. }) {
-            if self.events.len() < 16 {
-                let _ = self.events.send(event);
-            }
-            return;
-        }
         let received_files = matches!(
             event,
             ShareEvent::Completed {
@@ -181,7 +496,7 @@ impl Worker {
                 ..
             }
         );
-        let _ = self.events.send(event);
+        self.events.emit(event);
         if received_files {
             cache::prune(&self.cache, &*self.clipboard);
         }
@@ -207,6 +522,9 @@ impl Worker {
         while self.active() {
             let result = match (self.factory)() {
                 Ok(transport) => {
+                    if !self.active() {
+                        break;
+                    }
                     self.log("service", "transport", "ready", 0, 0);
                     self.serve(&*transport)
                 }
@@ -496,12 +814,12 @@ impl Worker {
 
 struct ListenerStart {
     state: Mutex<(bool, Option<String>)>,
-    events: Sender<ShareEvent>,
+    events: EventSink,
     active: Arc<AtomicBool>,
 }
 
 impl ListenerStart {
-    fn new(events: Sender<ShareEvent>, active: Arc<AtomicBool>) -> Self {
+    fn new(events: EventSink, active: Arc<AtomicBool>) -> Self {
         Self {
             state: Mutex::new((false, None)),
             events,
@@ -517,7 +835,7 @@ impl ListenerStart {
             return;
         };
         if state.0 {
-            let _ = self.events.send(ShareEvent::ConnectionIssue(reason));
+            self.events.emit(ShareEvent::ConnectionIssue(reason));
         } else {
             state.1 = Some(reason);
         }
@@ -530,7 +848,7 @@ impl ListenerStart {
         state.0 = true;
         if let Some(reason) = state.1.take() {
             if self.active.load(Ordering::Acquire) {
-                let _ = self.events.send(ShareEvent::ConnectionIssue(reason));
+                self.events.emit(ShareEvent::ConnectionIssue(reason));
             }
         }
     }

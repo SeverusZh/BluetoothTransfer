@@ -189,7 +189,7 @@ impl ConnectGate {
         true
     }
 
-    fn wait(&self) {
+    pub fn wait(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.entered = true;
             self.changed.notify_all();
@@ -239,6 +239,8 @@ pub struct MockTransport {
     stall: AtomicBool,
     local_address: Mutex<Option<DeviceId>>,
     paired_result: Mutex<Option<Result<bool, BtError>>>,
+    paired_script: Mutex<VecDeque<Result<bool, BtError>>>,
+    stop_gate: Mutex<Option<Arc<ConnectGate>>>,
     paired_queries: AtomicUsize,
 }
 
@@ -266,6 +268,8 @@ impl Default for MockTransport {
             stall: AtomicBool::new(false),
             local_address: Mutex::new(None),
             paired_result: Mutex::new(None),
+            paired_script: Mutex::new(VecDeque::new()),
+            stop_gate: Mutex::new(None),
             paired_queries: AtomicUsize::new(0),
         }
     }
@@ -304,6 +308,31 @@ impl MockTransport {
 
     pub fn paired_queries(&self) -> usize {
         self.paired_queries.load(Ordering::SeqCst)
+    }
+
+    pub fn queue_paired_results(&self, results: impl IntoIterator<Item = Result<bool, BtError>>) {
+        if let Ok(mut script) = self.paired_script.lock() {
+            script.clear();
+            script.extend(results);
+        }
+    }
+
+    pub fn gate_next_stop(&self) -> Arc<ConnectGate> {
+        let gate = Arc::new(ConnectGate::default());
+        if let Ok(mut slot) = self.stop_gate.lock() {
+            *slot = Some(gate.clone());
+        }
+        gate
+    }
+
+    fn wait_stop_gate(&self) {
+        let gate = self.stop_gate.lock().ok().and_then(|slot| slot.clone());
+        if let Some(gate) = gate {
+            gate.wait();
+            if let Ok(mut slot) = self.stop_gate.lock() {
+                *slot = None;
+            }
+        }
     }
 
     pub fn set_inbound(&self, bytes: Vec<u8>) {
@@ -491,6 +520,9 @@ impl Discovery for MockTransport {
     fn query_paired(&self, device: &DeviceId) -> TransportResult<bool> {
         self.paired_queries.fetch_add(1, Ordering::SeqCst);
         self.wait_query_gate();
+        if let Some(result) = self.paired_script.lock().ok().and_then(|mut script| script.pop_front()) {
+            return result;
+        }
         if let Some(result) = self.paired_result.lock().ok().and_then(|current| current.clone()) {
             return result;
         }
@@ -593,6 +625,7 @@ impl RfcommService for MockTransport {
     }
 
     fn stop(&self) -> TransportResult<()> {
+        self.wait_stop_gate();
         if let Ok(mut slot) = self.handler.lock() {
             *slot = None;
         }

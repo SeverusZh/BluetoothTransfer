@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use bt_api::clipboard::{Content as ShareContent, Kind, ShareEvent};
 use bt_api::Backend;
+use bt_app::clipboard::ShareEventReceiver;
 use bt_core::{BtError, ClipboardSettings, DeviceId};
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::Sender;
 
 use super::*;
 use crate::state::Page;
@@ -23,12 +24,12 @@ impl bt_api::clipboard::Clipboard for ShareClipboardStub {
 }
 
 struct FakeShareSession {
-    rx: Receiver<ShareEvent>,
+    rx: ShareEventReceiver,
     dropped: Arc<AtomicUsize>,
 }
 
 impl ShareSession for FakeShareSession {
-    fn events(&self) -> &Receiver<ShareEvent> {
+    fn events(&self) -> &ShareEventReceiver {
         &self.rx
     }
 }
@@ -130,7 +131,7 @@ fn share_state_in(root: PathBuf) -> (UiState, ShareHarness) {
                 let (tx, rx) = crossbeam_channel::unbounded();
                 senders.lock().expect("发送端锁有效").push(tx);
                 Ok(Box::new(FakeShareSession {
-                    rx,
+                    rx: ShareEventReceiver::from_receiver(rx),
                     dropped: dropped.clone(),
                 }) as Box<dyn ShareSession>)
             },

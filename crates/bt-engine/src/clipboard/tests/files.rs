@@ -555,10 +555,21 @@ fn receiver_apply_error_keeps_connection_and_cleans_files() {
         assert!(!message.contains("/secret"));
         assert!(!message.contains("a.txt"));
     }
+    assert_eq!(fs::read_dir(&cache).unwrap().count(), 1);
+    assert_eq!(fs::read(cache.join("keep.txt")).unwrap(), b"old");
+    assert!(clip_dirs(&cache).is_empty(), "写前确定未发布的失败批次必须清理");
+
+    let outcome = run_duplex(&st, &st, &cache, Some(&item), |_| {
+        Err(BtError::busy("剪贴板占用复核失败").with_maybe_applied())
+    });
+    assert!(outcome.send.is_ok());
+    assert!(outcome.receive.is_ok());
+    assert_eq!(error_texts(&outcome.send_events), vec!["对端写入剪贴板失败"]);
+    assert_eq!(error_texts(&outcome.recv_events), vec!["剪贴板写入后复核失败"]);
     assert_eq!(fs::read_dir(&cache).unwrap().count(), 2);
     assert_eq!(fs::read(cache.join("keep.txt")).unwrap(), b"old");
     let batches = clip_dirs(&cache);
-    assert_eq!(batches.len(), 1, "写回失败后已可能发布的批次必须保留");
+    assert_eq!(batches.len(), 1, "写入已提交但复核失败的批次必须保留");
     assert_eq!(fs::read(batches[0].join("a.txt")).unwrap(), b"abc");
 
     let outcome = run_duplex(&st, &st, &cache, Some(&item), |_| Err(BtError::canceled("会话取消")));

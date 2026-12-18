@@ -261,7 +261,13 @@ impl Inner {
             kind,
         };
         let (sender, receiver) = std::sync::mpsc::channel();
-        if let Ok(mut pending) = self.prompt.pending.lock() {
+        {
+            let Ok(mut pending) = self.prompt.pending.lock() else {
+                return PairAnswer::Reject;
+            };
+            if pending.is_some() {
+                return PairAnswer::Reject;
+            }
             *pending = Some(PendingPrompt { id, kind, sender });
         }
         self.bus.emit(Event::PairPrompt { request, device, kind });
@@ -568,7 +574,7 @@ impl Inner {
             .map_err(|_| BtError::internal("配对应答被投毒"))?
             .take();
         match pending {
-            Some(pending) if pending.id == request.0 && pending.kind == PinPromptKind::Pin => {
+            Some(pending) if pending.id == request.0 && pending.kind == PinPromptKind::Pin && accept => {
                 if let Ok(mut slot) = self.prompt.pending.lock() {
                     *slot = Some(pending);
                 }

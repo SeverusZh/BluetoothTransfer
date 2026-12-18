@@ -4,8 +4,9 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use bt_api::clipboard::{Clipboard as ShareClipboard, Kind, ShareEvent};
+use bt_app::clipboard::ShareEventReceiver;
 use bt_core::{now_rfc3339, BtError, BtErrorKind, ClipboardSettings};
-use crossbeam_channel::{Receiver, TryRecvError};
+use crossbeam_channel::TryRecvError;
 
 use super::{Page, UiState};
 
@@ -179,11 +180,11 @@ impl ShareAlert {
 }
 
 pub(crate) trait ShareSession {
-    fn events(&self) -> &Receiver<ShareEvent>;
+    fn events(&self) -> &ShareEventReceiver;
 }
 
 impl ShareSession for bt_app::clipboard::Sharing {
-    fn events(&self) -> &Receiver<ShareEvent> {
+    fn events(&self) -> &ShareEventReceiver {
         &self.events
     }
 }

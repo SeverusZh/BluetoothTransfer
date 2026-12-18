@@ -534,3 +534,42 @@ fn obex_connect_ok() -> Vec<u8> {
 fn obex_simple(code: u8) -> Vec<u8> {
     bt_engine::obex::ObexPacket::new(code).encode().unwrap()
 }
+
+#[test]
+fn pin_prompt_reject_and_concurrent_prompt_do_not_overwrite() {
+    let dir = TempDir::new("pin-reject");
+    let transport = Arc::new(MockTransport::new(Vec::new()));
+    transport.set_pair_prompt(bt_transport::PairPromptKind::Pin);
+    let backend = RealBackend::open_with_transport(dir.paths(), Some(transport.clone())).unwrap();
+    let events = backend.subscribe();
+    let first_device = device();
+    let second_device = bt_core::DeviceId::parse("AA:BB:CC:00:00:44").unwrap();
+    backend.pair(&first_device).unwrap();
+    let prompt = drain_until(
+        &events,
+        |event| matches!(event, Event::PairPrompt { .. }),
+        Duration::from_secs(5),
+    )
+    .expect("未收到首个 PIN 请求");
+    let Event::PairPrompt { request, .. } = prompt else {
+        unreachable!()
+    };
+    backend.pair(&second_device).unwrap();
+    let second_result = drain_until(
+        &events,
+        |event| matches!(event, Event::PairResult { device_id, ok: false, .. } if *device_id == second_device),
+        Duration::from_secs(5),
+    );
+    assert!(second_result.is_some(), "并发配对请求必须被明确拒绝");
+    assert!(
+        backend.answer_prompt(request.id, false).is_ok(),
+        "PIN 请求必须支持明确拒绝路径"
+    );
+    let first_result = drain_until(
+        &events,
+        |event| matches!(event, Event::PairResult { device_id, ok: false, .. } if *device_id == first_device),
+        Duration::from_secs(5),
+    );
+    assert!(first_result.is_some(), "原悬挂请求不得被并发请求覆盖或卡死");
+    assert_eq!(transport.last_pair_answer(), Some(PairAnswer::Reject));
+}
