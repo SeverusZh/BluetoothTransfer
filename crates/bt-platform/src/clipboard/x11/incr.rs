@@ -6,21 +6,41 @@ use bt_core::BtError;
 pub(crate) const CHANGE_PROPERTY_HEADER_BYTES: usize = 24;
 pub(crate) const INCR_CHUNK_LIMIT: usize = 64 * 1024;
 pub(crate) const MAX_ACTIVE_INCR_TRANSFERS: usize = 16;
+/// x11rb 在请求长度超过 u16::MAX 个 4 字节单元时插入 BIG-REQUESTS 扩展长度头。
+pub(crate) const BIG_REQUESTS_THRESHOLD_BYTES: usize = u16::MAX as usize * 4;
+pub(crate) const BIG_REQUESTS_EXTRA_BYTES: usize = 4;
 
-/// 单次 ChangeProperty 请求的总字节数，含 24 字节请求头与按 4 字节补齐的数据。
+/// 单次 ChangeProperty 请求在线上传输的总字节数，含 24 字节请求头、按 4 字节补齐的数据，
+/// 以及触发 BIG-REQUESTS 时 x11rb 插入的额外 4 字节扩展长度字段。
 pub(crate) fn change_property_request_len(data_len: usize) -> usize {
     let padded = data_len.div_ceil(4).saturating_mul(4);
-    CHANGE_PROPERTY_HEADER_BYTES.saturating_add(padded)
+    let base = CHANGE_PROPERTY_HEADER_BYTES.saturating_add(padded);
+    if base > BIG_REQUESTS_THRESHOLD_BYTES {
+        base.saturating_add(BIG_REQUESTS_EXTRA_BYTES)
+    } else {
+        base
+    }
 }
 
 pub(crate) fn fits_single_request(data_len: usize, max_request_bytes: usize) -> bool {
     change_property_request_len(data_len) <= max_request_bytes
 }
 
+/// 在不超过 `maximum_request_bytes` 的前提下，单次 ChangeProperty 能携带的最大 4 字节对齐载荷。
+pub(crate) fn max_change_property_payload(max_request_bytes: usize) -> usize {
+    let mut payload = max_request_bytes.saturating_sub(CHANGE_PROPERTY_HEADER_BYTES) / 4 * 4;
+    while payload > 0 && !fits_single_request(payload, max_request_bytes) {
+        payload -= 4;
+    }
+    if fits_single_request(payload, max_request_bytes) {
+        payload
+    } else {
+        0
+    }
+}
+
 pub(crate) fn incr_chunk_size(max_request_bytes: usize) -> usize {
-    let max_data = max_request_bytes.saturating_sub(CHANGE_PROPERTY_HEADER_BYTES);
-    let capped = max_data.min(INCR_CHUNK_LIMIT);
-    capped / 4 * 4
+    max_change_property_payload(max_request_bytes).min(INCR_CHUNK_LIMIT)
 }
 
 pub(crate) fn checked_new_len(
@@ -283,6 +303,34 @@ mod tests {
         assert_eq!(incr_chunk_size(24), 0);
         assert_eq!(incr_chunk_size(1024), 1000);
         assert_eq!(incr_chunk_size(1024 * 1024), 64 * 1024);
+        assert_eq!(BIG_REQUESTS_THRESHOLD_BYTES, 262_140);
+    }
+
+    #[test]
+    fn direct_request_boundary_accounts_for_big_requests_header() {
+        // 普通请求上限 262,140：24 字节头 + 262,116 字节载荷刚好直写。
+        let plain_limit = 262_140usize;
+        assert_eq!(change_property_request_len(262_116), plain_limit);
+        assert!(fits_single_request(262_116, plain_limit));
+        assert!(!fits_single_request(262_117, plain_limit));
+        assert_eq!(change_property_request_len(262_120), plain_limit + 8);
+        assert_eq!(max_change_property_payload(plain_limit), 262_116);
+
+        // 超过 262,140 后 x11rb 追加 4 字节扩展长度头，必须计入上限。
+        assert!(!fits_single_request(262_120, 262_144));
+        assert!(fits_single_request(262_116, 262_144));
+        assert_eq!(max_change_property_payload(262_144), 262_116);
+
+        assert!(fits_single_request(262_120, 262_148));
+        assert!(!fits_single_request(262_121, 262_148));
+        assert_eq!(max_change_property_payload(262_148), 262_120);
+
+        assert_eq!(change_property_request_len(299_972), 300_000);
+        assert!(fits_single_request(299_972, 300_000));
+        assert!(!fits_single_request(299_973, 300_000));
+        assert!(!fits_single_request(299_976, 300_000));
+        assert_eq!(max_change_property_payload(300_000), 299_972);
+        assert_eq!(incr_chunk_size(300_000), INCR_CHUNK_LIMIT);
     }
 
     #[test]

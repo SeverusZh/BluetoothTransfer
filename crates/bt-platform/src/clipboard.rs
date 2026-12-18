@@ -26,6 +26,61 @@ pub fn revision() -> Option<u64> {
 #[cfg(target_os = "linux")]
 mod x11;
 
+#[cfg(target_os = "linux")]
+fn linux_display_syntax_valid(display: &str) -> bool {
+    if display.is_empty() || display.contains('\0') {
+        return false;
+    }
+    if let Some(path) = display.strip_prefix("unix:") {
+        return valid_direct_display_path(path);
+    }
+    if display.starts_with('/') {
+        return valid_direct_display_path(display);
+    }
+    let (protocol, remaining) = match display.rfind('/') {
+        Some(pos) => (&display[..pos], &display[pos + 1..]),
+        None => ("", display),
+    };
+    if protocol.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some(pos) = remaining.rfind(':') else {
+        return false;
+    };
+    let (host, rest) = (&remaining[..pos], &remaining[pos + 1..]);
+    if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let (display_part, screen_part) = match rest.find('.') {
+        Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+        None => (rest, "0"),
+    };
+    if display_part.is_empty()
+        || screen_part.is_empty()
+        || !display_part.bytes().all(|byte| byte.is_ascii_digit())
+        || !screen_part.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return false;
+    }
+    display_part.parse::<u16>().is_ok() && screen_part.parse::<u16>().is_ok()
+}
+
+#[cfg(target_os = "linux")]
+fn valid_direct_display_path(path: &str) -> bool {
+    if path.is_empty() || !path.starts_with('/') || path.ends_with('/') {
+        return false;
+    }
+    if path.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    if let Some((_, suffix)) = path.rsplit_once('.') {
+        if !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()) && suffix.parse::<u16>().is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn linux_display_supports_x11(display: Option<&std::ffi::OsStr>) -> bool {
     let Some(display) = display else {
@@ -39,7 +94,7 @@ fn linux_display_supports_x11(display: Option<&std::ffi::OsStr>) -> bool {
         let Some(text) = display.to_str() else {
             return false;
         };
-        x11rb::reexports::x11rb_protocol::parse_display::parse_display(Some(text)).is_ok()
+        linux_display_syntax_valid(text)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -72,15 +127,7 @@ fn ensure_linux_clipboard_supported() -> Result<(), BtError> {
     linux_clipboard_supported(
         std::env::var_os("DISPLAY").as_deref(),
         std::env::var_os("WAYLAND_DISPLAY").as_deref(),
-    )?;
-    x11rb::reexports::x11rb_protocol::parse_display::parse_display(None)
-        .map(|_| ())
-        .map_err(|error| {
-            BtError::new(
-                bt_core::BtErrorKind::Unsupported,
-                format!("Linux 剪贴板当前需要 X11/XWayland（DISPLAY 非法：{error}）"),
-            )
-        })
+    )
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1982,6 +2029,49 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn linux_display_syntax_validation_is_pure_and_bounded() {
+        use std::ffi::OsStr;
+        for valid in [
+            ":0",
+            ":99",
+            ":599.1",
+            "localhost:10.0",
+            "unix/localhost:0",
+            "[::1]:0",
+            "/nonexistent/x11-display-check-0",
+            "unix:/nonexistent/x11-display-check-0",
+            "/tmp/.X11-unix/X0.2",
+        ] {
+            assert!(
+                linux_display_supports_x11(Some(OsStr::new(valid))),
+                "纯语法合法的 DISPLAY 必须接受且不依赖路径存在：{valid}"
+            );
+        }
+        for invalid in [
+            "",
+            ":",
+            "bad-display",
+            ":65536",
+            ":-1",
+            ":0.65536",
+            "host:",
+            "host:0.",
+            "host:0.1.2",
+            "loc alhost:0",
+            "unix:",
+            "unix:/",
+            "/",
+            "/nonexistent/x11-display-check-0.99999",
+        ] {
+            assert!(
+                !linux_display_supports_x11(Some(OsStr::new(invalid))),
+                "非法或越界 DISPLAY 必须拒绝：{invalid}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn linux_capability_checks_display_without_connecting_or_reading_content() {
         let previous = std::env::var_os("DISPLAY");
         std::env::set_var("DISPLAY", ":599");
@@ -1990,13 +2080,22 @@ mod tests {
             valid.is_ok(),
             "语法合法的 DISPLAY 即使没有 X 服务器也必须通过轻量能力检查，证明零 socket I/O"
         );
+        std::env::set_var("DISPLAY", "/nonexistent/x11-display-check-0");
+        assert!(
+            clipboard_capability().is_ok(),
+            "绝对路径 DISPLAY 仅做纯语法校验，不得因路径不存在触发 stat 而失败"
+        );
+        std::env::set_var("DISPLAY", "unix:/nonexistent/x11-display-check-0");
+        assert!(clipboard_capability().is_ok());
         let clipboard = SystemClipboard;
         assert!(clipboard.capability().is_ok());
         assert!(warmup().is_ok());
-        std::env::set_var("DISPLAY", "bad-display");
-        let invalid = clipboard_capability().unwrap_err();
-        assert_eq!(invalid.kind(), bt_core::BtErrorKind::Unsupported);
-        assert!(invalid.message().contains("X11/XWayland"));
+        for invalid in ["bad-display", ":65536", ""] {
+            std::env::set_var("DISPLAY", invalid);
+            let error = clipboard_capability().unwrap_err();
+            assert_eq!(error.kind(), bt_core::BtErrorKind::Unsupported);
+            assert!(error.message().contains("X11/XWayland"));
+        }
         match previous {
             Some(value) => std::env::set_var("DISPLAY", value),
             None => std::env::remove_var("DISPLAY"),
