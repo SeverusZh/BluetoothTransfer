@@ -69,6 +69,12 @@ impl PendingLine {
         self.started_in_prompt = false;
         self.tainted = false;
     }
+
+    /// 只清零已暂存的字节，保留当前污点逻辑行尚未闭合的状态。
+    fn scrub_keeping_taint(&mut self) {
+        scrub_bytes(&mut self.bytes);
+        self.started_in_prompt = false;
+    }
 }
 
 #[derive(Default)]
@@ -95,13 +101,24 @@ impl PromptAssembly {
                 .last_prompt_opened_at
                 .is_some_and(|opened| read_returned_at < opened);
         if read_before_close || read_before_open {
-            self.line.scrub();
+            // 整块都属于迟到的提示期读取：清零暂存字节，但不把未遇到 '\n' 的逻辑行误判为已结束。
+            self.line.scrub_keeping_taint();
+            self.line.tainted = !bytes.ends_with(b"\n");
             return outputs;
         }
+        if self.line.tainted {
+            // 污点逻辑行的缓冲字节已清零，后续残余字节不再入缓冲，只等待终止 '\n'。
+            self.line.scrub_keeping_taint();
+        }
         for &byte in bytes {
+            if self.line.tainted {
+                if byte == b'\n' {
+                    self.line.scrub();
+                }
+                continue;
+            }
             if self.line.bytes.is_empty() {
                 self.line.started_in_prompt = prompt_active;
-                self.line.tainted = false;
             }
             self.line.bytes.push(byte);
             if byte == b'\n' {
@@ -209,13 +226,10 @@ impl SharedInput {
                             Ok(0) => {
                                 let finished = {
                                     let mut state = assembly.lock().unwrap_or_else(|poison| poison.into_inner());
-                                    if state.line.bytes.is_empty() {
-                                        None
-                                    } else if state.line.started_in_prompt
-                                        || state.line.tainted
-                                        || state.active_prompts > 0
-                                    {
+                                    if state.line.tainted || state.line.started_in_prompt || state.active_prompts > 0 {
                                         state.line.scrub();
+                                        None
+                                    } else if state.line.bytes.is_empty() {
                                         None
                                     } else {
                                         state.finish_line(&next_seq)
@@ -824,6 +838,96 @@ mod tests {
         }
         assert_eq!(input.lines_issued(), 0, "跨越提示边界的半行不得分配 seq");
         drop(lease);
+        tx.send("help\n".into()).unwrap();
+        wait_issued(&input, 1);
+        let help = input.next_line().unwrap().unwrap();
+        assert_eq!((help.seq, help.text.trim()), (1, "help"));
+    }
+
+    #[test]
+    fn late_cross_chunk_unterminated_block_keeps_taint_and_tail_never_reaches_repl() {
+        let (tx, input) = scripted();
+        let lease = input.begin_prompt();
+        let read_returned_at = Instant::now();
+        drop(lease);
+        let first_chunk = [b'a'; 64];
+        {
+            let mut state = input.inner.lock_assembly();
+            let outputs = state.ingest_read(&first_chunk, read_returned_at, &input.inner.next_seq);
+            assert!(outputs.is_empty(), "迟到块不得分配 REPL 序号");
+            assert!(state.line.bytes.is_empty(), "迟到块暂存字节必须清零");
+            assert!(state.line.tainted, "迟到无换行块必须保持污点");
+        }
+        tx.send("status\n".into()).unwrap();
+        tx.send("help\n".into()).unwrap();
+        wait_issued(&input, 1);
+        assert_eq!(input.lines_issued(), 1, "跨块尾段 status 不得进入 REPL");
+        let help = input.next_line().unwrap().unwrap();
+        assert_eq!((help.seq, help.text.trim()), (1, "help"));
+        assert!(matches!(input.try_next_line(), LineStatus::Empty));
+    }
+
+    #[test]
+    fn late_cross_chunk_tail_is_not_confirmation_for_new_prompt() {
+        let (tx, input) = scripted();
+        let lease1 = input.begin_prompt();
+        let read_returned_at = Instant::now();
+        drop(lease1);
+        let first_chunk = [b'x'; 64];
+        {
+            let mut state = input.inner.lock_assembly();
+            let outputs = state.ingest_read(&first_chunk, read_returned_at, &input.inner.next_seq);
+            assert!(outputs.is_empty());
+            assert!(state.line.tainted, "迟到无换行块必须保持污点");
+        }
+        let lease2 = input.begin_prompt();
+        tx.send("y\n".into()).unwrap();
+        tx.send("n\n".into()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let line = loop {
+            match lease2.try_next_line() {
+                LineStatus::Empty => {
+                    assert!(Instant::now() < deadline, "新提示未收到真实确认");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                LineStatus::Line(Ok(line)) => break line,
+                LineStatus::Line(Err(error)) => panic!("读取确认失败：{error}"),
+                LineStatus::Closed => panic!("确认通道意外关闭"),
+            }
+        };
+        assert_eq!(line.text.trim(), "n", "污点尾段 y 绝不得作为新提示的确认");
+        assert_eq!(input.lines_issued(), 1);
+        drop(lease2);
+        assert!(matches!(input.try_next_line(), LineStatus::Empty));
+    }
+
+    #[test]
+    fn long_preprompt_command_over_64_bytes_is_preserved_without_blocking() {
+        let (tx, input) = scripted();
+        let command = format!("status {}", "a".repeat(80));
+        tx.send(format!("{command}\n")).unwrap();
+        wait_issued(&input, 1);
+        let lease = input.begin_prompt();
+        assert!(matches!(lease.try_next_line(), LineStatus::Empty));
+        drop(lease);
+        let line = input.next_line().unwrap().unwrap();
+        assert_eq!((line.seq, line.text.trim()), (1, command.as_str()));
+        assert!(matches!(input.try_next_line(), LineStatus::Empty));
+    }
+
+    #[test]
+    fn late_chunk_ending_with_newline_clears_taint_for_followup_command() {
+        let (tx, input) = scripted();
+        let lease = input.begin_prompt();
+        let read_returned_at = Instant::now();
+        drop(lease);
+        {
+            let mut state = input.inner.lock_assembly();
+            let outputs = state.ingest_read(b"late-partial\n", read_returned_at, &input.inner.next_seq);
+            assert!(outputs.is_empty());
+            assert!(state.line.bytes.is_empty());
+            assert!(!state.line.tainted, "迟到块以换行结束必须闭合污点逻辑行");
+        }
         tx.send("help\n".into()).unwrap();
         wait_issued(&input, 1);
         let help = input.next_line().unwrap().unwrap();
