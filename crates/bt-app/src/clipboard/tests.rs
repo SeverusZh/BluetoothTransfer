@@ -4530,6 +4530,8 @@ struct BoundaryBoard {
     revision_queue: Mutex<std::collections::VecDeque<Option<u64>>>,
     post_write_copy: Mutex<Option<Content>>,
     fail_reads: AtomicBool,
+    snapshot_gate: Mutex<Option<Arc<bt_transport::mock::ConnectGate>>>,
+    read_gate: Mutex<Option<Arc<bt_transport::mock::ConnectGate>>>,
 }
 
 impl BoundaryBoard {
@@ -4542,7 +4544,21 @@ impl BoundaryBoard {
             revision_queue: Mutex::new(std::collections::VecDeque::new()),
             post_write_copy: Mutex::new(None),
             fail_reads: AtomicBool::new(false),
+            snapshot_gate: Mutex::new(None),
+            read_gate: Mutex::new(None),
         }
+    }
+
+    fn gate_next_snapshot(&self) -> Arc<bt_transport::mock::ConnectGate> {
+        let gate = Arc::new(bt_transport::mock::ConnectGate::default());
+        *self.snapshot_gate.lock().unwrap() = Some(gate.clone());
+        gate
+    }
+
+    fn gate_next_read(&self) -> Arc<bt_transport::mock::ConnectGate> {
+        let gate = Arc::new(bt_transport::mock::ConnectGate::default());
+        *self.read_gate.lock().unwrap() = Some(gate.clone());
+        gate
     }
 
     fn external_copy(&self, content: Content) {
@@ -4591,11 +4607,19 @@ impl Clipboard for BoundaryBoard {
     }
 
     fn snapshot(&self) -> Result<Snapshot, BtError> {
+        let gate = self.snapshot_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.wait();
+        }
         self.snapshots.fetch_add(1, Ordering::SeqCst);
         Ok(Snapshot::from_content(self.value.lock().unwrap().as_ref()))
     }
 
     fn read(&self) -> Result<Option<Content>, BtError> {
+        let gate = self.read_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.wait();
+        }
         if self.fail_reads.load(Ordering::SeqCst) {
             return Err(BtError::internal("读取剪贴板失败"));
         }
@@ -4761,6 +4785,200 @@ fn post_write_revision_none_with_read_failure_never_echoes_after_echo_window() {
         "随后本地真正复制的新内容应正常上报"
     );
     assert_eq!(worker.clipboard_actor_next().unwrap(), None);
+    drop(share);
+    drop(worker);
+}
+
+#[test]
+fn unknown_apply_revision_bump_then_lock_none_preserves_change_for_latest_c() {
+    let root = Scratch::new();
+    let board = Arc::new(BoundaryBoard::new("offline-old"));
+    let (worker, share) = endpoint(A, board.clone(), &root);
+    board.set_revision(1);
+    worker.clipboard_actor_reset().unwrap();
+    board.external_copy(Content::Text("B".into()));
+    board.script_revisions(&[Some(2), None]);
+    let error = apply_remote_direct(&worker, Content::Text("remote-stale".into())).unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Busy);
+    assert_eq!(error.message(), "剪贴板已更新");
+    assert_eq!(board.writes(), 0, "写前发现序号漂移后锁内失联也不得写入");
+    assert_eq!(board.value(), Some(Content::Text("B".into())));
+
+    board.external_copy(Content::Text("C".into()));
+    let error = apply_remote_direct(&worker, Content::Text("remote-stale".into())).unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Busy);
+    assert_eq!(error.message(), "剪贴板已更新");
+    assert_eq!(board.writes(), 0, "最新本机复制 C 未被交付前远端 Apply 必须持续拒写");
+    assert_eq!(board.value(), Some(Content::Text("C".into())));
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("C".into())),
+        "升级为 ChangedUnknown 后恢复稳定时必须恰好上报最新本机复制 C"
+    );
+    let snapshots = board.snapshots();
+    assert_eq!(worker.clipboard_actor_next().unwrap(), None, "C 上报后不得重复发送");
+    assert_eq!(board.snapshots(), snapshots);
+    drop(share);
+    drop(worker);
+}
+
+#[test]
+fn unknown_switchback_drift_then_stabilize_reports_latest_c_once() {
+    let root = Scratch::new();
+    let board = Arc::new(BoundaryBoard::new("offline-old"));
+    let (worker, share) = endpoint(A, board.clone(), &root);
+    board.set_revision(1);
+    worker.clipboard_actor_reset().unwrap();
+    board.script_revisions(&[None]);
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        None,
+        "冷启动遇 None 先作废旧序号并保留 ColdUnknown"
+    );
+
+    board.external_copy(Content::Text("C".into()));
+    board.set_revision(3);
+    board.script_revisions(&[Some(3), Some(2), Some(3), Some(3), Some(3)]);
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("C".into())),
+        "切回采样首轮 2 -> 3 漂移、次轮 3 -> 3 稳定时必须凭 drifted 升级并直接上报 C"
+    );
+    assert_eq!(board.snapshots(), 2, "两轮稳定采样各读取一次快照");
+    let snapshots = board.snapshots();
+    assert_eq!(worker.clipboard_actor_next().unwrap(), None, "C 上报后不得重复发送");
+    assert_eq!(board.snapshots(), snapshots);
+    assert_eq!(board.writes(), 0);
+    drop(share);
+    drop(worker);
+}
+
+#[test]
+fn cold_start_none_then_switchback_three_drifts_reports_stable_c_once() {
+    let root = Scratch::new();
+    let board = Arc::new(BoundaryBoard::new("offline-old"));
+    let (worker, share) = endpoint(A, board.clone(), &root);
+    board.set_revision(1);
+    worker.clipboard_actor_reset().unwrap();
+    board.script_revisions(&[None]);
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        None,
+        "冷启动先遇 None 作废旧序号"
+    );
+
+    board.external_copy(Content::Text("C".into()));
+    board.set_revision(10);
+    board.script_revisions(&[Some(1), Some(2), Some(3), Some(4), Some(5), Some(6), Some(7)]);
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        None,
+        "切回采样 3 对 Some 持续漂移必须返回 Ok(None) 延迟下一轮"
+    );
+    assert_eq!(board.snapshots(), 3, "持续漂移必须耗尽 3 次有界采样");
+    let error = apply_remote_direct(&worker, Content::Text("remote-stale".into())).unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Busy);
+    assert_eq!(error.message(), "剪贴板已更新");
+    assert_eq!(board.writes(), 0, "漂移证据升级为 ChangedUnknown 后抢先 Apply 必须拒写");
+    assert_eq!(board.value(), Some(Content::Text("C".into())));
+
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("C".into())),
+        "下轮稳定读到 C 时必须恰好上报一次"
+    );
+    let snapshots = board.snapshots();
+    assert_eq!(worker.clipboard_actor_next().unwrap(), None, "C 上报后不得重复发送");
+    assert_eq!(board.snapshots(), snapshots);
+    drop(share);
+    drop(worker);
+}
+
+#[test]
+fn unknown_change_survives_actor_timeout_replacement_and_reports_c_once() {
+    let root = Scratch::new();
+    let board = Arc::new(BoundaryBoard::new("offline-old"));
+    let (worker, share) = endpoint(A, board.clone(), &root);
+    board.set_revision(1);
+    worker.clipboard_actor_reset().unwrap();
+    board.external_copy(Content::Text("B".into()));
+    board.script_revisions(&[Some(2), Some(2), None]);
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        None,
+        "初始 ColdUnknown 复查遇 ObserverLost 时挂起本机变更并返回 Ok(None)"
+    );
+    board.external_copy(Content::Text("C".into()));
+
+    let gate = board.gate_next_snapshot();
+    let started = Instant::now();
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("C".into())),
+        "快照超时换新 actor 线程后 RecoverNext 必须收到 ChangedUnknown 并上报 C"
+    );
+    assert!(
+        started.elapsed() >= session::ACTOR_NEXT_TIMEOUT,
+        "旧 actor 必须按超时摘除后再由新 actor 恢复：{:?}",
+        started.elapsed()
+    );
+    assert!(gate.wait_entered(Duration::from_secs(1)));
+    assert_eq!(worker.actors.detached(), 1);
+    let snapshots = board.snapshots();
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        None,
+        "换线程恢复后 C 只上报一次"
+    );
+    assert_eq!(board.snapshots(), snapshots);
+    assert_eq!(board.writes(), 0);
+    gate.release();
+    wait_no_detached(&worker);
+    drop(share);
+    drop(worker);
+
+    let root = Scratch::new();
+    let board = Arc::new(BoundaryBoard::new("offline-old"));
+    let (worker, share) = endpoint(A, board.clone(), &root);
+    board.set_revision(1);
+    worker.clipboard_actor_reset().unwrap();
+    board.external_copy(Content::Text("B".into()));
+    board.script_revisions(&[Some(2), Some(2), None]);
+    assert_eq!(worker.clipboard_actor_next().unwrap(), None);
+    board.external_copy(Content::Text("C".into()));
+
+    let read_gate = board.gate_next_read();
+    let started = Instant::now();
+    let error = worker.current_clipboard().unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Timeout);
+    assert!(
+        started.elapsed() >= session::ACTOR_CURRENT_TIMEOUT,
+        "旧 actor 读取超时必须有界：{:?}",
+        started.elapsed()
+    );
+    assert!(read_gate.wait_entered(Duration::from_secs(1)));
+    assert_eq!(worker.actors.detached(), 1);
+
+    let error = apply_remote_direct(&worker, Content::Text("remote-stale".into())).unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Busy);
+    assert_eq!(error.message(), "剪贴板已更新");
+    assert_eq!(board.writes(), 0, "RecoverApply 遇 ChangedUnknown 必须拒写零写入");
+    assert_eq!(board.value(), Some(Content::Text("C".into())));
+    let error = apply_remote_direct(&worker, Content::Text("remote-again".into())).unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Busy);
+    assert_eq!(error.message(), "剪贴板已更新");
+    assert_eq!(board.writes(), 0, "冲突后锚点仍为 ChangedUnknown 并持续保护 pending C");
+
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("C".into())),
+        "RecoverApply 挂起的可共享快照 C 必须由后续 Next 恰好上报一次"
+    );
+    let snapshots = board.snapshots();
+    assert_eq!(worker.clipboard_actor_next().unwrap(), None);
+    assert_eq!(board.snapshots(), snapshots);
+    read_gate.release();
+    wait_no_detached(&worker);
     drop(share);
     drop(worker);
 }
