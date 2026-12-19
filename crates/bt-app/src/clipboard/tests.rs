@@ -4258,3 +4258,266 @@ fn x11_post_recovery_local_copy_is_not_overwritten_by_late_apply() {
     drop(share);
     drop(worker);
 }
+
+struct ObserverFaultBoard {
+    value: Mutex<Option<Content>>,
+    generation: AtomicU64,
+    writes: AtomicUsize,
+    reads: AtomicUsize,
+    gates: Mutex<Vec<Arc<bt_transport::mock::ConnectGate>>>,
+    observers: Mutex<std::collections::HashMap<std::thread::ThreadId, (u64, u64)>>,
+    revision_fault: AtomicBool,
+    fault_on_snapshot: AtomicBool,
+}
+
+impl ObserverFaultBoard {
+    fn new(content: &str) -> Self {
+        Self {
+            value: Mutex::new(Some(Content::Text(content.into()))),
+            generation: AtomicU64::new(0),
+            writes: AtomicUsize::new(0),
+            reads: AtomicUsize::new(0),
+            gates: Mutex::new(Vec::new()),
+            observers: Mutex::new(std::collections::HashMap::new()),
+            revision_fault: AtomicBool::new(false),
+            fault_on_snapshot: AtomicBool::new(false),
+        }
+    }
+
+    fn external_copy(&self, content: Content) {
+        *self.value.lock().unwrap() = Some(content);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn push_gate(&self) -> Arc<bt_transport::mock::ConnectGate> {
+        let gate = Arc::new(bt_transport::mock::ConnectGate::default());
+        self.gates.lock().unwrap().push(gate.clone());
+        gate
+    }
+
+    fn value(&self) -> Option<Content> {
+        self.value.lock().unwrap().clone()
+    }
+
+    fn writes(&self) -> usize {
+        self.writes.load(Ordering::SeqCst)
+    }
+
+    fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+
+    fn arm_revision_fault(&self) {
+        self.revision_fault.store(true, Ordering::SeqCst);
+    }
+
+    fn clear_revision_fault(&self) {
+        self.revision_fault.store(false, Ordering::SeqCst);
+    }
+
+    fn arm_fault_on_next_snapshot(&self) {
+        self.fault_on_snapshot.store(true, Ordering::SeqCst);
+    }
+
+    fn read_value(&self) -> Result<Option<Content>, BtError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let gate = {
+            let mut gates = self.gates.lock().unwrap();
+            if gates.is_empty() {
+                None
+            } else {
+                Some(gates.remove(0))
+            }
+        };
+        if let Some(gate) = gate {
+            gate.wait();
+        }
+        Ok(self.value.lock().unwrap().clone())
+    }
+}
+
+impl Clipboard for ObserverFaultBoard {
+    fn capability(&self) -> Result<(), BtError> {
+        Ok(())
+    }
+
+    fn revision(&self) -> Option<u64> {
+        if self.revision_fault.load(Ordering::SeqCst) {
+            self.observers.lock().unwrap().remove(&thread::current().id());
+            return None;
+        }
+        let generation = self.generation.load(Ordering::SeqCst);
+        let thread = thread::current().id();
+        let mut observers = self.observers.lock().unwrap();
+        match observers.entry(thread) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert((generation, 1));
+                Some(1)
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let (seen, serial) = entry.get_mut();
+                if generation > *seen {
+                    *serial = serial.saturating_add(generation - *seen);
+                    *seen = generation;
+                }
+                Some(*serial)
+            }
+        }
+    }
+
+    fn read(&self) -> Result<Option<Content>, BtError> {
+        self.read_value()
+    }
+
+    fn snapshot(&self) -> Result<Snapshot, BtError> {
+        let value = self.read_value()?;
+        if self.fault_on_snapshot.swap(false, Ordering::SeqCst) {
+            self.revision_fault.store(true, Ordering::SeqCst);
+        }
+        Ok(Snapshot::from_content(value.as_ref()))
+    }
+
+    fn write(&self, content: Content) -> Result<(), BtError> {
+        *self.value.lock().unwrap() = Some(content);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn prepare_write(&self, content: Content) -> Result<Box<dyn bt_api::clipboard::PreparedWrite + '_>, BtError> {
+        Ok(bt_api::clipboard::legacy_prepared(self, content))
+    }
+}
+
+#[test]
+fn observer_fault_during_next_recheck_does_not_allow_stale_apply_after_reconnect_to_one() {
+    let root = Scratch::new();
+    let board = Arc::new(ObserverFaultBoard::new("init"));
+    let (worker, share) = endpoint(A, board.clone(), &root);
+    worker.clipboard_actor_reset().unwrap();
+    assert_eq!(worker.clipboard_actor_next().unwrap(), None);
+    board.external_copy(Content::Text("gap-local".into()));
+    board.arm_fault_on_next_snapshot();
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        None,
+        "复查序号遇 None 时不得带着失效旧序号转发本地复制"
+    );
+    board.clear_revision_fault();
+    let error = apply_remote_direct(&worker, Content::Text("remote-stale".into())).unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Busy);
+    assert_eq!(error.message(), "剪贴板已更新");
+    assert_eq!(board.writes(), 0, "观察者重连回旧序号 1 时 Apply 不得覆盖本地复制");
+    assert_eq!(board.value(), Some(Content::Text("gap-local".into())));
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("gap-local".into())),
+        "本地复制应在重锚后恰好上报一次"
+    );
+    assert_eq!(worker.clipboard_actor_next().unwrap(), None);
+    drop(share);
+    drop(worker);
+}
+
+#[test]
+fn observer_fault_after_recover_apply_preserves_pending_and_rejects_stale_apply() {
+    let root = Scratch::new();
+    let board = Arc::new(ObserverFaultBoard::new("init"));
+    let (worker, share) = endpoint(A, board.clone(), &root);
+    worker.clipboard_actor_reset().unwrap();
+    board.external_copy(Content::Text("init".into()));
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("init".into())),
+        "先建立已知内容锚点"
+    );
+
+    let gate1 = board.push_gate();
+    board.external_copy(Content::Text("init".into()));
+    let error = worker.clipboard_actor_next().unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Timeout);
+    assert!(gate1.wait_entered(Duration::from_secs(1)));
+    assert_eq!(worker.actors.detached(), 1);
+
+    let gate2 = board.push_gate();
+    board.external_copy(Content::Text("init".into()));
+    let error = worker.clipboard_actor_next().unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Timeout);
+    assert_eq!(worker.actors.detached(), session::MAX_DETACHED_ACTORS);
+    assert!(gate2.wait_entered(Duration::from_secs(1)));
+
+    board.external_copy(Content::Text("gap-local".into()));
+    gate1.release();
+    gate2.release();
+    wait_no_detached(&worker);
+
+    let error = apply_remote_direct(&worker, Content::Text("remote-stale".into())).unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Busy);
+    assert_eq!(error.message(), "剪贴板已更新");
+    assert_eq!(board.writes(), 0, "RecoverApply 拒写后不得触达底层写入");
+
+    board.arm_revision_fault();
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        None,
+        "观察者瞬断时不得通过重置基线丢弃挂起的 pending"
+    );
+    board.clear_revision_fault();
+    let error = apply_remote_direct(&worker, Content::Text("remote-stale".into())).unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Busy);
+    assert_eq!(error.message(), "剪贴板已更新");
+    assert_eq!(board.writes(), 0, "pending 未交付前远端 Apply 必须持续拒写");
+    assert_eq!(board.value(), Some(Content::Text("gap-local".into())));
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("gap-local".into())),
+        "pending 本地复制应保留并成功作为本地变更上报"
+    );
+    assert_eq!(worker.clipboard_actor_next().unwrap(), None);
+    assert_eq!(board.writes(), 0);
+    drop(share);
+    drop(worker);
+}
+
+#[test]
+fn recover_next_samples_stable_revision_after_gap_copy_and_does_not_repeat_offer() {
+    let root = Scratch::new();
+    let board = Arc::new(ObserverFaultBoard::new("init"));
+    let (worker, share) = endpoint(A, board.clone(), &root);
+    worker.clipboard_actor_reset().unwrap();
+    board.external_copy(Content::Text("init".into()));
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("init".into()))
+    );
+
+    let old_gate = board.push_gate();
+    let probe_gate = board.push_gate();
+    board.external_copy(Content::Text("init".into()));
+    let result = thread::scope(|scope| {
+        let handle = scope.spawn(|| worker.clipboard_actor_next());
+        assert!(
+            probe_gate.wait_entered(Duration::from_secs(2)),
+            "RecoverNext 应在读取快照时阻塞于恢复探针闸门"
+        );
+        board.external_copy(Content::Text("gap-local".into()));
+        probe_gate.release();
+        handle.join().unwrap()
+    });
+    assert_eq!(
+        result.unwrap(),
+        Some(Content::Text("gap-local".into())),
+        "RecoverNext 应稳定重锚到最新序号并恰好上报一次间隙复制"
+    );
+    let reads = board.reads();
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        None,
+        "重锚到最新序号后下一轮 Next 不得重复 Offer 同一内容"
+    );
+    assert_eq!(board.reads(), reads, "序号未变的下一轮 Next 不得读取快照");
+    old_gate.release();
+    wait_no_detached(&worker);
+    drop(share);
+    drop(worker);
+}
