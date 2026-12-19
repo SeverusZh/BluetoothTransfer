@@ -3483,8 +3483,11 @@ fn faulted_actor_is_replaced_and_restores_baseline_read_write() {
 
     let gate = board.push_gate();
     board.external_copy(Content::Text("瞬时".into()));
-    let error = worker.clipboard_actor_next().unwrap_err();
-    assert_eq!(error.kind(), BtErrorKind::Timeout);
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("瞬时".into())),
+        "故障后立即重建新 actor 并对比旧基线，间隙本地新复制必须作为正常变更上报"
+    );
     assert!(gate.wait_entered(Duration::from_secs(1)), "旧 actor 应阻塞在读取");
     assert_eq!(worker.actors.detached(), 1, "超时旧 actor 应被摘除并计入 detached");
 
@@ -3495,7 +3498,7 @@ fn faulted_actor_is_replaced_and_restores_baseline_read_write() {
     assert_eq!(
         worker.clipboard_actor_next().unwrap(),
         None,
-        "重建后的新 actor 必须先建立新基线，不得重放旧内容"
+        "已上报的新基线不得重复重放旧内容"
     );
     assert_eq!(worker.clipboard_actor_next().unwrap(), None);
     board.external_copy(Content::Text("新内容".into()));
@@ -3546,8 +3549,11 @@ fn persistent_actor_hangs_are_bounded_and_recover_after_release() {
     let gate1 = board.push_gate();
     board.external_copy(Content::Text("一".into()));
     let started = Instant::now();
-    let error = worker.clipboard_actor_next().unwrap_err();
-    assert_eq!(error.kind(), BtErrorKind::Timeout);
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("一".into())),
+        "第一次超时后立即重建并对比旧基线，间隙本地新内容作为正常变更上报"
+    );
     assert!(
         started.elapsed() >= session::ACTOR_NEXT_TIMEOUT && started.elapsed() < Duration::from_secs(2),
         "第一次读取超时必须有界：{:?}",
@@ -3555,10 +3561,18 @@ fn persistent_actor_hangs_are_bounded_and_recover_after_release() {
     );
     assert!(gate1.wait_entered(Duration::from_secs(1)));
     assert_eq!(worker.actors.detached(), 1);
-    assert_eq!(board.read_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        board.read_calls.load(Ordering::SeqCst),
+        2,
+        "旧 actor 读取与恢复探针各一次"
+    );
 
     worker.clipboard_actor_reset().unwrap();
-    assert_eq!(board.capability_calls.load(Ordering::SeqCst), 2, "应重建第二个 actor");
+    assert_eq!(
+        board.capability_calls.load(Ordering::SeqCst),
+        3,
+        "恢复重建与显式 reset 各检查一次能力"
+    );
     assert_eq!(worker.actors.detached(), 1);
 
     let gate2 = board.push_gate();
@@ -3573,7 +3587,7 @@ fn persistent_actor_hangs_are_bounded_and_recover_after_release() {
     );
     assert!(gate2.wait_entered(Duration::from_secs(1)));
     assert_eq!(worker.actors.detached(), session::MAX_DETACHED_ACTORS);
-    assert_eq!(board.read_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(board.read_calls.load(Ordering::SeqCst), 3);
 
     let capabilities_before = board.capability_calls.load(Ordering::SeqCst);
     let reads_before = board.read_calls.load(Ordering::SeqCst);
@@ -3606,7 +3620,7 @@ fn persistent_actor_hangs_are_bounded_and_recover_after_release() {
     worker.clipboard_actor_reset().unwrap();
     assert_eq!(
         board.capability_calls.load(Ordering::SeqCst),
-        3,
+        4,
         "释放后应能自动重建恢复"
     );
     assert_eq!(worker.clipboard_actor_next().unwrap(), None);
@@ -3755,4 +3769,164 @@ fn current_path_preserves_unsupported_and_terminates_with_single_platform_error(
     expect_no_event(&share, Duration::from_millis(80));
     drop(worker);
     drop(share);
+}
+
+struct GapBoard {
+    value: Mutex<Option<Content>>,
+    revision: AtomicU64,
+    reads: AtomicUsize,
+    writes: AtomicUsize,
+    gate_read: AtomicUsize,
+    gate: Mutex<Option<Arc<bt_transport::mock::ConnectGate>>>,
+}
+
+impl GapBoard {
+    fn new(content: &str) -> Self {
+        Self {
+            value: Mutex::new(Some(Content::Text(content.into()))),
+            revision: AtomicU64::new(0),
+            reads: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+            gate_read: AtomicUsize::new(0),
+            gate: Mutex::new(None),
+        }
+    }
+
+    fn arm_read_gate(&self, index: usize) -> Arc<bt_transport::mock::ConnectGate> {
+        let gate = Arc::new(bt_transport::mock::ConnectGate::default());
+        *self.gate.lock().unwrap() = Some(gate.clone());
+        self.gate_read.store(index, Ordering::SeqCst);
+        gate
+    }
+
+    fn external_copy(&self, content: Content) {
+        *self.value.lock().unwrap() = Some(content);
+        self.revision.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn value(&self) -> Option<Content> {
+        self.value.lock().unwrap().clone()
+    }
+}
+
+impl Clipboard for GapBoard {
+    fn read(&self) -> Result<Option<Content>, BtError> {
+        let index = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+        if index == self.gate_read.load(Ordering::SeqCst) {
+            let gate = self.gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.wait();
+            }
+        }
+        Ok(self.value.lock().unwrap().clone())
+    }
+
+    fn write(&self, content: Content) -> Result<(), BtError> {
+        *self.value.lock().unwrap() = Some(content);
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn prepare_write(&self, content: Content) -> Result<Box<dyn bt_api::clipboard::PreparedWrite + '_>, BtError> {
+        Ok(bt_api::clipboard::legacy_prepared(self, content))
+    }
+}
+
+#[test]
+fn next_fault_gap_local_copy_is_not_overwritten_by_following_remote_apply() {
+    let root = Scratch::new();
+    let board = Arc::new(GapBoard::new("init"));
+    let gate = board.arm_read_gate(2);
+    let (worker, share) = endpoint(A, board.clone(), &root);
+    let radio = transport(A);
+    let (mut peer, stream) = pipe_pair();
+    peer.set_timeouts(Some(Duration::from_secs(2)), None).unwrap();
+    thread::scope(|scope| {
+        scope.spawn(|| worker.handle(&radio, Box::new(Link(stream, A)), true));
+        let mut hello = [0u8; 8];
+        peer.read_exact(&mut hello).unwrap();
+        assert_eq!(&hello, b"BTCLIP\x01?");
+        peer.write_all(b"BTCLIP\x01!").unwrap();
+        assert_eq!(next_event(&share), ShareEvent::Connected);
+        assert_eq!(board.reads.load(Ordering::SeqCst), 1, "上线基线只读取一次初始内容");
+
+        assert!(gate.wait_entered(Duration::from_secs(1)), "下一次读取应阻塞在故障闸门");
+        let fault = wait(&share, |event| matches!(event, ShareEvent::Error(_)));
+        match fault {
+            ShareEvent::Error(message) => assert!(message.contains("暂时无法读取剪贴板"), "{message}"),
+            other => panic!("故障恢复应先报告暂时读取失败，实际 {other:?}"),
+        }
+        let (kind, payload) = read_wire_frame(&mut peer);
+        assert_eq!(kind, 1, "故障且本地未变化时先发送 Empty");
+        assert!(payload.is_empty());
+
+        board.external_copy(Content::Text("local-after-fault".into()));
+        let local = b"local-after-fault";
+        let stale = b"remote-stale";
+        peer.write_all(&offer_text(stale.len() as u64)).unwrap();
+        let (allow, payload) = read_wire_frame(&mut peer);
+        assert_eq!(allow, 3, "远端文本请求应获 Allow");
+        assert!(payload.is_empty());
+        peer.write_all(&frame(8, stale)).unwrap();
+        peer.write_all(&frame(9, &(stale.len() as u64).to_le_bytes())).unwrap();
+        let (complete, payload) = read_wire_frame(&mut peer);
+        assert_eq!(complete, 10, "冲突拒绝也必须完成协议收尾");
+        assert_eq!(payload, vec![1, 1], "本地新复制优先，远端 Apply 必须失败关闭");
+        assert_eq!(
+            board.value(),
+            Some(Content::Text("local-after-fault".into())),
+            "remote-stale 不得覆盖故障间隙的本地新复制"
+        );
+        assert_eq!(board.writes.load(Ordering::SeqCst), 0, "拒绝冲突时不得触达底层写入");
+
+        let conflict = wait(&share, |event| matches!(event, ShareEvent::Error(_)));
+        match conflict {
+            ShareEvent::Error(message) => assert!(message.contains("剪贴板更新冲突"), "{message}"),
+            other => panic!("远端 Apply 冲突应报告剪贴板更新冲突，实际 {other:?}"),
+        }
+
+        let (kind, offer) = read_wire_frame(&mut peer);
+        assert_eq!(kind, 2, "下一轮应把间隙本地新复制作为正常 Offer 上报");
+        assert_eq!(offer.len(), 13);
+        assert_eq!(offer[0], 0, "本地新复制是文本");
+        assert_eq!(u64::from_le_bytes(offer[1..9].try_into().unwrap()), local.len() as u64);
+        assert_eq!(&offer[9..13], &0u32.to_le_bytes());
+        peer.write_all(&frame(3, &[])).unwrap();
+        let (kind, data) = read_wire_frame(&mut peer);
+        assert_eq!(kind, 8);
+        assert_eq!(data, local);
+        let (kind, end) = read_wire_frame(&mut peer);
+        assert_eq!(kind, 9);
+        assert_eq!(end, (local.len() as u64).to_le_bytes());
+        peer.write_all(&frame(10, &[0, 0])).unwrap();
+        assert_eq!(
+            wait(&share, |event| {
+                matches!(
+                    event,
+                    ShareEvent::Completed {
+                        sending: true,
+                        kind: Kind::Text,
+                        ..
+                    }
+                )
+            }),
+            ShareEvent::Completed {
+                sending: true,
+                kind: Kind::Text,
+                size: local.len() as u64,
+            },
+            "会话仍健康并能完成本地新内容同步"
+        );
+
+        gate.release();
+        drop(share);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while worker.actors.detached() > 0 {
+            assert!(Instant::now() < deadline, "旧 actor 退出后必须归还 detached 计数");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(worker.actors.detached(), 0);
+    });
+    drop(worker);
 }
