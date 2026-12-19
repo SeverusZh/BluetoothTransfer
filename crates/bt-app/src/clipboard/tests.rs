@@ -3777,6 +3777,9 @@ struct StateBoard {
     prepare_unsupported: AtomicBool,
     prepare_calls: AtomicUsize,
     post_write_copy: Mutex<Option<Content>>,
+    write_error: Mutex<Option<BtError>>,
+    post_write_content: Mutex<Option<Content>>,
+    post_write_revision: Mutex<Option<u64>>,
     fail_reads: AtomicBool,
     snapshot_gate: Mutex<Option<Arc<bt_transport::mock::ConnectGate>>>,
     read_gate: Mutex<Option<Arc<bt_transport::mock::ConnectGate>>>,
@@ -3797,6 +3800,9 @@ impl StateBoard {
             prepare_unsupported: AtomicBool::new(false),
             prepare_calls: AtomicUsize::new(0),
             post_write_copy: Mutex::new(None),
+            write_error: Mutex::new(None),
+            post_write_content: Mutex::new(None),
+            post_write_revision: Mutex::new(None),
             fail_reads: AtomicBool::new(false),
             snapshot_gate: Mutex::new(None),
             read_gate: Mutex::new(None),
@@ -3832,6 +3838,22 @@ impl StateBoard {
 
     fn arm_post_write_copy(&self, content: Content) {
         *self.post_write_copy.lock().unwrap() = Some(content);
+    }
+
+    fn arm_write_error(&self, error: BtError) {
+        *self.write_error.lock().unwrap() = Some(error);
+    }
+
+    fn arm_post_write_content(&self, content: Content) {
+        *self.post_write_content.lock().unwrap() = Some(content);
+    }
+
+    fn arm_post_write_revision(&self, revision: u64) {
+        *self.post_write_revision.lock().unwrap() = Some(revision);
+    }
+
+    fn set_snapshot_error(&self, error: Option<BtError>) {
+        *self.snapshot_error.lock().unwrap() = error;
     }
 
     fn fail_reads(&self) {
@@ -3908,6 +3930,15 @@ impl Clipboard for StateBoard {
     fn write(&self, content: Content) -> Result<(), BtError> {
         *self.value.lock().unwrap() = Some(content);
         self.writes.fetch_add(1, Ordering::SeqCst);
+        if let Some(post_write) = self.post_write_content.lock().unwrap().take() {
+            *self.value.lock().unwrap() = Some(post_write);
+        }
+        if let Some(revision) = self.post_write_revision.lock().unwrap().take() {
+            self.revision_value.store(revision, Ordering::SeqCst);
+        }
+        if let Some(error) = self.write_error.lock().unwrap().take() {
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -4025,7 +4056,7 @@ fn cold_start_apply_lock_none_invalidates_revision_and_next_rebaselines() {
     worker.clipboard_actor_reset().unwrap();
     assert_eq!(board.snapshots(), 0, "冷启动序号基线绝不读取剪贴板内容");
 
-    board.script_revisions(&[Some(1), None]);
+    board.script_revisions(&[Some(1), None, Some(2)]);
     let error = apply_remote_direct(&worker, Content::Text("remote-stale".into())).unwrap_err();
     assert_eq!(error.kind(), BtErrorKind::Busy);
     assert_eq!(error.message(), "剪贴板已更新");
@@ -4037,7 +4068,7 @@ fn cold_start_apply_lock_none_invalidates_revision_and_next_rebaselines() {
     assert_eq!(
         worker.clipboard_actor_next().unwrap(),
         None,
-        "失联后状态退回 Uninitialized，下一次 Next 干净重建基线且绝不外发离线旧内容"
+        "锁内失联后同步重锚新序号基线，下一次 Next 零快照且绝不外发离线旧内容"
     );
     assert_eq!(board.snapshots(), 0, "重建为有序号基线仍零内容读取");
     assert_eq!(worker.clipboard_actor_next().unwrap(), None);
@@ -4136,7 +4167,7 @@ fn unordered_switchback_to_ordered_reanchors_cleanly() {
                 None,
                 "无序号切回有序号时干净重锚且不误发基线内容"
             );
-            assert_eq!(board.snapshots(), 1, "切回有序号只读序号不读快照");
+            assert_eq!(board.snapshots(), 2, "切回有序号经稳定采样比对已知基线，不误发基线内容");
             apply_remote_direct(&worker, Content::Text("remote".into())).unwrap();
             assert_eq!(board.writes(), 1, "干净切回后首次合法 Apply 正常成功");
             assert_eq!(board.value(), Some(Content::Text("remote".into())));
@@ -4238,9 +4269,13 @@ fn post_write_revision_none_read_failure_never_echoes_after_echo_window() {
         None,
         "超过 1 秒回声窗口后以更大递增序号重连也不得把刚写入的远端内容反向回传"
     );
-    assert_eq!(board.snapshots(), 0, "写后 None 转 Unordered 后重启有序号也不读取内容");
+    assert_eq!(
+        board.snapshots(),
+        1,
+        "写后 None 转 Unordered 切回有序号时采样比对已知基线且绝不回传远端内容"
+    );
     assert_eq!(worker.clipboard_actor_next().unwrap(), None);
-    assert_eq!(board.snapshots(), 0);
+    assert_eq!(board.snapshots(), 1);
 
     board.external_copy(Content::Text("local-next".into()));
     assert_eq!(
@@ -4344,6 +4379,229 @@ fn ordered_next_drift_or_none_resets_to_uninitialized_and_recovers_cleanly() {
     );
     drop(share);
     drop(worker);
+}
+
+#[test]
+fn ordered_sample_before_none_does_not_keep_old_revision_on_snapshot_error() {
+    for snapshot_error in [
+        BtError::new(BtErrorKind::Io, "读取剪贴板失败"),
+        BtError::timeout("读取剪贴板超时"),
+    ] {
+        let root = Scratch::new();
+        let board = Arc::new(StateBoard::new(Some("offline-old")));
+        board.set_revision(1);
+        let (worker, share) = endpoint(A, board.clone(), &root);
+        worker.clipboard_actor_reset().unwrap();
+
+        board.external_copy(Content::Text("gap-copy".into()));
+        board.set_snapshot_error(Some(snapshot_error));
+        board.script_revisions(&[Some(2), None]);
+        assert_eq!(
+            worker.clipboard_actor_next().unwrap(),
+            None,
+            "采样前 before 为 None 必须立即退回 Uninitialized 且不得上抛快照错误"
+        );
+        assert_eq!(board.snapshots(), 0, "before 为 None 时绝不调用 snapshot()");
+        assert_eq!(board.value(), Some(Content::Text("gap-copy".into())));
+
+        board.set_snapshot_error(None);
+        board.set_revision(3);
+        assert_eq!(
+            worker.clipboard_actor_next().unwrap(),
+            None,
+            "X11 重连后只建立干净基线，不得把间隙复制 C 当正常变化 Offer"
+        );
+        assert_eq!(board.snapshots(), 0, "重连有序号基线仍零快照读取");
+        assert_eq!(worker.clipboard_actor_next().unwrap(), None);
+        assert_eq!(board.snapshots(), 0);
+
+        board.external_copy(Content::Text("new-local".into()));
+        assert_eq!(
+            worker.clipboard_actor_next().unwrap(),
+            Some(Content::Text("new-local".into())),
+            "干净基线建立后的新本地复制正常 Offer"
+        );
+        assert_eq!(board.snapshots(), 1);
+        assert_eq!(worker.clipboard_actor_next().unwrap(), None);
+        drop(share);
+        drop(worker);
+    }
+}
+
+#[test]
+fn unordered_post_write_different_local_b_is_offered_once_after_ordered_reconnect() {
+    for reconnect_revision in [7, 8] {
+        let root = Scratch::new();
+        let board = Arc::new(StateBoard::new(Some("init")));
+        board.set_revision_enabled(false);
+        let (worker, share) = endpoint(A, board.clone(), &root);
+        worker.clipboard_actor_reset().unwrap();
+        assert_eq!(board.snapshots(), 1, "无序号基线读取一次严格快照");
+
+        if reconnect_revision == 7 {
+            board.set_revision_enabled(true);
+            board.set_revision(7);
+            board.script_revisions(&[None, Some(7)]);
+        }
+        board.arm_post_write_copy(Content::Text("B".into()));
+        apply_remote_direct(&worker, Content::Text("A".into())).unwrap();
+        assert_eq!(board.writes(), 1);
+        assert_eq!(board.value(), Some(Content::Text("B".into())));
+
+        if reconnect_revision == 8 {
+            board.set_revision_enabled(true);
+            board.set_revision(8);
+        }
+        let error = apply_remote_direct(&worker, Content::Text("remote-must-not-write".into())).unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Busy);
+        assert_eq!(error.message(), "剪贴板已更新");
+        assert_eq!(board.writes(), 1, "抢先 Apply 必须零写入且不覆写本地新复制 B");
+        assert_eq!(board.value(), Some(Content::Text("B".into())));
+
+        assert_eq!(
+            worker.clipboard_actor_next().unwrap(),
+            Some(Content::Text("B".into())),
+            "无序号切回有序号必须比对已知基线并 Offer 本地 B 恰好一次"
+        );
+        assert_eq!(
+            worker.clipboard_actor_next().unwrap(),
+            None,
+            "不得回传写入的 A，也不得重复 Offer B"
+        );
+        drop(share);
+        drop(worker);
+    }
+}
+
+#[test]
+fn healthy_actor_maybe_applied_offers_local_b_and_suppresses_same_written() {
+    for ordered in [true, false] {
+        for local_copy in [Some(Content::Text("B".into())), None] {
+            let root = Scratch::new();
+            let board = Arc::new(StateBoard::new(Some("old")));
+            if ordered {
+                board.set_revision(1);
+            } else {
+                board.set_revision_enabled(false);
+            }
+            let (worker, share) = endpoint(A, board.clone(), &root);
+            worker.clipboard_actor_reset().unwrap();
+
+            board.arm_write_error(BtError::busy("剪贴板占用复核失败").with_maybe_applied());
+            if local_copy.is_some() {
+                board.arm_post_write_content(Content::Text("B".into()));
+            }
+            if ordered {
+                board.arm_post_write_revision(2);
+            }
+            let error = apply_remote_direct(&worker, Content::Text("A".into())).unwrap_err();
+            assert_eq!(error.kind(), BtErrorKind::Busy);
+            assert!(error.maybe_applied(), "健康 actor 写回复核失败必须保留可能已应用语义");
+            assert_eq!(board.writes(), 1);
+            assert_eq!(
+                board.value(),
+                Some(local_copy.clone().unwrap_or_else(|| Content::Text("A".into())))
+            );
+            if local_copy.is_some() {
+                assert_eq!(
+                    worker.clipboard_actor_next().unwrap(),
+                    Some(Content::Text("B".into())),
+                    "健康 actor maybe_applied 不得清空既有基线并吞掉本地 B"
+                );
+                assert_eq!(worker.clipboard_actor_next().unwrap(), None, "B 恰好一次且不回传 A");
+            } else {
+                assert_eq!(
+                    worker.clipboard_actor_next().unwrap(),
+                    None,
+                    "剪贴板仍为刚写入的 A 时必须由 suppressed 抑制，不得反向回传 A"
+                );
+                assert_eq!(worker.clipboard_actor_next().unwrap(), None);
+            }
+            drop(share);
+            drop(worker);
+        }
+    }
+
+    for local_copy in [Some(Content::Text("B".into())), None] {
+        let root = Scratch::new();
+        let board = Arc::new(StateBoard::new(Some("old")));
+        board.set_revision(1);
+        let (worker, share) = endpoint(A, board.clone(), &root);
+        worker.clipboard_actor_reset().unwrap();
+
+        board.fail_reads();
+        if local_copy.is_some() {
+            board.arm_post_write_content(Content::Text("B".into()));
+        }
+        board.arm_post_write_revision(2);
+        apply_remote_direct(&worker, Content::Text("A".into())).unwrap();
+        assert_eq!(board.writes(), 1);
+        if local_copy.is_some() {
+            assert_eq!(board.value(), Some(Content::Text("B".into())));
+            let error = apply_remote_direct(&worker, Content::Text("remote-must-not-write".into())).unwrap_err();
+            assert_eq!(error.kind(), BtErrorKind::Busy);
+            assert_eq!(error.message(), "剪贴板已更新");
+            assert_eq!(board.writes(), 1, "回读临时失败不得消费 B 的序号，抢先 Apply 不覆写 B");
+            assert_eq!(board.value(), Some(Content::Text("B".into())));
+            assert_eq!(
+                worker.clipboard_actor_next().unwrap(),
+                Some(Content::Text("B".into())),
+                "下轮 Next 必须正常 Offer B 恰好一次"
+            );
+            assert_eq!(
+                worker.clipboard_actor_next().unwrap(),
+                None,
+                "不回传写入的 A 且 B 不重复"
+            );
+        } else {
+            assert_eq!(board.value(), Some(Content::Text("A".into())));
+            let error = apply_remote_direct(&worker, Content::Text("remote-must-not-write".into())).unwrap_err();
+            assert_eq!(error.kind(), BtErrorKind::Busy);
+            assert_eq!(board.writes(), 1, "保留旧有序号使抢先 Apply 拒写");
+            thread::sleep(Duration::from_millis(1100));
+            board.set_revision(3);
+            assert_eq!(
+                worker.clipboard_actor_next().unwrap(),
+                None,
+                "即使超过 1 秒回声窗口，回读临时失败保留的 suppressed 仍抑制刚写入的 A"
+            );
+            assert_eq!(worker.clipboard_actor_next().unwrap(), None);
+        }
+        drop(share);
+        drop(worker);
+    }
+}
+
+#[test]
+fn ordered_apply_observer_lost_rebaselines_in_one_busy() {
+    for lock_inside in [false, true] {
+        let root = Scratch::new();
+        let board = Arc::new(StateBoard::new(Some("old")));
+        board.set_revision(1);
+        let (worker, share) = endpoint(A, board.clone(), &root);
+        worker.clipboard_actor_reset().unwrap();
+
+        if lock_inside {
+            board.script_revisions(&[Some(1), None]);
+        } else {
+            board.script_revisions(&[None]);
+        }
+        let error = apply_remote_direct(&worker, Content::Text("remote-write".into())).unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Busy);
+        assert_eq!(error.message(), "剪贴板已更新");
+        assert_eq!(board.writes(), 0, "观察者失联首次 Apply 必须 fail-closed 零写入");
+        assert_eq!(board.value(), Some(Content::Text("old".into())));
+
+        apply_remote_direct(&worker, Content::Text("remote-write".into())).unwrap();
+        assert_eq!(
+            board.writes(),
+            1,
+            "同步重建基线后第二次 Apply 必须直接成功，不得连续两次 Busy"
+        );
+        assert_eq!(board.value(), Some(Content::Text("remote-write".into())));
+        drop(share);
+        drop(worker);
+    }
 }
 
 struct X11ResetBoard {

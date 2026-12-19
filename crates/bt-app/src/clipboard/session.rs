@@ -866,25 +866,25 @@ pub(super) enum WatchMode {
 
 const STABLE_SAMPLE_ATTEMPTS: u32 = 3;
 
-enum StableSample {
+enum StableOrderedSample {
     Stable { rev: u64, snapshot: Snapshot },
-    Unstable,
+    LostOrUnstable,
 }
 
-fn sample_stable_ordered(clipboard: &Arc<dyn Clipboard>) -> Result<StableSample, BtError> {
+fn sample_stable_ordered(clipboard: &Arc<dyn Clipboard>) -> Result<StableOrderedSample, BtError> {
     for _ in 0..STABLE_SAMPLE_ATTEMPTS {
-        let before = clipboard.revision();
+        let Some(before) = clipboard.revision() else {
+            return Ok(StableOrderedSample::LostOrUnstable);
+        };
         let snapshot = clipboard.snapshot()?;
-        let after = clipboard.revision();
-        match (before, after) {
-            (Some(left), Some(right)) if left == right => {
-                return Ok(StableSample::Stable { rev: left, snapshot });
-            }
-            (Some(_), Some(_)) => {}
-            _ => return Ok(StableSample::Unstable),
+        let Some(after) = clipboard.revision() else {
+            return Ok(StableOrderedSample::LostOrUnstable);
+        };
+        if before == after {
+            return Ok(StableOrderedSample::Stable { rev: before, snapshot });
         }
     }
-    Ok(StableSample::Unstable)
+    Ok(StableOrderedSample::LostOrUnstable)
 }
 
 #[derive(Clone, Debug)]
@@ -929,6 +929,15 @@ impl Watch {
         Ok(())
     }
 
+    fn rebaseline_after_loss(&mut self, clipboard: &Arc<dyn Clipboard>) -> Result<(), BtError> {
+        self.mode = WatchMode::Uninitialized;
+        match self.baseline(clipboard) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == BtErrorKind::Unsupported => Err(error),
+            Err(_) => Ok(()),
+        }
+    }
+
     fn sync(&self) -> WatchSync {
         WatchSync {
             suppressed: self.suppressed.clone(),
@@ -955,13 +964,13 @@ impl Watch {
                     Ok(None)
                 }
                 Some(_) => match sample_stable_ordered(&self.clipboard)? {
-                    StableSample::Stable { rev, snapshot } => {
+                    StableOrderedSample::Stable { rev, snapshot } => {
                         self.mode = WatchMode::Ordered { rev };
                         let content = content_from_snapshot(&snapshot);
                         self.expire_echo();
                         Ok(self.finish_observed(content))
                     }
-                    StableSample::Unstable => {
+                    StableOrderedSample::LostOrUnstable => {
                         self.mode = WatchMode::Uninitialized;
                         self.expire_echo();
                         Ok(None)
@@ -969,11 +978,23 @@ impl Watch {
                 },
             },
             WatchMode::Unordered { baseline } => match self.clipboard.revision() {
-                Some(rev) => {
-                    self.mode = WatchMode::Ordered { rev };
-                    self.expire_echo();
-                    Ok(None)
-                }
+                Some(_) => match sample_stable_ordered(&self.clipboard)? {
+                    StableOrderedSample::Stable { rev, snapshot } => {
+                        self.mode = WatchMode::Ordered { rev };
+                        if snapshot_matches(Some(&baseline), &snapshot) {
+                            self.expire_echo();
+                            Ok(None)
+                        } else {
+                            let content = content_from_snapshot(&snapshot);
+                            self.expire_echo();
+                            Ok(self.finish_observed(content))
+                        }
+                    }
+                    StableOrderedSample::LostOrUnstable => {
+                        self.expire_echo();
+                        Ok(None)
+                    }
+                },
                 None => {
                     let snapshot = self.clipboard.snapshot()?;
                     if snapshot_matches(Some(&baseline), &snapshot) {
@@ -1056,7 +1077,7 @@ impl Watch {
             }
             WatchMode::Ordered { rev } => match clipboard.revision() {
                 None => {
-                    self.mode = WatchMode::Uninitialized;
+                    self.rebaseline_after_loss(&clipboard)?;
                     return Err(BtError::busy("剪贴板已更新"));
                 }
                 Some(current) if current != rev => {
@@ -1065,8 +1086,12 @@ impl Watch {
                 Some(_) => ApplyPath::Ordered(rev),
             },
             WatchMode::Unordered { baseline } => match clipboard.revision() {
-                Some(rev) => {
-                    self.mode = WatchMode::Ordered { rev };
+                Some(_) => {
+                    if let StableOrderedSample::Stable { rev, snapshot } = sample_stable_ordered(&clipboard)? {
+                        if snapshot_matches(Some(&baseline), &snapshot) {
+                            self.mode = WatchMode::Ordered { rev };
+                        }
+                    }
                     return Err(BtError::busy("剪贴板已更新"));
                 }
                 None => ApplyPath::Unordered(baseline),
@@ -1131,13 +1156,20 @@ impl Watch {
         drop(prepared);
         drop(guard);
         if let Err(error) = result {
-            if observer_lost.get() {
-                self.mode = WatchMode::Uninitialized;
-            }
             if error.maybe_applied() {
+                let written_snapshot = Snapshot::from_content(Some(&written));
                 self.echo = Some((written.clone(), Instant::now()));
                 self.suppressed = Some(written);
-                self.mode = WatchMode::Uninitialized;
+                if matches!(self.mode, WatchMode::Unordered { .. }) {
+                    self.mode = WatchMode::Unordered {
+                        baseline: written_snapshot,
+                    };
+                }
+                return Err(error);
+            }
+            if observer_lost.get() {
+                self.rebaseline_after_loss(&clipboard)?;
+                return Err(BtError::busy("剪贴板已更新"));
             }
             return Err(error);
         }
@@ -1153,14 +1185,22 @@ impl Watch {
             }
         }
         let written_snapshot = Snapshot::from_content(Some(&written));
+        let readback_error = readback.is_err();
         let different_readback = matches!(&readback, Ok(Some(current)) if current != &written);
         match post_rev {
             Some(new_rev) => {
-                if different_readback {
-                    let keep_old_rev = matches!(
-                        &self.mode,
-                        WatchMode::Ordered { rev: old_rev } if *old_rev != new_rev
-                    );
+                let keep_old_rev = matches!(
+                    &self.mode,
+                    WatchMode::Ordered { rev: old_rev } if *old_rev != new_rev
+                );
+                if readback_error {
+                    self.suppressed = Some(written.clone());
+                    if !keep_old_rev {
+                        self.mode = WatchMode::Unordered {
+                            baseline: written_snapshot,
+                        };
+                    }
+                } else if different_readback {
                     if !keep_old_rev {
                         self.mode = WatchMode::Unordered {
                             baseline: written_snapshot,
@@ -2344,21 +2384,32 @@ mod tests {
         assert_eq!(board.writes.load(Ordering::SeqCst), 1);
         assert_eq!(watch.suppressed, Some(Content::Text("远端".into())));
         assert!(watch.echo.is_some());
-        assert_eq!(watch.mode, WatchMode::Uninitialized);
+        assert_eq!(
+            watch.mode,
+            WatchMode::Unordered {
+                baseline: Snapshot::Text("远端".into())
+            },
+            "健康 actor maybe_applied 保留写前模式并改以已写内容为无序号基线"
+        );
 
         *board.snapshot.lock().unwrap() = Err(BtError::new(BtErrorKind::Io, "读取失败"));
         let error = watch.next().unwrap_err();
         assert_eq!(error.kind(), BtErrorKind::Io, "读取失败当轮不得 Offer 旧内容");
-        assert_eq!(watch.mode, WatchMode::Uninitialized);
-        assert_eq!(watch.suppressed, Some(Content::Text("远端".into())));
-        assert!(watch.echo.is_some(), "读取失败不得清掉 echo 抑制状态");
-
-        *board.snapshot.lock().unwrap() = Ok(Snapshot::Text("旧内容".into()));
-        assert_eq!(watch.next().unwrap(), None, "恢复基线时只建立基线，不得反向 Offer");
         assert_eq!(
             watch.mode,
             WatchMode::Unordered {
-                baseline: Snapshot::Text("旧内容".into())
+                baseline: Snapshot::Text("远端".into())
+            }
+        );
+        assert_eq!(watch.suppressed, Some(Content::Text("远端".into())));
+        assert!(watch.echo.is_some(), "读取失败不得清掉 echo 抑制状态");
+
+        *board.snapshot.lock().unwrap() = Ok(Snapshot::Text("远端".into()));
+        assert_eq!(watch.next().unwrap(), None, "恢复为已写基线时不得反向 Offer 回声");
+        assert_eq!(
+            watch.mode,
+            WatchMode::Unordered {
+                baseline: Snapshot::Text("远端".into())
             }
         );
         assert_eq!(watch.suppressed, Some(Content::Text("远端".into())));
