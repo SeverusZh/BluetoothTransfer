@@ -901,6 +901,7 @@ pub(super) struct Watch {
     pub(super) baseline_snapshot: Option<Snapshot>,
     anchor: CrossThreadAnchor,
     pending: Option<Snapshot>,
+    local_change_observed: bool,
     echo: Option<(Content, Instant)>,
     suppressed: Option<Content>,
 }
@@ -930,6 +931,7 @@ impl Watch {
             baseline_snapshot,
             anchor,
             pending: None,
+            local_change_observed: false,
             echo: None,
             suppressed: None,
         })
@@ -948,6 +950,7 @@ impl Watch {
             baseline_snapshot,
             anchor: CrossThreadAnchor::Known(snapshot),
             pending: None,
+            local_change_observed: false,
             echo: None,
             suppressed: None,
         }
@@ -1004,6 +1007,7 @@ impl Watch {
                 }
             }
         }
+        watch.local_change_observed = pending.is_some();
         watch.pending = pending;
         Ok((watch, allowed))
     }
@@ -1035,6 +1039,7 @@ impl Watch {
         };
         if differs {
             self.pending = Some(snapshot);
+            self.local_change_observed = true;
         }
     }
 
@@ -1044,6 +1049,7 @@ impl Watch {
             self.expire_echo();
             if let Some(pending) = self.pending.take() {
                 self.anchor = CrossThreadAnchor::Known(pending.clone());
+                self.local_change_observed = false;
                 return Ok(self.finish_observed(content_from_snapshot(&pending)));
             }
             return Ok(None);
@@ -1073,24 +1079,21 @@ impl Watch {
             self.baseline_snapshot = Some(snapshot.clone());
             self.value = content_from_snapshot(&snapshot);
             self.anchor = CrossThreadAnchor::Known(snapshot.clone());
+            let observed_change = pending.is_some() || self.local_change_observed;
+            self.local_change_observed = false;
             self.expire_echo();
-            if pending
-                .as_ref()
-                .is_some_and(|pending| snapshot_matches(Some(pending), &snapshot))
-            {
-                return Ok(self.finish_observed(content_from_snapshot(&snapshot)));
-            }
-            if pending.is_some() {
+            if observed_change {
                 return Ok(self.finish_observed(content_from_snapshot(&snapshot)));
             }
             return Ok(None);
         }
         if poll_snapshot_unchanged(self.baseline_snapshot.as_ref(), &snapshot) {
             self.anchor = CrossThreadAnchor::Known(snapshot.clone());
-            if pending
+            let matched = pending
                 .as_ref()
-                .is_some_and(|pending| snapshot_matches(Some(pending), &snapshot))
-            {
+                .is_some_and(|pending| snapshot_matches(Some(pending), &snapshot));
+            self.local_change_observed = false;
+            if matched {
                 let content = content_from_snapshot(&snapshot);
                 self.value = content.clone();
                 self.expire_echo();
@@ -1103,6 +1106,7 @@ impl Watch {
         let content = content_from_snapshot(&snapshot);
         self.value = content.clone();
         self.anchor = CrossThreadAnchor::Known(snapshot);
+        self.local_change_observed = false;
         self.expire_echo();
         Ok(self.finish_observed(content))
     }
@@ -1121,17 +1125,20 @@ impl Watch {
                         self.anchor = CrossThreadAnchor::Known(snapshot.clone());
                         self.baseline_snapshot = None;
                         self.value = None;
+                        self.local_change_observed = false;
                         self.expire_echo();
                         return Ok(self.finish_observed(content_from_snapshot(&snapshot)));
                     }
+                    let local_change = self.local_change_observed || pending.is_some();
                     let known = matches!(self.anchor, CrossThreadAnchor::Known(_));
                     let unchanged = anchor_matches(&self.anchor, &snapshot);
                     self.revision = Some(revision);
                     self.anchor = CrossThreadAnchor::Known(snapshot.clone());
                     self.baseline_snapshot = None;
                     self.value = None;
+                    self.local_change_observed = false;
                     self.expire_echo();
-                    if known && !unchanged {
+                    if (known && !unchanged) || local_change {
                         return Ok(self.finish_observed(content_from_snapshot(&snapshot)));
                     }
                     Ok(None)
@@ -1170,6 +1177,7 @@ impl Watch {
     }
 
     fn next_ordered_changed(&mut self) -> Result<Option<Content>, BtError> {
+        self.local_change_observed = true;
         match sample_stable_state(&self.clipboard, STABLE_SAMPLE_ATTEMPTS)? {
             StableSample::Stable(state) => match state.revision {
                 Some(revision) => {
@@ -1183,6 +1191,7 @@ impl Watch {
                         self.anchor = CrossThreadAnchor::Known(snapshot.clone());
                         self.baseline_snapshot = None;
                         self.value = None;
+                        self.local_change_observed = false;
                         self.expire_echo();
                         return Ok(self.finish_observed(content_from_snapshot(&snapshot)));
                     }
@@ -1190,6 +1199,7 @@ impl Watch {
                     self.anchor = CrossThreadAnchor::Known(snapshot.clone());
                     self.baseline_snapshot = None;
                     self.value = None;
+                    self.local_change_observed = false;
                     self.expire_echo();
                     Ok(self.finish_observed(content_from_snapshot(&snapshot)))
                 }
@@ -1267,7 +1277,7 @@ impl Watch {
         if observed_revision.is_none() {
             self.invalidate_revision_preserve();
         }
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.local_change_observed {
             return Err(BtError::busy("剪贴板已更新"));
         }
         if self.revision.is_none() {
@@ -1276,6 +1286,7 @@ impl Watch {
                 if !anchor_matches(&self.anchor, &snapshot) {
                     if gap_shareable(&self.anchor, &snapshot).is_some() && self.pending.is_none() {
                         self.pending = Some(snapshot);
+                        self.local_change_observed = true;
                     }
                     return Err(BtError::busy("剪贴板已更新"));
                 }
@@ -1356,6 +1367,7 @@ impl Watch {
                 if let Some(snapshot) = mismatched.borrow_mut().take() {
                     if gap_shareable(&self.anchor, &snapshot).is_some() && self.pending.is_none() {
                         self.pending = Some(snapshot);
+                        self.local_change_observed = true;
                     }
                 }
             }
@@ -1369,35 +1381,51 @@ impl Watch {
         drop(guard);
         self.suppressed = None;
         self.pending = None;
+        self.local_change_observed = false;
         let written_snapshot = Snapshot::from_content(Some(&written));
         if self.revision.is_none() {
-            self.value = Some(written.clone());
+            self.value = Some(written);
             self.baseline_snapshot = Some(written_snapshot.clone());
             self.anchor = CrossThreadAnchor::Known(written_snapshot);
-        } else {
-            let revision = self.clipboard.revision();
-            match self.clipboard.read() {
-                Ok(read) => {
-                    if read.as_ref() == Some(&written) {
-                        if revision.is_none() {
-                            self.revision = None;
-                            self.value = Some(written.clone());
-                            self.baseline_snapshot = Some(written_snapshot.clone());
-                        } else {
-                            self.revision = revision;
-                        }
-                    }
-                }
-                Err(error) if error.kind() == BtErrorKind::Unsupported => {
-                    self.echo = Some((written.clone(), Instant::now()));
-                    self.suppressed = Some(written);
-                    self.anchor = CrossThreadAnchor::Unknown;
-                    return Err(error.with_maybe_applied());
-                }
-                Err(_) => {}
+            return Ok(());
+        }
+        let revision = self.clipboard.revision();
+        let read = self.clipboard.read();
+        if let Err(error) = &read {
+            if error.kind() == BtErrorKind::Unsupported {
+                self.echo = Some((written.clone(), Instant::now()));
+                self.suppressed = Some(written);
+                self.anchor = CrossThreadAnchor::Unknown;
+                return Err(error.clone().with_maybe_applied());
             }
-            self.echo = Some((written, Instant::now()));
-            self.anchor = CrossThreadAnchor::Known(written_snapshot);
+        }
+        let read_back = matches!(&read, Ok(current) if current.as_ref() == Some(&written));
+        self.echo = Some((written.clone(), Instant::now()));
+        self.anchor = CrossThreadAnchor::Known(written_snapshot.clone());
+        if read_back {
+            match revision {
+                Some(revision) => {
+                    self.revision = Some(revision);
+                    self.value = None;
+                    self.baseline_snapshot = None;
+                }
+                None => {
+                    self.revision = None;
+                    self.value = Some(written);
+                    self.baseline_snapshot = Some(written_snapshot);
+                }
+            }
+            return Ok(());
+        }
+        self.revision = None;
+        self.baseline_snapshot = Some(written_snapshot);
+        self.value = None;
+        if let Ok(Some(current)) = read {
+            let snapshot = Snapshot::from_content(Some(&current));
+            self.local_change_observed = true;
+            if content_from_snapshot(&snapshot).is_some() {
+                self.pending = Some(snapshot);
+            }
         }
         Ok(())
     }

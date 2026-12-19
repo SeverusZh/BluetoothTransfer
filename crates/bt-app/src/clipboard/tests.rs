@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::Instant;
@@ -4518,6 +4518,249 @@ fn recover_next_samples_stable_revision_after_gap_copy_and_does_not_repeat_offer
     assert_eq!(board.reads(), reads, "序号未变的下一轮 Next 不得读取快照");
     old_gate.release();
     wait_no_detached(&worker);
+    drop(share);
+    drop(worker);
+}
+
+struct BoundaryBoard {
+    value: Mutex<Option<Content>>,
+    writes: AtomicUsize,
+    snapshots: AtomicUsize,
+    revision_value: AtomicU64,
+    revision_queue: Mutex<std::collections::VecDeque<Option<u64>>>,
+    post_write_copy: Mutex<Option<Content>>,
+    fail_reads: AtomicBool,
+}
+
+impl BoundaryBoard {
+    fn new(content: &str) -> Self {
+        Self {
+            value: Mutex::new(Some(Content::Text(content.into()))),
+            writes: AtomicUsize::new(0),
+            snapshots: AtomicUsize::new(0),
+            revision_value: AtomicU64::new(0),
+            revision_queue: Mutex::new(std::collections::VecDeque::new()),
+            post_write_copy: Mutex::new(None),
+            fail_reads: AtomicBool::new(false),
+        }
+    }
+
+    fn external_copy(&self, content: Content) {
+        *self.value.lock().unwrap() = Some(content);
+        self.revision_value.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn set_revision(&self, revision: u64) {
+        self.revision_value.store(revision, Ordering::SeqCst);
+    }
+
+    fn script_revisions(&self, entries: &[Option<u64>]) {
+        let mut queue = self.revision_queue.lock().unwrap();
+        queue.clear();
+        queue.extend(entries.iter().copied());
+    }
+
+    fn arm_post_write_copy(&self, content: Content) {
+        *self.post_write_copy.lock().unwrap() = Some(content);
+    }
+
+    fn fail_reads(&self) {
+        self.fail_reads.store(true, Ordering::SeqCst);
+    }
+
+    fn writes(&self) -> usize {
+        self.writes.load(Ordering::SeqCst)
+    }
+
+    fn snapshots(&self) -> usize {
+        self.snapshots.load(Ordering::SeqCst)
+    }
+
+    fn value(&self) -> Option<Content> {
+        self.value.lock().unwrap().clone()
+    }
+}
+
+impl Clipboard for BoundaryBoard {
+    fn revision(&self) -> Option<u64> {
+        let mut queue = self.revision_queue.lock().unwrap();
+        if let Some(entry) = queue.pop_front() {
+            return entry;
+        }
+        Some(self.revision_value.load(Ordering::SeqCst))
+    }
+
+    fn snapshot(&self) -> Result<Snapshot, BtError> {
+        self.snapshots.fetch_add(1, Ordering::SeqCst);
+        Ok(Snapshot::from_content(self.value.lock().unwrap().as_ref()))
+    }
+
+    fn read(&self) -> Result<Option<Content>, BtError> {
+        if self.fail_reads.load(Ordering::SeqCst) {
+            return Err(BtError::internal("读取剪贴板失败"));
+        }
+        if let Some(content) = self.post_write_copy.lock().unwrap().take() {
+            *self.value.lock().unwrap() = Some(content.clone());
+            return Ok(Some(content));
+        }
+        Ok(self.value.lock().unwrap().clone())
+    }
+
+    fn write(&self, content: Content) -> Result<(), BtError> {
+        *self.value.lock().unwrap() = Some(content);
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn prepare_write(&self, content: Content) -> Result<Box<dyn bt_api::clipboard::PreparedWrite + '_>, BtError> {
+        Ok(bt_api::clipboard::legacy_prepared(self, content))
+    }
+}
+
+#[test]
+fn unknown_startup_hanging_local_copy_reports_latest_after_recovery_once() {
+    let root = Scratch::new();
+    let board = Arc::new(BoundaryBoard::new("offline-old"));
+    let (worker, share) = endpoint(A, board.clone(), &root);
+    worker.clipboard_actor_reset().unwrap();
+
+    board.external_copy(Content::Text("B".into()));
+    board.script_revisions(&[Some(1), Some(1), None]);
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        None,
+        "初始 Unknown 锚点复查遇 ObserverLost 时只挂起 pending，不带着旧序号上报"
+    );
+
+    board.external_copy(Content::Text("C".into()));
+    let error = apply_remote_direct(&worker, Content::Text("remote-stale".into())).unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Busy);
+    assert_eq!(error.message(), "剪贴板已更新");
+    assert_eq!(board.writes(), 0, "已观测变更挂起时远端 Apply 不得覆写最新复制 C");
+    assert_eq!(board.value(), Some(Content::Text("C".into())));
+
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("C".into())),
+        "恢复后必须把最新本机复制 C 当作启动后变更恰好上报一次"
+    );
+    let snapshots = board.snapshots();
+    assert_eq!(worker.clipboard_actor_next().unwrap(), None, "C 上报后不得重复发送");
+    assert_eq!(board.snapshots(), snapshots, "序号未变时不得重复读取快照");
+    assert_eq!(board.value(), Some(Content::Text("C".into())));
+    drop(share);
+    drop(worker);
+}
+
+#[test]
+fn unknown_startup_drifting_samples_reports_stable_latest_once() {
+    let root = Scratch::new();
+    let board = Arc::new(BoundaryBoard::new("offline-old"));
+    let (worker, share) = endpoint(A, board.clone(), &root);
+    worker.clipboard_actor_reset().unwrap();
+
+    board.external_copy(Content::Text("C".into()));
+    board.set_revision(10);
+    board.script_revisions(&[Some(1), Some(2), Some(3), Some(4), Some(5), Some(6), Some(7)]);
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        None,
+        "3 次稳定采样持续漂移时返回 Ok(None) 延迟到下一轮"
+    );
+    assert_eq!(board.snapshots(), 3, "持续漂移必须耗尽 3 次有界采样");
+
+    let error = apply_remote_direct(&worker, Content::Text("remote-stale".into())).unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Busy);
+    assert_eq!(error.message(), "剪贴板已更新");
+    assert_eq!(board.writes(), 0, "漂移清序号后仍保留已观测变更证据并拒绝远端覆写");
+    assert_eq!(board.value(), Some(Content::Text("C".into())));
+
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("C".into())),
+        "下一轮稳定采样到 C 时必须恰好上报一次"
+    );
+    let snapshots = board.snapshots();
+    assert_eq!(worker.clipboard_actor_next().unwrap(), None, "C 上报后不得重复发送");
+    assert_eq!(board.snapshots(), snapshots);
+    drop(share);
+    drop(worker);
+}
+
+#[test]
+fn post_write_revision_none_with_local_copy_invalidates_stale_revision() {
+    let root = Scratch::new();
+    let board = Arc::new(BoundaryBoard::new("init"));
+    let (worker, share) = endpoint(A, board.clone(), &root);
+    worker.clipboard_actor_reset().unwrap();
+    board.external_copy(Content::Text("init".into()));
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("init".into())),
+        "先建立已知内容锚点与序号 1"
+    );
+
+    board.arm_post_write_copy(Content::Text("B".into()));
+    board.script_revisions(&[Some(1), Some(1), None]);
+    apply_remote_direct(&worker, Content::Text("remote-write".into())).unwrap();
+    assert_eq!(board.writes(), 1);
+    assert_eq!(board.value(), Some(Content::Text("B".into())));
+
+    board.set_revision(1);
+    let error = apply_remote_direct(&worker, Content::Text("remote-stale".into())).unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Busy);
+    assert_eq!(error.message(), "剪贴板已更新");
+    assert_eq!(board.writes(), 1, "写后旧序号已作废，重连归 1 也不得覆写本地新复制 B");
+    assert_eq!(board.value(), Some(Content::Text("B".into())));
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("B".into())),
+        "本地新复制 B 必须在重连归 1 后正常上报"
+    );
+    let snapshots = board.snapshots();
+    assert_eq!(worker.clipboard_actor_next().unwrap(), None);
+    assert_eq!(board.snapshots(), snapshots);
+    drop(share);
+    drop(worker);
+}
+
+#[test]
+fn post_write_revision_none_with_read_failure_never_echoes_after_echo_window() {
+    let root = Scratch::new();
+    let board = Arc::new(BoundaryBoard::new("init"));
+    let (worker, share) = endpoint(A, board.clone(), &root);
+    worker.clipboard_actor_reset().unwrap();
+    board.external_copy(Content::Text("init".into()));
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("init".into()))
+    );
+
+    board.fail_reads();
+    board.script_revisions(&[Some(1), Some(1), None]);
+    apply_remote_direct(&worker, Content::Text("remote-write".into())).unwrap();
+    assert_eq!(board.writes(), 1);
+    assert_eq!(board.value(), Some(Content::Text("remote-write".into())));
+
+    board.set_revision(2);
+    thread::sleep(Duration::from_millis(1100));
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        None,
+        "超过 1 秒回声窗口后以更大递增序号重连也不得把刚写入的远端内容反向回传"
+    );
+    assert_eq!(board.value(), Some(Content::Text("remote-write".into())));
+    let snapshots = board.snapshots();
+    assert_eq!(worker.clipboard_actor_next().unwrap(), None);
+    assert_eq!(board.snapshots(), snapshots);
+
+    board.external_copy(Content::Text("local-next".into()));
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("local-next".into())),
+        "随后本地真正复制的新内容应正常上报"
+    );
+    assert_eq!(worker.clipboard_actor_next().unwrap(), None);
     drop(share);
     drop(worker);
 }
