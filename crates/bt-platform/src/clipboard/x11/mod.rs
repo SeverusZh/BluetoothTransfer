@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -208,10 +209,21 @@ fn read_server_timestamp(connection: &X11Connection, window: u32) -> Result<u32,
     })
 }
 
+static NEXT_OBSERVER_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn next_observer_revision() -> u64 {
+    loop {
+        let revision = NEXT_OBSERVER_REVISION.fetch_add(1, Ordering::Relaxed);
+        if revision != 0 {
+            return revision;
+        }
+    }
+}
+
 struct Observer {
     connection: X11Connection,
     clipboard: u32,
-    serial: u64,
+    revision: u64,
 }
 
 impl Observer {
@@ -246,7 +258,7 @@ impl Observer {
         Some(Self {
             connection,
             clipboard: opened,
-            serial: 1,
+            revision: next_observer_revision(),
         })
     }
 
@@ -258,7 +270,7 @@ impl Observer {
                 loop {
                     match poll_event_until(&self.connection, deadline, "读取") {
                         Ok(Some(Event::XfixesSelectionNotify(event))) if event.selection == self.clipboard => {
-                            self.serial = self.serial.wrapping_add(1);
+                            self.revision = next_observer_revision();
                         }
                         Ok(Some(Event::Error(_))) => return None,
                         Ok(Some(_)) => {}
@@ -266,7 +278,7 @@ impl Observer {
                         Err(_) => return None,
                     }
                 }
-                Some(self.serial)
+                Some(self.revision)
             })())
         })
         .ok()
