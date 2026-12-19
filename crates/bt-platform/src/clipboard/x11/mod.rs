@@ -530,6 +530,9 @@ impl X11Clipboard {
                 delete_property_best_effort(&self.connection, window, notify_property);
                 expectation.validate_chunk(&chunk)?;
                 if chunk.value.is_empty() {
+                    if data.len() < marker_len {
+                        return Err(BtError::invalid("X11 INCR 剪贴板数据不完整"));
+                    }
                     break;
                 }
                 append_limited(&mut data, &chunk.value, max_bytes, limit_message)?;
@@ -855,6 +858,8 @@ impl OwnerSession for PreparedSelectionSession {
                 server_time: self.server_time,
                 max_request_bytes: self.max_request_bytes,
                 entries: &self.entries,
+                drain_batch_timeout: X11_OPERATION_TIMEOUT,
+                incr_send_timeout: X11_INCR_SEND_TIMEOUT,
             };
             server.serve()
         };
@@ -1005,6 +1010,8 @@ struct SelectionServer<'a> {
     server_time: u32,
     max_request_bytes: usize,
     entries: &'a [(u32, Arc<[u8]>)],
+    drain_batch_timeout: Duration,
+    incr_send_timeout: Duration,
 }
 
 impl SelectionServer<'_> {
@@ -1021,16 +1028,22 @@ impl SelectionServer<'_> {
             for window in expired {
                 clear_property_event_mask(self.connection, window);
             }
-            let drain_deadline = deadline_after(X11_OPERATION_TIMEOUT);
+            let drain_deadline = deadline_after(self.drain_batch_timeout);
+            let mut drained = false;
             loop {
-                let event = with_operation_deadline(self.connection, drain_deadline, || {
-                    self.connection
-                        .poll_for_event()
-                        .map_err(|_| BtError::new(BtErrorKind::Io, "X11 服务事件读取失败"))
-                })
-                .map_err(|_| ())?;
-                let Some(event) = event else {
-                    break;
+                let event = match with_operation_deadline(self.connection, drain_deadline, || {
+                    self.connection.poll_for_event().map_err(|error| x11_map("服务", error))
+                }) {
+                    Ok(Some(event)) => event,
+                    Ok(None) => {
+                        drained = true;
+                        break;
+                    }
+                    Err(error) if error.kind() == BtErrorKind::Timeout => {
+                        drained = true;
+                        break;
+                    }
+                    Err(_) => return Err(()),
                 };
                 match event {
                     Event::SelectionRequest(request) if request.selection == self.clipboard => {
@@ -1060,6 +1073,11 @@ impl SelectionServer<'_> {
             let windows = sender.expire(now);
             for window in windows {
                 clear_property_event_mask(self.connection, window);
+            }
+            // 批次因时间片让出时并未观测到队列为空，必须先继续排空 x11rb 已缓冲事件，
+            // 否则 fd 不再可读时直接 poll 会无限搁置已入队的 SelectionRequest/SelectionClear。
+            if !drained {
+                continue;
             }
             if !wait_for_event(self.connection, sender.next_deadline())? {
                 continue;
@@ -1166,7 +1184,7 @@ impl SelectionServer<'_> {
             request.requestor,
             property,
             entry_index,
-            deadline_after(X11_INCR_SEND_TIMEOUT),
+            deadline_after(self.incr_send_timeout),
         );
         true
     }
