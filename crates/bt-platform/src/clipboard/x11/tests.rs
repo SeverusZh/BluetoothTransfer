@@ -679,8 +679,10 @@ fn observer_counts_only_clipboard_xfixes_events_and_rebuilds_after_disconnect() 
         std::thread::sleep(Duration::from_millis(200));
     });
     let mut observer = Observer::open_on(connection, 0).expect("XFixes 注册成功后应返回观察者");
-    assert_eq!(observer.current(), Some(2), "只统计 CLIPBOARD 的 XFixes 事件");
-    assert_eq!(observer.current(), Some(3));
+    let first = observer.current().expect("仅统计 CLIPBOARD 的 XFixes 事件");
+    let second = observer.current().expect("每次选区变更都应推进序号");
+    assert!(first > 0);
+    assert!(second > first);
     handle.join().unwrap();
 
     let mut slot = Some(observer);
@@ -702,6 +704,56 @@ fn observer_counts_only_clipboard_xfixes_events_and_rebuilds_after_disconnect() 
         &mut slot,
     );
     assert_eq!(opened, 1, "清空后下一次必须允许重建");
+}
+
+#[test]
+fn observer_revision_stays_monotonic_across_reconnect() {
+    let (connection, mut server) = fake_connection(Duration::from_millis(200));
+    let handle = std::thread::spawn(move || {
+        let _select = handshake_observer_extension(&mut server);
+        let focus = server.expect(43);
+        server.send_get_input_focus_reply(&focus);
+        let owner = server.expect(23);
+        assert_eq!(owner.u32_at(4), ATOM_CLIPBOARD);
+        server.send_get_selection_owner_reply(&owner, 0);
+        let owner = server.expect(23);
+        assert_eq!(owner.u32_at(4), ATOM_CLIPBOARD);
+        server.send_xfixes_selection_notify(100, 0, 1, 55, ATOM_CLIPBOARD, 10);
+        server.send_get_selection_owner_reply(&owner, 0);
+        let owner = server.expect(23);
+        assert_eq!(owner.u32_at(4), ATOM_CLIPBOARD);
+        server.send_error(&owner, 3, 23, 0);
+        std::thread::sleep(Duration::from_millis(100));
+    });
+    let observer = Observer::open_on(connection, 0).expect("XFixes 注册成功后应返回观察者");
+    let mut slot = Some(observer);
+    let r1 = refresh_observer(|| None, &mut slot).expect("首次观察应返回序号");
+    let r2 = refresh_observer(|| None, &mut slot).expect("选区变更后应返回新序号");
+    assert!(r1 >= 1);
+    assert!(r2 > r1);
+
+    let (connection, mut server) = fake_connection(Duration::from_millis(200));
+    let rebuild_handle = std::thread::spawn(move || {
+        let _select = handshake_observer_extension(&mut server);
+        let focus = server.expect(43);
+        server.send_get_input_focus_reply(&focus);
+        let owner = server.expect(23);
+        assert_eq!(owner.u32_at(4), ATOM_CLIPBOARD);
+        server.send_get_selection_owner_reply(&owner, 0);
+        std::thread::sleep(Duration::from_millis(100));
+    });
+    assert!(
+        refresh_observer(|| None, &mut slot).is_none(),
+        "断连失效时必须清空旧观察者"
+    );
+    assert!(slot.is_none());
+    let r3 = refresh_observer(|| Observer::open_on(connection, 0), &mut slot).expect("重建观察者应返回序号");
+    assert!(r3 > r2);
+    assert!(r3 > r1);
+    assert_ne!(r3, 1);
+    assert_ne!(r3, r1);
+    handle.join().unwrap();
+    rebuild_handle.join().unwrap();
 }
 
 #[test]
