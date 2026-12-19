@@ -856,9 +856,9 @@ fn handshake_until(
 }
 
 #[derive(Clone, Debug)]
-pub(super) enum Baseline {
-    Revision(u64),
-    Snapshot(Option<Snapshot>),
+pub(super) enum CrossThreadAnchor {
+    Known(Snapshot),
+    Unknown,
 }
 
 /// 没有系统变更序号时保留严格快照基线，断开后立即释放。
@@ -867,6 +867,8 @@ pub(super) struct Watch {
     revision: Option<u64>,
     value: Option<Content>,
     pub(super) baseline_snapshot: Option<Snapshot>,
+    anchor: CrossThreadAnchor,
+    pending: Option<Snapshot>,
     echo: Option<(Content, Instant)>,
     suppressed: Option<Content>,
 }
@@ -876,58 +878,91 @@ impl Watch {
         clipboard.capability()?;
         let _guard = PUBLICATION.lock().map_err(|_| BtError::internal("更新剪贴板失败"))?;
         let revision = clipboard.revision();
-        let (value, baseline_snapshot) = if revision.is_none() {
+        let (value, baseline_snapshot, anchor) = if revision.is_none() {
             match clipboard.snapshot() {
-                Ok(snapshot) => (content_from_snapshot(&snapshot), Some(snapshot)),
+                Ok(snapshot) => (
+                    content_from_snapshot(&snapshot),
+                    Some(snapshot.clone()),
+                    CrossThreadAnchor::Known(snapshot),
+                ),
                 Err(error) if error.kind() == BtErrorKind::Unsupported => return Err(error),
-                Err(_) => (None, None),
+                Err(_) => (None, None, CrossThreadAnchor::Unknown),
             }
         } else {
-            (None, None)
+            (None, None, CrossThreadAnchor::Unknown)
         };
         Ok(Self {
             clipboard,
             revision,
             value,
             baseline_snapshot,
+            anchor,
+            pending: None,
             echo: None,
             suppressed: None,
         })
     }
 
-    fn baseline_state(&self) -> Baseline {
-        match self.revision {
-            Some(revision) => Baseline::Revision(revision),
-            None => Baseline::Snapshot(self.baseline_snapshot.clone()),
+    fn from_reanchor(clipboard: Arc<dyn Clipboard>, revision: Option<u64>, snapshot: Snapshot) -> Self {
+        let (value, baseline_snapshot) = if revision.is_none() {
+            (content_from_snapshot(&snapshot), Some(snapshot.clone()))
+        } else {
+            (None, None)
+        };
+        Self {
+            clipboard,
+            revision,
+            value,
+            baseline_snapshot,
+            anchor: CrossThreadAnchor::Known(snapshot),
+            pending: None,
+            echo: None,
+            suppressed: None,
         }
     }
 
-    fn restore(clipboard: Arc<dyn Clipboard>, baseline: Baseline) -> Result<Self, BtError> {
+    fn probe_recovery(clipboard: &Arc<dyn Clipboard>) -> Result<(Option<u64>, Snapshot), BtError> {
         clipboard.capability()?;
-        Ok(match baseline {
-            Baseline::Revision(revision) => Self {
-                clipboard,
-                revision: Some(revision),
-                value: None,
-                baseline_snapshot: None,
-                echo: None,
-                suppressed: None,
-            },
-            Baseline::Snapshot(snapshot) => Self {
-                clipboard,
-                revision: None,
-                value: snapshot.as_ref().and_then(content_from_snapshot),
-                baseline_snapshot: snapshot,
-                echo: None,
-                suppressed: None,
-            },
-        })
+        let _guard = PUBLICATION.lock().map_err(|_| BtError::internal("更新剪贴板失败"))?;
+        let revision = clipboard.revision();
+        let snapshot = clipboard.snapshot()?;
+        Ok((revision, snapshot))
+    }
+
+    fn recover_next(
+        clipboard: Arc<dyn Clipboard>,
+        old_anchor: &CrossThreadAnchor,
+    ) -> Result<(Self, Option<Content>), BtError> {
+        let (revision, snapshot) = Self::probe_recovery(&clipboard)?;
+        let item = gap_shareable(old_anchor, &snapshot);
+        let watch = Self::from_reanchor(clipboard, revision, snapshot);
+        Ok((watch, item))
+    }
+
+    fn recover_apply(clipboard: Arc<dyn Clipboard>, old_anchor: &CrossThreadAnchor) -> Result<(Self, bool), BtError> {
+        let (revision, snapshot) = Self::probe_recovery(&clipboard)?;
+        let allowed = anchor_matches(old_anchor, &snapshot);
+        let pending = if !allowed && gap_shareable(old_anchor, &snapshot).is_some() {
+            Some(snapshot.clone())
+        } else {
+            None
+        };
+        let mut watch = Self::from_reanchor(clipboard, revision, snapshot);
+        watch.pending = pending;
+        Ok((watch, allowed))
+    }
+
+    fn cross_thread_anchor(&self) -> CrossThreadAnchor {
+        self.anchor.clone()
     }
 
     fn next(&mut self) -> Result<Option<Content>, BtError> {
         let revision = self.clipboard.revision();
         if revision.is_some() && revision == self.revision {
             self.expire_echo();
+            if let Some(pending) = self.pending.take() {
+                return Ok(self.finish_observed(content_from_snapshot(&pending)));
+            }
             return Ok(None);
         }
         if revision.is_some() != self.revision.is_some() {
@@ -943,31 +978,52 @@ impl Watch {
             if self.baseline_snapshot.is_none() {
                 self.baseline_snapshot = Some(snapshot.clone());
                 self.value = content_from_snapshot(&snapshot);
+                self.anchor = CrossThreadAnchor::Known(snapshot);
+                self.pending = None;
+                self.expire_echo();
                 return Ok(None);
             }
+            let pending = self.pending.take();
             if poll_snapshot_unchanged(self.baseline_snapshot.as_ref(), &snapshot) {
+                self.anchor = CrossThreadAnchor::Known(snapshot.clone());
+                if pending
+                    .as_ref()
+                    .is_some_and(|pending| snapshot_matches(Some(pending), &snapshot))
+                {
+                    let content = content_from_snapshot(&snapshot);
+                    self.value = content.clone();
+                    self.expire_echo();
+                    return Ok(self.finish_observed(content));
+                }
                 self.expire_echo();
                 return Ok(None);
             }
             self.baseline_snapshot = Some(snapshot.clone());
             let content = content_from_snapshot(&snapshot);
             self.value = content.clone();
+            self.anchor = CrossThreadAnchor::Known(snapshot);
             content
         } else {
-            let content = self.clipboard.read()?;
+            self.pending = None;
+            let snapshot = self.clipboard.snapshot()?;
             if revision != self.clipboard.revision() {
                 self.expire_echo();
                 return Ok(None);
             }
             self.revision = revision;
-            content
+            self.anchor = CrossThreadAnchor::Known(snapshot.clone());
+            content_from_snapshot(&snapshot)
         };
         self.expire_echo();
+        Ok(self.finish_observed(content))
+    }
+
+    fn finish_observed(&mut self, content: Option<Content>) -> Option<Content> {
         if let Some(suppressed) = self.suppressed.as_ref() {
             if Some(suppressed) == content.as_ref() {
                 self.suppressed = None;
                 self.echo = None;
-                return Ok(None);
+                return None;
             }
             self.suppressed = None;
         }
@@ -976,9 +1032,9 @@ impl Watch {
             .take()
             .is_some_and(|(written, _)| Some(&written) == content.as_ref())
         {
-            return Ok(None);
+            return None;
         }
-        Ok(content)
+        content
     }
 
     fn expire_echo(&mut self) {
@@ -1011,6 +1067,9 @@ impl Watch {
     ) -> Result<(), BtError> {
         item.validate_write()?;
         authorize()?;
+        if self.pending.is_some() {
+            return Err(BtError::busy("剪贴板已更新"));
+        }
         let mut prepared = self.clipboard.prepare_write(item)?;
         let written = prepared.content()?;
         let guard = PUBLICATION.lock().map_err(|_| BtError::internal("更新剪贴板失败"))?;
@@ -1063,6 +1122,7 @@ impl Watch {
                     if error.maybe_applied() {
                         self.echo = Some((written.clone(), Instant::now()));
                         self.suppressed = Some(written);
+                        self.anchor = CrossThreadAnchor::Unknown;
                     }
                     return Err(error);
                 }
@@ -1070,9 +1130,12 @@ impl Watch {
         }
         drop(guard);
         self.suppressed = None;
+        self.pending = None;
+        let written_snapshot = Snapshot::from_content(Some(&written));
         if self.revision.is_none() {
             self.value = Some(written.clone());
-            self.baseline_snapshot = Some(Snapshot::from_content(Some(&written)));
+            self.baseline_snapshot = Some(written_snapshot.clone());
+            self.anchor = CrossThreadAnchor::Known(written_snapshot);
         } else {
             let revision = self.clipboard.revision();
             match self.clipboard.read() {
@@ -1084,13 +1147,29 @@ impl Watch {
                 Err(error) if error.kind() == BtErrorKind::Unsupported => {
                     self.echo = Some((written.clone(), Instant::now()));
                     self.suppressed = Some(written);
+                    self.anchor = CrossThreadAnchor::Unknown;
                     return Err(error.with_maybe_applied());
                 }
                 Err(_) => {}
             }
             self.echo = Some((written, Instant::now()));
+            self.anchor = CrossThreadAnchor::Known(written_snapshot);
         }
         Ok(())
+    }
+}
+
+fn anchor_matches(anchor: &CrossThreadAnchor, snapshot: &Snapshot) -> bool {
+    matches!(anchor, CrossThreadAnchor::Known(old) if snapshot_matches(Some(old), snapshot))
+}
+
+fn gap_shareable(anchor: &CrossThreadAnchor, snapshot: &Snapshot) -> Option<Content> {
+    match anchor {
+        CrossThreadAnchor::Known(old) if !snapshot_matches(Some(old), snapshot) => match snapshot {
+            Snapshot::Text(_) | Snapshot::Files(_) => content_from_snapshot(snapshot),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -1232,21 +1311,25 @@ pub(super) struct ClipboardActor {
 
 enum ClipCommand {
     Reset {
-        reply: Sender<Result<Baseline, BtError>>,
+        reply: Sender<Result<CrossThreadAnchor, BtError>>,
     },
-    Restore {
-        baseline: Baseline,
-        reply: Sender<Result<(), BtError>>,
+    RecoverNext {
+        old_anchor: CrossThreadAnchor,
+        reply: Sender<Result<(Option<Content>, CrossThreadAnchor), BtError>>,
+    },
+    RecoverApply {
+        old_anchor: CrossThreadAnchor,
+        reply: Sender<Result<(bool, CrossThreadAnchor), BtError>>,
     },
     Next {
-        reply: Sender<Result<(Option<Content>, Baseline), BtError>>,
+        reply: Sender<Result<(Option<Content>, CrossThreadAnchor), BtError>>,
     },
     Apply {
         content: Content,
         auth: SessionAuth,
         role: &'static str,
         commit: Arc<AtomicU8>,
-        reply: Sender<Result<Baseline, BtError>>,
+        reply: Sender<Result<CrossThreadAnchor, BtError>>,
     },
     Current {
         reply: Sender<Result<Option<Content>, BtError>>,
@@ -1329,7 +1412,7 @@ impl ClipboardActor {
         }
     }
 
-    fn reset_baseline(&self) -> Result<Baseline, BtError> {
+    fn reset_anchor(&self) -> Result<CrossThreadAnchor, BtError> {
         let (reply, rx) = bounded(1);
         self.send(ClipCommand::Reset { reply })?;
         self.receive(rx, ACTOR_RESET_TIMEOUT, || BtError::timeout("建立剪贴板基线超时"))?
@@ -1337,16 +1420,22 @@ impl ClipboardActor {
 
     #[cfg_attr(not(test), allow(dead_code))]
     fn reset(&self) -> Result<(), BtError> {
-        self.reset_baseline().map(|_| ())
+        self.reset_anchor().map(|_| ())
     }
 
-    fn restore(&self, baseline: Baseline) -> Result<(), BtError> {
+    fn recover_next(&self, old_anchor: CrossThreadAnchor) -> Result<(Option<Content>, CrossThreadAnchor), BtError> {
         let (reply, rx) = bounded(1);
-        self.send(ClipCommand::Restore { baseline, reply })?;
+        self.send(ClipCommand::RecoverNext { old_anchor, reply })?;
+        self.receive(rx, ACTOR_NEXT_TIMEOUT, || BtError::timeout("读取剪贴板超时"))?
+    }
+
+    fn recover_apply(&self, old_anchor: CrossThreadAnchor) -> Result<(bool, CrossThreadAnchor), BtError> {
+        let (reply, rx) = bounded(1);
+        self.send(ClipCommand::RecoverApply { old_anchor, reply })?;
         self.receive(rx, ACTOR_RESET_TIMEOUT, || BtError::timeout("恢复剪贴板基线超时"))?
     }
 
-    fn next_baseline(&self) -> Result<(Option<Content>, Baseline), BtError> {
+    fn next_baseline(&self) -> Result<(Option<Content>, CrossThreadAnchor), BtError> {
         let (reply, rx) = bounded(1);
         self.send(ClipCommand::Next { reply })?;
         self.receive(rx, ACTOR_NEXT_TIMEOUT, || BtError::timeout("读取剪贴板超时"))?
@@ -1362,7 +1451,12 @@ impl ClipboardActor {
         self.apply_with_timeout(content, auth, role, ACTOR_APPLY_TIMEOUT)
     }
 
-    fn apply_baseline(&self, content: Content, auth: SessionAuth, role: &'static str) -> Result<Baseline, BtError> {
+    fn apply_baseline(
+        &self,
+        content: Content,
+        auth: SessionAuth,
+        role: &'static str,
+    ) -> Result<CrossThreadAnchor, BtError> {
         self.apply_baseline_with_timeout(content, auth, role, ACTOR_APPLY_TIMEOUT)
     }
 
@@ -1384,7 +1478,7 @@ impl ClipboardActor {
         auth: SessionAuth,
         role: &'static str,
         timeout: Duration,
-    ) -> Result<Baseline, BtError> {
+    ) -> Result<CrossThreadAnchor, BtError> {
         let (reply, rx) = bounded(1);
         let commit = Arc::new(AtomicU8::new(APPLY_PENDING));
         if let Err(error) = self.send(ClipCommand::Apply {
@@ -1481,10 +1575,11 @@ impl Drop for ClipboardActor {
 struct PoolState {
     actor: Option<ClipboardActor>,
     needs_baseline: bool,
-    baseline: Option<Baseline>,
+    baseline_established: bool,
+    anchor: CrossThreadAnchor,
 }
 
-// 共享同一预算的观察线程池：故障 actor 摘除后按预算重建并恢复基线。
+// 共享同一预算的观察线程池：故障 actor 摘除后按预算重建，并用跨线程内容快照锚点恢复。
 pub(super) struct ClipboardActorPool {
     clipboard: Arc<dyn Clipboard>,
     budget: Arc<ActorBudget>,
@@ -1499,7 +1594,8 @@ impl ClipboardActorPool {
             state: Mutex::new(PoolState {
                 actor: None,
                 needs_baseline: true,
-                baseline: None,
+                baseline_established: false,
+                anchor: CrossThreadAnchor::Unknown,
             }),
         }
     }
@@ -1534,13 +1630,14 @@ impl ClipboardActorPool {
     fn reset_locked(&self, state: &mut PoolState) -> Result<(), BtError> {
         state.needs_baseline = true;
         let result = match state.actor.as_ref() {
-            Some(actor) => actor.reset_baseline(),
+            Some(actor) => actor.reset_anchor(),
             None => Err(BtError::internal("剪贴板观察未初始化")),
         };
         match result {
-            Ok(baseline) => {
+            Ok(anchor) => {
                 state.needs_baseline = false;
-                state.baseline = Some(baseline);
+                state.baseline_established = true;
+                state.anchor = anchor;
                 Ok(())
             }
             Err(error) => {
@@ -1550,22 +1647,17 @@ impl ClipboardActorPool {
         }
     }
 
-    fn restore_locked(&self, state: &mut PoolState) -> Result<(), BtError> {
-        if !state.needs_baseline {
-            return Ok(());
-        }
-        let Some(baseline) = state.baseline.clone() else {
-            self.reset_locked(state)?;
-            return Ok(());
-        };
+    fn recover_next_locked(&self, state: &mut PoolState) -> Result<Option<Content>, BtError> {
         let result = match state.actor.as_ref() {
-            Some(actor) => actor.restore(baseline),
+            Some(actor) => actor.recover_next(state.anchor.clone()),
             None => Err(BtError::internal("剪贴板观察未初始化")),
         };
         match result {
-            Ok(()) => {
+            Ok((item, anchor)) => {
+                state.anchor = anchor;
                 state.needs_baseline = false;
-                Ok(())
+                state.baseline_established = true;
+                Ok(item)
             }
             Err(error) => {
                 self.evict_if_faulted(state);
@@ -1587,28 +1679,10 @@ impl ClipboardActorPool {
                 fault
             });
         }
-        if let Err(error) = self.restore_locked(state) {
-            return Err(if error.kind() == BtErrorKind::Unsupported {
-                error
-            } else {
-                fault
-            });
-        }
-        let probe = match state.actor.as_ref() {
-            Some(actor) => actor.next_baseline(),
-            None => return Err(fault),
-        };
-        match probe {
-            Ok((Some(item), baseline)) => {
-                state.baseline = Some(baseline);
-                Ok(Some(item))
-            }
-            Ok((None, baseline)) => {
-                state.baseline = Some(baseline);
-                Err(fault)
-            }
+        match self.recover_next_locked(state) {
+            Ok(Some(item)) => Ok(Some(item)),
+            Ok(None) => Err(fault),
             Err(error) => {
-                self.evict_if_faulted(state);
                 if error.kind() == BtErrorKind::Unsupported {
                     Err(error)
                 } else {
@@ -1627,14 +1701,20 @@ impl ClipboardActorPool {
     pub(super) fn next(&self, logger: Option<Arc<ClipboardLog>>) -> Result<Option<Content>, BtError> {
         let mut state = self.lock_state();
         self.ensure_actor(&mut state, logger.clone())?;
-        self.restore_locked(&mut state)?;
+        if state.needs_baseline {
+            if !state.baseline_established {
+                self.reset_locked(&mut state)?;
+            } else {
+                return self.recover_next_locked(&mut state);
+            }
+        }
         let result = match state.actor.as_ref() {
             Some(actor) => actor.next_baseline(),
             None => Err(BtError::internal("剪贴板观察未初始化")),
         };
         match result {
-            Ok((item, baseline)) => {
-                state.baseline = Some(baseline);
+            Ok((item, anchor)) => {
+                state.anchor = anchor;
                 Ok(item)
             }
             Err(error) => {
@@ -1657,17 +1737,43 @@ impl ClipboardActorPool {
     ) -> Result<(), BtError> {
         let mut state = self.lock_state();
         self.ensure_actor(&mut state, logger)?;
-        self.restore_locked(&mut state)?;
+        if state.needs_baseline {
+            if !state.baseline_established {
+                self.reset_locked(&mut state)?;
+            } else {
+                let recovery = match state.actor.as_ref() {
+                    Some(actor) => actor.recover_apply(state.anchor.clone()),
+                    None => Err(BtError::internal("剪贴板观察未初始化")),
+                };
+                match recovery {
+                    Ok((allowed, anchor)) => {
+                        state.anchor = anchor;
+                        state.needs_baseline = false;
+                        state.baseline_established = true;
+                        if !allowed {
+                            return Err(BtError::busy("剪贴板已更新"));
+                        }
+                    }
+                    Err(error) => {
+                        self.evict_if_faulted(&mut state);
+                        return Err(error);
+                    }
+                }
+            }
+        }
         let result = match state.actor.as_ref() {
             Some(actor) => actor.apply_baseline(content, auth, role),
             None => Err(BtError::internal("剪贴板观察未初始化")),
         };
         match result {
-            Ok(baseline) => {
-                state.baseline = Some(baseline);
+            Ok(anchor) => {
+                state.anchor = anchor;
                 Ok(())
             }
             Err(error) => {
+                if error.maybe_applied() {
+                    state.anchor = CrossThreadAnchor::Unknown;
+                }
                 self.evict_if_faulted(&mut state);
                 Err(error)
             }
@@ -1698,9 +1804,9 @@ fn clipboard_actor_loop(clipboard: Arc<dyn Clipboard>, logger: Option<Arc<Clipbo
             ClipCommand::Reset { reply } => {
                 let result = match Watch::baseline(clipboard.clone()) {
                     Ok(initialized) => {
-                        let baseline = initialized.baseline_state();
+                        let anchor = initialized.cross_thread_anchor();
                         watch = Some(initialized);
-                        Ok(baseline)
+                        Ok(anchor)
                     }
                     Err(error) => {
                         watch = None;
@@ -1709,11 +1815,26 @@ fn clipboard_actor_loop(clipboard: Arc<dyn Clipboard>, logger: Option<Arc<Clipbo
                 };
                 let _ = reply.send(result);
             }
-            ClipCommand::Restore { baseline, reply } => {
-                let result = match Watch::restore(clipboard.clone(), baseline) {
-                    Ok(restored) => {
-                        watch = Some(restored);
-                        Ok(())
+            ClipCommand::RecoverNext { old_anchor, reply } => {
+                let result = match Watch::recover_next(clipboard.clone(), &old_anchor) {
+                    Ok((recovered, item)) => {
+                        let anchor = recovered.cross_thread_anchor();
+                        watch = Some(recovered);
+                        Ok((item, anchor))
+                    }
+                    Err(error) => {
+                        watch = None;
+                        Err(error)
+                    }
+                };
+                let _ = reply.send(result);
+            }
+            ClipCommand::RecoverApply { old_anchor, reply } => {
+                let result = match Watch::recover_apply(clipboard.clone(), &old_anchor) {
+                    Ok((recovered, allowed)) => {
+                        let anchor = recovered.cross_thread_anchor();
+                        watch = Some(recovered);
+                        Ok((allowed, anchor))
                     }
                     Err(error) => {
                         watch = None;
@@ -1725,7 +1846,7 @@ fn clipboard_actor_loop(clipboard: Arc<dyn Clipboard>, logger: Option<Arc<Clipbo
             ClipCommand::Next { reply } => {
                 let result = match watch.as_mut() {
                     Some(watch) => match watch.next() {
-                        Ok(item) => Ok((item, watch.baseline_state())),
+                        Ok(item) => Ok((item, watch.cross_thread_anchor())),
                         Err(error) => Err(error),
                     },
                     None => Err(BtError::internal("剪贴板观察未初始化")),
@@ -1768,7 +1889,7 @@ fn apply_with_auth(
     content: Content,
     auth: &SessionAuth,
     commit: Arc<AtomicU8>,
-) -> Result<Baseline, BtError> {
+) -> Result<CrossThreadAnchor, BtError> {
     let watch = watch.as_mut().ok_or_else(|| BtError::internal("剪贴板观察未初始化"))?;
     let authorize = || auth.force(PAIR_UNKNOWN_DEADLINE).map_err(AuthFailure::into_bt_error);
     let authorize_fast = || auth.fast_authorized().map_err(AuthFailure::into_bt_error);
@@ -1784,7 +1905,7 @@ fn apply_with_auth(
         Some(&cancel),
         Some(commit.as_ref()),
     )?;
-    Ok(watch.baseline_state())
+    Ok(watch.cross_thread_anchor())
 }
 
 struct InterruptRegistration {

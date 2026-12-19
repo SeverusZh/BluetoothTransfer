@@ -3480,6 +3480,12 @@ fn faulted_actor_is_replaced_and_restores_baseline_read_write() {
     let (worker, share) = endpoint(A, board.clone(), &root);
     worker.clipboard_actor_reset().unwrap();
     assert_eq!(worker.actors.detached(), 0);
+    board.external_copy(Content::Text("基线".into()));
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("基线".into())),
+        "先观测一次本地复制，建立可跨线程比较的已知内容锚点"
+    );
 
     let gate = board.push_gate();
     board.external_copy(Content::Text("瞬时".into()));
@@ -3545,6 +3551,12 @@ fn persistent_actor_hangs_are_bounded_and_recover_after_release() {
     worker.clipboard_actor_reset().unwrap();
     assert_eq!(board.capability_calls.load(Ordering::SeqCst), 1);
     assert_eq!(worker.actors.detached(), 0);
+    board.external_copy(Content::Text("基线".into()));
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("基线".into())),
+        "先观测一次本地复制，建立可跨线程比较的已知内容锚点"
+    );
 
     let gate1 = board.push_gate();
     board.external_copy(Content::Text("一".into()));
@@ -3563,8 +3575,8 @@ fn persistent_actor_hangs_are_bounded_and_recover_after_release() {
     assert_eq!(worker.actors.detached(), 1);
     assert_eq!(
         board.read_calls.load(Ordering::SeqCst),
-        2,
-        "旧 actor 读取与恢复探针各一次"
+        3,
+        "基线观测、旧 actor 读取与恢复探针各一次"
     );
 
     worker.clipboard_actor_reset().unwrap();
@@ -3587,7 +3599,7 @@ fn persistent_actor_hangs_are_bounded_and_recover_after_release() {
     );
     assert!(gate2.wait_entered(Duration::from_secs(1)));
     assert_eq!(worker.actors.detached(), session::MAX_DETACHED_ACTORS);
-    assert_eq!(board.read_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(board.read_calls.load(Ordering::SeqCst), 4);
 
     let capabilities_before = board.capability_calls.load(Ordering::SeqCst);
     let reads_before = board.read_calls.load(Ordering::SeqCst);
@@ -3928,5 +3940,321 @@ fn next_fault_gap_local_copy_is_not_overwritten_by_following_remote_apply() {
         }
         assert_eq!(worker.actors.detached(), 0);
     });
+    drop(worker);
+}
+
+struct X11ResetBoard {
+    value: Mutex<Option<Content>>,
+    generation: AtomicU64,
+    writes: AtomicUsize,
+    gates: Mutex<Vec<Arc<bt_transport::mock::ConnectGate>>>,
+    observers: Mutex<std::collections::HashMap<std::thread::ThreadId, (u64, u64)>>,
+}
+
+impl X11ResetBoard {
+    fn new(content: &str) -> Self {
+        Self {
+            value: Mutex::new(Some(Content::Text(content.into()))),
+            generation: AtomicU64::new(0),
+            writes: AtomicUsize::new(0),
+            gates: Mutex::new(Vec::new()),
+            observers: Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn external_copy(&self, content: Content) {
+        *self.value.lock().unwrap() = Some(content);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn push_gate(&self) -> Arc<bt_transport::mock::ConnectGate> {
+        let gate = Arc::new(bt_transport::mock::ConnectGate::default());
+        self.gates.lock().unwrap().push(gate.clone());
+        gate
+    }
+
+    fn value(&self) -> Option<Content> {
+        self.value.lock().unwrap().clone()
+    }
+
+    fn writes(&self) -> usize {
+        self.writes.load(Ordering::SeqCst)
+    }
+}
+
+impl Clipboard for X11ResetBoard {
+    fn capability(&self) -> Result<(), BtError> {
+        Ok(())
+    }
+
+    fn revision(&self) -> Option<u64> {
+        let generation = self.generation.load(Ordering::SeqCst);
+        let thread = std::thread::current().id();
+        let mut observers = self.observers.lock().unwrap();
+        match observers.entry(thread) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert((generation, 1));
+                Some(1)
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let (seen, serial) = entry.get_mut();
+                if generation > *seen {
+                    *serial = serial.saturating_add(generation - *seen);
+                    *seen = generation;
+                }
+                Some(*serial)
+            }
+        }
+    }
+
+    fn read(&self) -> Result<Option<Content>, BtError> {
+        let gate = {
+            let mut gates = self.gates.lock().unwrap();
+            if gates.is_empty() {
+                None
+            } else {
+                Some(gates.remove(0))
+            }
+        };
+        if let Some(gate) = gate {
+            gate.wait();
+        }
+        Ok(self.value.lock().unwrap().clone())
+    }
+
+    fn write(&self, content: Content) -> Result<(), BtError> {
+        *self.value.lock().unwrap() = Some(content);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn prepare_write(&self, content: Content) -> Result<Box<dyn bt_api::clipboard::PreparedWrite + '_>, BtError> {
+        Ok(bt_api::clipboard::legacy_prepared(self, content))
+    }
+}
+
+fn wait_no_detached(worker: &Worker) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while worker.actors.detached() > 0 {
+        assert!(Instant::now() < deadline, "旧 actor 退出后必须归还 detached 计数");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn apply_remote_direct(worker: &Worker, content: Content) -> Result<(), BtError> {
+    let radio = transport(A);
+    let active = Arc::new(AtomicBool::new(true));
+    let mut result = None;
+    std::thread::scope(|scope| {
+        let monitor = session::PairMonitor::spawn(scope, &radio, A, active.clone(), None, Arc::new(Mutex::new(None)));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while monitor.current() != PairState::Paired && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let auth = session::SessionAuth::new(active.clone(), monitor.clone());
+        result = Some(worker.clipboard_actor_apply(content, auth, "listener"));
+        monitor.stop();
+        active.store(false, Ordering::Release);
+    });
+    result.expect("应执行远端写回")
+}
+
+fn establish_known_rev1_x11_init(worker: &Worker, board: &Arc<X11ResetBoard>) {
+    worker.clipboard_actor_reset().unwrap();
+    board.external_copy(Content::Text("init".into()));
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("init".into())),
+        "同一旧线程先观测一次复制，建立已知内容锚点"
+    );
+    let gate = board.push_gate();
+    board.external_copy(Content::Text("init".into()));
+    let error = worker.clipboard_actor_next().unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Timeout);
+    assert!(gate.wait_entered(Duration::from_secs(1)));
+    gate.release();
+    wait_no_detached(worker);
+}
+
+#[test]
+fn x11_revision_reset_recovers_gap_copy_and_rejects_deferred_apply_conflict() {
+    let root = Scratch::new();
+    let board = Arc::new(X11ResetBoard::new("init"));
+    let (worker, share) = endpoint(A, board.clone(), &root);
+    establish_known_rev1_x11_init(&worker, &board);
+
+    let gate = board.push_gate();
+    board.external_copy(Content::Text("gap-local".into()));
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("gap-local".into())),
+        "旧序号 1 与新线程重置后的序号 1 不得误判未变，必须上报间隙本地新复制"
+    );
+    assert!(gate.wait_entered(Duration::from_secs(1)));
+    assert_eq!(worker.actors.detached(), 1);
+    assert_eq!(worker.clipboard_actor_next().unwrap(), None, "恢复后不得重复重放");
+    gate.release();
+    wait_no_detached(&worker);
+    drop(share);
+    drop(worker);
+
+    let root = Scratch::new();
+    let board = Arc::new(X11ResetBoard::new("init"));
+    let (worker, share) = endpoint(A, board.clone(), &root);
+    establish_known_rev1_x11_init(&worker, &board);
+
+    let gate1 = board.push_gate();
+    board.external_copy(Content::Text("init".into()));
+    let error = worker.clipboard_actor_next().unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Timeout);
+    assert!(gate1.wait_entered(Duration::from_secs(1)));
+    assert_eq!(worker.actors.detached(), 1);
+
+    let gate2 = board.push_gate();
+    board.external_copy(Content::Text("init".into()));
+    let error = worker.clipboard_actor_next().unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Timeout);
+    assert_eq!(worker.actors.detached(), session::MAX_DETACHED_ACTORS);
+    assert!(gate2.wait_entered(Duration::from_secs(1)));
+
+    board.external_copy(Content::Text("gap-local".into()));
+    gate1.release();
+    gate2.release();
+    wait_no_detached(&worker);
+
+    let error = apply_remote_direct(&worker, Content::Text("remote-stale".into())).unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Busy);
+    assert_eq!(error.message(), "剪贴板已更新");
+    assert_eq!(board.writes(), 0, "延迟重建后 Apply 成为首操作时不得覆写间隙本地复制");
+    assert_eq!(board.value(), Some(Content::Text("gap-local".into())));
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("gap-local".into()))
+    );
+    assert_eq!(worker.clipboard_actor_next().unwrap(), None, "间隙复制只上报一次");
+    drop(share);
+    drop(worker);
+}
+
+#[test]
+fn x11_revision_reset_does_not_replay_unchanged_content() {
+    let root = Scratch::new();
+    let board = Arc::new(X11ResetBoard::new("seed"));
+    let (worker, share) = endpoint(A, board.clone(), &root);
+    worker.clipboard_actor_reset().unwrap();
+    for content in ["c1", "c2", "c3", "stable"] {
+        board.external_copy(Content::Text(content.into()));
+        assert_eq!(
+            worker.clipboard_actor_next().unwrap(),
+            Some(Content::Text(content.into()))
+        );
+    }
+
+    let gate = board.push_gate();
+    board.external_copy(Content::Text("stable".into()));
+    let started = Instant::now();
+    let error = worker.clipboard_actor_next().unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Timeout);
+    assert!(started.elapsed() >= session::ACTOR_NEXT_TIMEOUT);
+    assert!(gate.wait_entered(Duration::from_secs(1)));
+    assert_eq!(worker.actors.detached(), 1);
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        None,
+        "旧序号大于 1 而新线程从 1 起算时，未变内容绝不得重复外发"
+    );
+    assert_eq!(board.writes(), 0);
+
+    board.external_copy(Content::Text("after-recovery".into()));
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("after-recovery".into())),
+        "重锚新线程后本地新复制继续按新线程序号正常上报"
+    );
+    gate.release();
+    wait_no_detached(&worker);
+    drop(share);
+    drop(worker);
+}
+
+#[test]
+fn x11_unknown_startup_anchor_rejects_blind_apply_and_recovers_sync() {
+    let root = Scratch::new();
+    let board = Arc::new(X11ResetBoard::new("offline-old"));
+    let (worker, share) = endpoint(A, board.clone(), &root);
+    worker.clipboard_actor_reset().unwrap();
+
+    let gate1 = board.push_gate();
+    board.external_copy(Content::Text("offline-old".into()));
+    let error = worker.clipboard_actor_next().unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Timeout);
+    assert!(gate1.wait_entered(Duration::from_secs(1)));
+    assert_eq!(worker.actors.detached(), 1);
+    worker.clipboard_actor_reset().unwrap();
+
+    let gate2 = board.push_gate();
+    board.external_copy(Content::Text("offline-old".into()));
+    let error = worker.clipboard_actor_next().unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Timeout);
+    assert!(gate2.wait_entered(Duration::from_secs(1)));
+    assert_eq!(worker.actors.detached(), session::MAX_DETACHED_ACTORS);
+    gate1.release();
+    gate2.release();
+    wait_no_detached(&worker);
+
+    let error = apply_remote_direct(&worker, Content::Text("remote-stale".into())).unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Busy);
+    assert_eq!(error.message(), "剪贴板已更新");
+    assert_eq!(board.writes(), 0, "未知启动锚点不得盲目覆写");
+    assert_eq!(board.value(), Some(Content::Text("offline-old".into())));
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        None,
+        "未知启动锚点恢复后不得盲目外发离线旧内容"
+    );
+
+    board.external_copy(Content::Text("new-local".into()));
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("new-local".into())),
+        "拒绝盲目覆写后会话保持健康并恢复同步"
+    );
+    drop(share);
+    drop(worker);
+}
+
+#[test]
+fn x11_post_recovery_local_copy_is_not_overwritten_by_late_apply() {
+    let root = Scratch::new();
+    let board = Arc::new(X11ResetBoard::new("init"));
+    let (worker, share) = endpoint(A, board.clone(), &root);
+    establish_known_rev1_x11_init(&worker, &board);
+
+    let gate = board.push_gate();
+    board.external_copy(Content::Text("gap-local".into()));
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("gap-local".into()))
+    );
+    assert!(gate.wait_entered(Duration::from_secs(1)));
+
+    board.external_copy(Content::Text("post-recovery-local".into()));
+    let error = apply_remote_direct(&worker, Content::Text("remote-stale".into())).unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::Busy);
+    assert_eq!(error.message(), "剪贴板已更新");
+    assert_eq!(board.writes(), 0);
+    assert_eq!(
+        board.value(),
+        Some(Content::Text("post-recovery-local".into())),
+        "恢复探测后的新本地复制不得被远端旧 Apply 覆写"
+    );
+    assert_eq!(
+        worker.clipboard_actor_next().unwrap(),
+        Some(Content::Text("post-recovery-local".into()))
+    );
+    gate.release();
+    wait_no_detached(&worker);
+    drop(share);
     drop(worker);
 }
