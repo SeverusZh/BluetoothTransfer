@@ -1,8 +1,8 @@
 use std::future::{Future, IntoFuture};
 use std::io::{Read, Write};
-use std::pin::{pin, Pin};
-use std::sync::{Arc, Condvar, Mutex};
-use std::task::{Context, Poll, Wake, Waker};
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bt_core::DeviceId;
@@ -20,7 +20,6 @@ use super::query_system_paired_result;
 use crate::{AcceptHandler, TransportResult, TransportStream};
 
 const CLIPBOARD_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
-const CLIPBOARD_READ_CHUNK: usize = 64 * 1024;
 
 pub(super) struct ClipboardStream {
     socket: StreamSocket,
@@ -29,10 +28,8 @@ pub(super) struct ClipboardStream {
     peer: Option<DeviceId>,
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
-    pending_read: Option<Pin<Box<dyn Future<Output = windows::core::Result<u32>> + Send>>>,
-    read_buffer: Vec<u8>,
-    read_offset: usize,
-    wake: Arc<WakeSignal>,
+    pending: super::PendingRead<windows::core::Error>,
+    canceled: Arc<AtomicBool>,
     _service_lifetime: Option<ClipboardServiceObjects>,
 }
 
@@ -128,12 +125,29 @@ impl ClipboardStream {
             peer,
             read_timeout: None,
             write_timeout: None,
-            pending_read: None,
-            read_buffer: Vec::new(),
-            read_offset: 0,
-            wake: Arc::new(WakeSignal::default()),
+            pending: super::PendingRead::default(),
+            canceled: Arc::new(AtomicBool::new(false)),
             _service_lifetime: service_lifetime,
         })
+    }
+
+    fn start_read(&mut self) -> std::io::Result<()> {
+        if self.pending.has_pending() {
+            return Ok(());
+        }
+        let operation = self
+            .reader
+            .LoadAsync(super::WINRT_READ_CHUNK)
+            .map_err(|error| std::io::Error::other(format!("WinRT 读取失败：{error}")))?;
+        let cancel = operation.clone();
+        let future = Box::pin(operation.into_future());
+        self.pending.start_load(
+            Box::new(move || {
+                let _ = cancel.Cancel();
+            }),
+            future,
+        );
+        Ok(())
     }
 }
 
@@ -142,43 +156,43 @@ impl Read for ClipboardStream {
         if buffer.is_empty() {
             return Ok(0);
         }
-        if self.read_offset >= self.read_buffer.len() {
-            self.read_buffer.clear();
-            self.read_offset = 0;
-            if self.pending_read.is_none() {
-                let operation = self
-                    .reader
-                    .LoadAsync(CLIPBOARD_READ_CHUNK as u32)
-                    .map_err(|error| std::io::Error::other(format!("WinRT 读取失败：{error}")))?;
-                self.pending_read = Some(Box::pin(operation.into_future()));
-            }
-            let Some(future) = self.pending_read.as_mut() else {
-                return Err(std::io::Error::other("WinRT 读取状态缺失"));
-            };
-            let completed = poll_read_future(future, &self.wake, self.read_timeout)?;
-            let Some(result) = completed else {
-                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "WinRT 读取超时"));
-            };
-            self.pending_read = None;
-            let loaded = result.map_err(|error| std::io::Error::other(format!("WinRT 读取失败：{error}")))?;
-            if loaded == 0 {
-                return Ok(0);
-            }
-            let mut bytes = vec![0u8; loaded as usize];
-            self.reader
-                .ReadBytes(&mut bytes)
-                .map_err(|error| std::io::Error::other(format!("WinRT 读取缓冲失败：{error}")))?;
-            self.read_buffer = bytes;
+        if self.canceled.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "WinRT 读取已取消"));
         }
-        let available = &self.read_buffer[self.read_offset..];
-        let count = available.len().min(buffer.len());
-        buffer[..count].copy_from_slice(&available[..count]);
-        self.read_offset += count;
-        if self.read_offset == self.read_buffer.len() {
-            self.read_buffer.clear();
-            self.read_offset = 0;
+        let staged = self.pending.copy_buffered(buffer);
+        if staged > 0 {
+            return Ok(staged);
         }
-        Ok(count)
+        self.start_read()?;
+        let timeout = self.read_timeout.unwrap_or(super::DEFAULT_STREAM_IO_TIMEOUT);
+        let deadline = super::operation_deadline(timeout)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string()))?;
+        match self.pending.await_pending(deadline, Some(&self.canceled)) {
+            super::PendingPoll::Loaded(0) => Ok(0),
+            super::PendingPoll::Loaded(loaded) => {
+                let mut bytes = vec![0u8; loaded as usize];
+                if let Err(error) = self.reader.ReadBytes(&mut bytes) {
+                    self.pending.cancel_and_drain(super::WINRT_CANCEL_CLEANUP_TIMEOUT);
+                    return Err(std::io::Error::other(format!("WinRT 读取缓冲失败：{error}")));
+                }
+                self.pending.stage_loaded(bytes);
+                let count = self.pending.copy_buffered(buffer);
+                if count == 0 {
+                    return Err(std::io::Error::other("WinRT 读取未返回任何字节"));
+                }
+                Ok(count)
+            }
+            super::PendingPoll::Winrt(error) => {
+                self.pending.cancel_and_drain(super::WINRT_CANCEL_CLEANUP_TIMEOUT);
+                Err(std::io::Error::other(format!("WinRT 读取失败：{error}")))
+            }
+            super::PendingPoll::TimedOut => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "WinRT 读取超时")),
+            super::PendingPoll::Canceled => {
+                self.pending.cancel_and_drain(super::WINRT_CANCEL_CLEANUP_TIMEOUT);
+                Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "WinRT 读取已取消"))
+            }
+            super::PendingPoll::Idle => Err(std::io::Error::other("WinRT 读取状态缺失")),
+        }
     }
 }
 
@@ -187,6 +201,9 @@ impl Write for ClipboardStream {
         if buffer.is_empty() {
             return Ok(0);
         }
+        if self.canceled.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "WinRT 写入已取消"));
+        }
         self.writer
             .WriteBytes(buffer)
             .map_err(|error| std::io::Error::other(format!("WinRT 写入失败：{error}")))?;
@@ -194,7 +211,8 @@ impl Write for ClipboardStream {
             .writer
             .StoreAsync()
             .map_err(|error| std::io::Error::other(format!("WinRT 提交写入失败：{error}")))?;
-        let written = await_u32_operation(operation, self.write_timeout, "WinRT 写入超时")?;
+        let timeout = self.write_timeout.unwrap_or(super::DEFAULT_STREAM_IO_TIMEOUT);
+        let written = await_u32_operation(operation, timeout, Some(&self.canceled), "WinRT 写入超时")?;
         ensure_store_complete(written, buffer.len())?;
         Ok(buffer.len())
     }
@@ -207,12 +225,15 @@ impl Write for ClipboardStream {
         if pending == 0 {
             return Ok(());
         }
+        if self.canceled.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "WinRT 刷新已取消"));
+        }
         let operation = self
             .writer
             .StoreAsync()
             .map_err(|error| std::io::Error::other(format!("WinRT 刷新失败：{error}")))?;
-        let timeout = self.write_timeout.or(Some(CLIPBOARD_FLUSH_TIMEOUT));
-        let written = await_u32_operation(operation, timeout, "WinRT 刷新超时")?;
+        let timeout = self.write_timeout.unwrap_or(CLIPBOARD_FLUSH_TIMEOUT);
+        let written = await_u32_operation(operation, timeout, Some(&self.canceled), "WinRT 刷新超时")?;
         ensure_store_complete(written, pending as usize)
     }
 }
@@ -240,9 +261,9 @@ impl TransportStream for ClipboardStream {
     }
 
     fn close_stream(&mut self) -> TransportResult<()> {
-        self.pending_read = None;
-        self.read_buffer.clear();
-        self.read_offset = 0;
+        self.canceled.store(true, Ordering::Release);
+        self.pending.cancel_and_drain(super::WINRT_CANCEL_CLEANUP_TIMEOUT);
+        self.pending.clear_buffered();
         let _ = self.reader.Close();
         let _ = self.writer.Close();
         let _ = self.socket.Close();
@@ -251,10 +272,10 @@ impl TransportStream for ClipboardStream {
 
     fn interrupt_handle(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
         let socket = self.socket.clone();
-        let wake = self.wake.clone();
+        let canceled = self.canceled.clone();
         Some(Arc::new(move || {
+            canceled.store(true, Ordering::Release);
             let _ = socket.Close();
-            wake.wake_by_ref();
         }))
     }
 }
@@ -262,86 +283,6 @@ impl TransportStream for ClipboardStream {
 impl Drop for ClipboardStream {
     fn drop(&mut self) {
         let _ = self.close_stream();
-    }
-}
-
-#[derive(Default)]
-struct WakeSignal {
-    notified: Mutex<bool>,
-    condvar: Condvar,
-}
-
-impl Wake for WakeSignal {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        let mut notified = match self.notified.lock() {
-            Ok(guard) => guard,
-            Err(poison) => poison.into_inner(),
-        };
-        *notified = true;
-        self.condvar.notify_all();
-    }
-}
-
-fn deadline_after(timeout: Option<Duration>) -> std::io::Result<Option<Instant>> {
-    timeout
-        .map(|timeout| {
-            Instant::now()
-                .checked_add(timeout)
-                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "WinRT 超时值溢出"))
-        })
-        .transpose()
-}
-
-fn wait_until<F>(
-    mut future: Pin<&mut F>,
-    signal: &Arc<WakeSignal>,
-    deadline: Option<Instant>,
-) -> std::io::Result<Option<F::Output>>
-where
-    F: Future + ?Sized,
-{
-    let waker = Waker::from(signal.clone());
-    let mut context = Context::from_waker(&waker);
-    loop {
-        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
-            return Ok(Some(output));
-        }
-        let now = Instant::now();
-        if let Some(deadline) = deadline {
-            if now >= deadline {
-                return Ok(None);
-            }
-        }
-        let mut notified = match signal.notified.lock() {
-            Ok(guard) => guard,
-            Err(poison) => poison.into_inner(),
-        };
-        if !*notified {
-            match deadline {
-                Some(deadline) => {
-                    let remaining = deadline.saturating_duration_since(now);
-                    let wait = match signal.condvar.wait_timeout(notified, remaining) {
-                        Ok(wait) => wait,
-                        Err(poison) => poison.into_inner(),
-                    };
-                    notified = wait.0;
-                    if wait.1.timed_out() && !*notified {
-                        return Ok(None);
-                    }
-                }
-                None => {
-                    notified = match signal.condvar.wait(notified) {
-                        Ok(guard) => guard,
-                        Err(poison) => poison.into_inner(),
-                    };
-                }
-            }
-        }
-        *notified = false;
     }
 }
 
@@ -354,11 +295,11 @@ where
     F: Future<Output = windows::core::Result<T>>,
     C: FnOnce(),
 {
-    let signal = Arc::new(WakeSignal::default());
+    let signal = Arc::new(super::WaitSignal::default());
     let mut future = pin!(future);
-    match wait_until(future.as_mut(), &signal, Some(deadline))? {
-        Some(result) => Ok(Some(result)),
-        None => {
+    match super::wait_future_until(future.as_mut(), &signal, deadline, None) {
+        super::WaitOutcome::Ready(result) => Ok(Some(result)),
+        super::WaitOutcome::TimedOut | super::WaitOutcome::Canceled => {
             cancel();
             Ok(None)
         }
@@ -367,48 +308,44 @@ where
 
 fn await_u32_operation(
     operation: DataReaderLoadOperation,
-    timeout: Option<Duration>,
+    timeout: Duration,
+    cancel_flag: Option<&AtomicBool>,
     timeout_message: &'static str,
 ) -> std::io::Result<u32> {
-    let Some(deadline) = deadline_after(timeout)? else {
-        return operation
-            .join()
-            .map_err(|error| std::io::Error::other(format!("WinRT 异步操作失败：{error}")));
-    };
+    let deadline = super::operation_deadline(timeout)?;
     let cancel_operation = operation.clone();
-    let future = operation.into_future();
-    let signal = Arc::new(WakeSignal::default());
-    let mut future = pin!(future);
-    match wait_until(future.as_mut(), &signal, Some(deadline))? {
-        Some(result) => result.map_err(|error| std::io::Error::other(format!("WinRT 异步操作失败：{error}"))),
-        None => {
+    let signal = Arc::new(super::WaitSignal::default());
+    let mut future = pin!(operation.into_future());
+    match super::wait_future_until(future.as_mut(), &signal, deadline, cancel_flag) {
+        super::WaitOutcome::Ready(result) => {
+            result.map_err(|error| std::io::Error::other(format!("WinRT 异步操作失败：{error}")))
+        }
+        super::WaitOutcome::TimedOut => {
             let _ = cancel_operation.Cancel();
+            super::drain_future_bounded(future.as_mut(), super::WINRT_CANCEL_CLEANUP_TIMEOUT);
             Err(std::io::Error::new(std::io::ErrorKind::TimedOut, timeout_message))
         }
+        super::WaitOutcome::Canceled => {
+            let _ = cancel_operation.Cancel();
+            super::drain_future_bounded(future.as_mut(), super::WINRT_CANCEL_CLEANUP_TIMEOUT);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "WinRT 异步操作已取消",
+            ))
+        }
     }
-}
-
-fn poll_read_future(
-    future: &mut Pin<Box<dyn Future<Output = windows::core::Result<u32>> + Send>>,
-    signal: &Arc<WakeSignal>,
-    timeout: Option<Duration>,
-) -> std::io::Result<Option<windows::core::Result<u32>>> {
-    let deadline = deadline_after(timeout)?;
-    wait_until(future.as_mut(), signal, deadline)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use std::future::pending;
+    use std::task::Poll;
 
     #[test]
-    fn wait_until_returns_ready_result() {
-        let signal = Arc::new(WakeSignal::default());
-        let mut future = pin!(std::future::ready(Ok::<u32, windows::core::Error>(7)));
-        let deadline = deadline_after(Some(Duration::from_millis(50))).unwrap().unwrap();
-        let result = wait_until(future.as_mut(), &signal, Some(deadline))
+    fn await_winrt_returns_ready_result() {
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let result = await_winrt(std::future::ready(Ok::<u32, windows::core::Error>(7)), || {}, deadline)
             .unwrap()
             .unwrap()
             .unwrap();
@@ -416,53 +353,48 @@ mod tests {
     }
 
     #[test]
-    fn wait_until_returns_none_when_deadline_expires() {
-        let signal = Arc::new(WakeSignal::default());
-        let mut future = pin!(pending::<windows::core::Result<u32>>());
-        let deadline = deadline_after(Some(Duration::from_millis(20))).unwrap().unwrap();
-        assert!(wait_until(future.as_mut(), &signal, Some(deadline)).unwrap().is_none());
+    fn await_winrt_timeout_cancels_and_returns_none() {
+        let canceled = Arc::new(AtomicBool::new(false));
+        let flag = canceled.clone();
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(20);
+        let result = await_winrt(
+            std::future::pending::<windows::core::Result<u32>>(),
+            move || flag.store(true, Ordering::SeqCst),
+            deadline,
+        )
+        .unwrap();
+        assert!(result.is_none(), "超时必须返回 None 而不是无限阻塞");
+        assert!(canceled.load(Ordering::SeqCst));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
-    fn pending_read_survives_timeout_and_completes_later() {
-        let state = Arc::new(Mutex::new((false, None::<Waker>)));
-        let poll_state = Arc::clone(&state);
-        let mut future: Pin<Box<dyn Future<Output = windows::core::Result<u32>> + Send>> =
-            Box::pin(std::future::poll_fn(move |context| {
-                let mut guard = match poll_state.lock() {
-                    Ok(guard) => guard,
-                    Err(poison) => poison.into_inner(),
-                };
-                if guard.0 {
-                    Poll::Ready(Ok(7))
-                } else {
-                    guard.1 = Some(context.waker().clone());
-                    Poll::Pending
-                }
-            }));
-        let signal = Arc::new(WakeSignal::default());
-        let first = poll_read_future(&mut future, &signal, Some(Duration::from_millis(10))).unwrap();
-        assert!(first.is_none());
-        let wake_state = Arc::clone(&state);
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
-            let waker = {
-                let mut guard = match wake_state.lock() {
-                    Ok(guard) => guard,
-                    Err(poison) => poison.into_inner(),
-                };
-                guard.0 = true;
-                guard.1.take()
-            };
-            if let Some(waker) = waker {
-                waker.wake();
+    fn clipboard_pending_read_survives_timeout_and_completes_later() {
+        use std::future::Future;
+        use std::pin::Pin;
+
+        let ready = Arc::new(AtomicBool::new(false));
+        let poll_ready = ready.clone();
+        let mut state: super::super::PendingRead<()> = super::super::PendingRead::default();
+        let future: Pin<Box<dyn Future<Output = Result<u32, ()>> + Send>> = Box::pin(std::future::poll_fn(move |_| {
+            if poll_ready.load(Ordering::Acquire) {
+                Poll::Ready(Ok(7))
+            } else {
+                Poll::Pending
             }
-        });
-        let result = poll_read_future(&mut future, &signal, Some(Duration::from_secs(1)))
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(result, 7);
+        }));
+        let canceled = Arc::new(AtomicBool::new(false));
+        let cancel_flag = canceled.clone();
+        state.start_load(Box::new(move || cancel_flag.store(true, Ordering::SeqCst)), future);
+        let first = state.await_pending(Instant::now() + Duration::from_millis(10), None);
+        assert!(matches!(first, super::super::PendingPoll::TimedOut));
+        assert!(state.has_pending(), "读超时不得销毁未完成的 LoadAsync");
+        assert!(!canceled.load(Ordering::SeqCst), "读超时不得取消在途 LoadAsync");
+        ready.store(true, Ordering::Release);
+        let second = state.await_pending(Instant::now() + Duration::from_secs(1), None);
+        assert!(matches!(second, super::super::PendingPoll::Loaded(7)));
+        assert!(!state.has_pending());
     }
 
     #[test]

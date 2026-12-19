@@ -1724,6 +1724,41 @@ mod tests {
     }
 
     #[test]
+    fn prompt_eof_half_line_is_discarded_and_never_submitted() {
+        let (_root, mock, ctx) = cli_context();
+        mock.set_pair_prompt(PinPromptKind::Pin);
+        let args = pair_args();
+        let id = DeviceId::parse(&args.address).unwrap();
+        let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        let mut ctx = ctx;
+        ctx.events = event_rx;
+        let input = SharedInput::from_reader(std::io::Cursor::new(b"1234".to_vec()));
+        let pair_input = input.clone();
+        let mock_clone = mock.clone();
+        let handle = std::thread::spawn(move || pair_with_io(&ctx, &args, true, pair_input, Duration::from_secs(2)));
+        wait_until(|| mock_clone.has_call("pair"), "未发起配对");
+        event_tx.send(injected_pin_prompt(id)).unwrap();
+        let error = handle.join().unwrap().unwrap_err();
+        assert!(error.message().contains("读取配对输入失败"));
+        let calls = mock.take_calls();
+        assert!(
+            !calls.iter().any(|call| call.method() == "answer_pin"),
+            "提示内 EOF 半行绝不得作为 PIN 提交"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.method() == "answer_prompt" && call.detail().contains("accept=false")),
+            "EOF 半行必须拒绝挂起配对请求"
+        );
+        assert!(
+            input.next_line().is_none(),
+            "提示内 EOF 半行必须清零丢弃，绝不得回流 REPL"
+        );
+        let _ = mock.cancel_pair_prompt();
+    }
+
+    #[test]
     fn prompt_channel_closed_rejects_pending_with_read_failure() {
         let (_root, mock, ctx) = cli_context();
         mock.set_pair_prompt(PinPromptKind::Confirm);

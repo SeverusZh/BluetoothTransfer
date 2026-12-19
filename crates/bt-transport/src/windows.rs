@@ -9,7 +9,7 @@ mod identity;
 use std::collections::HashSet;
 use std::future::{Future, IntoFuture};
 use std::io::{Read, Write};
-use std::pin::pin;
+use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
@@ -53,6 +53,8 @@ const SERVICE_START_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_RFCOMM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_STREAM_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const WINRT_CANCEL_CLEANUP_TIMEOUT: Duration = Duration::from_millis(500);
+const WINRT_READ_CHUNK: u32 = 64 * 1024;
 
 #[derive(Debug)]
 enum AwaitError {
@@ -88,39 +90,35 @@ fn operation_deadline(timeout: Duration) -> std::io::Result<Instant> {
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "WinRT 超时值溢出"))
 }
 
-fn await_winrt_operation<T, F, C>(
-    future: F,
-    cancel: C,
+enum WaitOutcome<T> {
+    Ready(T),
+    TimedOut,
+    Canceled,
+}
+
+fn wait_future_until<F>(
+    mut future: Pin<&mut F>,
+    signal: &Arc<WaitSignal>,
     deadline: Instant,
     cancel_flag: Option<&AtomicBool>,
-) -> Result<T, AwaitError>
+) -> WaitOutcome<F::Output>
 where
-    F: Future<Output = windows::core::Result<T>>,
-    C: FnOnce(),
+    F: Future + ?Sized,
 {
-    let mut cancel_action = Some(cancel);
-    let signal = Arc::new(WaitSignal::default());
     let waker = Waker::from(signal.clone());
     let mut context = Context::from_waker(&waker);
-    let mut future = pin!(future);
     loop {
         if let Some(flag) = cancel_flag {
             if flag.load(Ordering::Acquire) {
-                if let Some(action) = cancel_action.take() {
-                    action();
-                }
-                return Err(AwaitError::Canceled);
+                return WaitOutcome::Canceled;
             }
         }
-        if let Poll::Ready(result) = future.as_mut().poll(&mut context) {
-            return result.map_err(AwaitError::Winrt);
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return WaitOutcome::Ready(output);
         }
         let now = Instant::now();
         if now >= deadline {
-            if let Some(action) = cancel_action.take() {
-                action();
-            }
-            return Err(AwaitError::Timeout);
+            return WaitOutcome::TimedOut;
         }
         let mut notified = match signal.notified.lock() {
             Ok(guard) => guard,
@@ -140,6 +138,186 @@ where
             notified = guard;
         }
         *notified = false;
+    }
+}
+
+fn drain_future_bounded<F>(future: Pin<&mut F>, timeout: Duration)
+where
+    F: Future + ?Sized,
+{
+    let Some(deadline) = Instant::now().checked_add(timeout) else {
+        return;
+    };
+    let signal = Arc::new(WaitSignal::default());
+    let _ = wait_future_until(future, &signal, deadline, None);
+}
+
+fn await_winrt_operation<T, F, C>(
+    future: F,
+    cancel: C,
+    deadline: Instant,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<T, AwaitError>
+where
+    F: Future<Output = windows::core::Result<T>>,
+    C: FnOnce(),
+{
+    let mut cancel_action = Some(cancel);
+    let signal = Arc::new(WaitSignal::default());
+    let mut future = pin!(future);
+    match wait_future_until(future.as_mut(), &signal, deadline, cancel_flag) {
+        WaitOutcome::Ready(result) => result.map_err(AwaitError::Winrt),
+        WaitOutcome::TimedOut => {
+            if let Some(action) = cancel_action.take() {
+                action();
+            }
+            Err(AwaitError::Timeout)
+        }
+        WaitOutcome::Canceled => {
+            if let Some(action) = cancel_action.take() {
+                action();
+            }
+            Err(AwaitError::Canceled)
+        }
+    }
+}
+
+struct PendingLoad<E> {
+    cancel: Box<dyn FnMut() + Send>,
+    future: Pin<Box<dyn Future<Output = Result<u32, E>> + Send>>,
+}
+
+struct PendingRead<E> {
+    pending: Option<PendingLoad<E>>,
+    buffered: Vec<u8>,
+    buffer_offset: usize,
+}
+
+impl<E> Default for PendingRead<E> {
+    fn default() -> Self {
+        Self {
+            pending: None,
+            buffered: Vec::new(),
+            buffer_offset: 0,
+        }
+    }
+}
+
+enum PendingPoll<E> {
+    Loaded(u32),
+    Winrt(E),
+    TimedOut,
+    Canceled,
+    Idle,
+}
+
+impl<E> PendingRead<E> {
+    fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn start_load(
+        &mut self,
+        cancel: Box<dyn FnMut() + Send>,
+        future: Pin<Box<dyn Future<Output = Result<u32, E>> + Send>>,
+    ) {
+        debug_assert!(self.pending.is_none(), "不得并行启动第二个 WinRT LoadAsync");
+        debug_assert!(self.buffer_offset >= self.buffered.len(), "新读取前必须消费完暂存字节");
+        self.buffered.clear();
+        self.buffer_offset = 0;
+        self.pending = Some(PendingLoad { cancel, future });
+    }
+
+    fn copy_buffered(&mut self, target: &mut [u8]) -> usize {
+        if target.is_empty() {
+            return 0;
+        }
+        let available = self.buffered.len().saturating_sub(self.buffer_offset);
+        let count = available.min(target.len());
+        if count == 0 {
+            return 0;
+        }
+        let end = self.buffer_offset + count;
+        target[..count].copy_from_slice(&self.buffered[self.buffer_offset..end]);
+        self.buffer_offset = end;
+        if self.buffer_offset == self.buffered.len() {
+            self.buffered.clear();
+            self.buffer_offset = 0;
+        }
+        count
+    }
+
+    fn stage_loaded(&mut self, bytes: Vec<u8>) {
+        debug_assert!(self.buffer_offset >= self.buffered.len());
+        self.buffered = bytes;
+        self.buffer_offset = 0;
+    }
+
+    fn await_pending(&mut self, deadline: Instant, cancel_flag: Option<&AtomicBool>) -> PendingPoll<E> {
+        let signal = Arc::new(WaitSignal::default());
+        let waker = Waker::from(signal.clone());
+        let mut context = Context::from_waker(&waker);
+        loop {
+            if cancel_flag.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return PendingPoll::Canceled;
+            }
+            let ready = match self.pending.as_mut() {
+                Some(pending) => match pending.future.as_mut().poll(&mut context) {
+                    Poll::Ready(result) => Some(result),
+                    Poll::Pending => None,
+                },
+                None => return PendingPoll::Idle,
+            };
+            if let Some(result) = ready {
+                return match result {
+                    Ok(loaded) => {
+                        self.pending = None;
+                        PendingPoll::Loaded(loaded)
+                    }
+                    Err(error) => {
+                        if let Some(mut pending) = self.pending.take() {
+                            (pending.cancel)();
+                        }
+                        PendingPoll::Winrt(error)
+                    }
+                };
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return PendingPoll::TimedOut;
+            }
+            let mut notified = match signal.notified.lock() {
+                Ok(guard) => guard,
+                Err(poison) => poison.into_inner(),
+            };
+            if !*notified {
+                let remaining = deadline.saturating_duration_since(now);
+                let wait_for = if cancel_flag.is_some() {
+                    remaining.min(CANCEL_POLL_INTERVAL)
+                } else {
+                    remaining
+                };
+                let (guard, _) = match signal.condvar.wait_timeout(notified, wait_for) {
+                    Ok(wait) => wait,
+                    Err(poison) => poison.into_inner(),
+                };
+                notified = guard;
+            }
+            *notified = false;
+        }
+    }
+
+    fn cancel_and_drain(&mut self, cleanup_timeout: Duration) {
+        let Some(mut pending) = self.pending.take() else {
+            return;
+        };
+        (pending.cancel)();
+        drain_future_bounded(pending.future.as_mut(), cleanup_timeout);
+    }
+
+    fn clear_buffered(&mut self) {
+        self.buffered.clear();
+        self.buffer_offset = 0;
     }
 }
 
@@ -188,6 +366,7 @@ struct RfcommStream {
     peer: Option<DeviceId>,
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
+    pending: PendingRead<windows::core::Error>,
     canceled: Arc<AtomicBool>,
 }
 
@@ -207,6 +386,7 @@ impl RfcommStream {
             peer,
             read_timeout: None,
             write_timeout: None,
+            pending: PendingRead::default(),
             canceled: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -217,40 +397,56 @@ impl Read for RfcommStream {
         if buffer.is_empty() {
             return Ok(0);
         }
+        if self.canceled.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "WinRT 读取已取消"));
+        }
+        let staged = self.pending.copy_buffered(buffer);
+        if staged > 0 {
+            return Ok(staged);
+        }
+        if !self.pending.has_pending() {
+            let operation = self
+                .reader
+                .LoadAsync(WINRT_READ_CHUNK)
+                .map_err(|error| std::io::Error::other(format!("WinRT 读取失败：{error}")))?;
+            let cancel = operation.clone();
+            let future = Box::pin(operation.into_future());
+            self.pending.start_load(
+                Box::new(move || {
+                    let _ = cancel.Cancel();
+                }),
+                future,
+            );
+        }
         let timeout = self.read_timeout.unwrap_or(DEFAULT_STREAM_IO_TIMEOUT);
         let deadline = operation_deadline(timeout)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string()))?;
-        let operation = self
-            .reader
-            .LoadAsync(buffer.len() as u32)
-            .map_err(|error| std::io::Error::other(format!("WinRT 读取失败：{error}")))?;
-        let cancel = operation.clone();
-        let loaded = match await_winrt_operation(
-            operation.into_future(),
-            || {
-                let _ = cancel.Cancel();
-            },
-            deadline,
-            Some(&self.canceled),
-        ) {
-            Ok(loaded) => loaded,
-            Err(AwaitError::Winrt(error)) => return Err(std::io::Error::other(format!("WinRT 读取失败：{error}"))),
-            Err(AwaitError::Timeout) => {
-                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "WinRT 读取超时"))
+        match self.pending.await_pending(deadline, Some(&self.canceled)) {
+            PendingPoll::Loaded(0) => Ok(0),
+            PendingPoll::Loaded(loaded) => {
+                let mut bytes = vec![0u8; loaded as usize];
+                if let Err(error) = self.reader.ReadBytes(&mut bytes) {
+                    self.pending.cancel_and_drain(WINRT_CANCEL_CLEANUP_TIMEOUT);
+                    return Err(std::io::Error::other(format!("WinRT 读取缓冲失败：{error}")));
+                }
+                self.pending.stage_loaded(bytes);
+                let count = self.pending.copy_buffered(buffer);
+                if count == 0 {
+                    return Err(std::io::Error::other("WinRT 读取未返回任何字节"));
+                }
+                Ok(count)
             }
-            Err(AwaitError::Canceled) => {
-                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "WinRT 读取已取消"))
+            PendingPoll::Winrt(error) => {
+                self.pending.cancel_and_drain(WINRT_CANCEL_CLEANUP_TIMEOUT);
+                Err(std::io::Error::other(format!("WinRT 读取失败：{error}")))
             }
-        };
-        if loaded == 0 {
-            return Ok(0);
+            PendingPoll::TimedOut => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "WinRT 读取超时")),
+            PendingPoll::Canceled => {
+                self.pending.cancel_and_drain(WINRT_CANCEL_CLEANUP_TIMEOUT);
+                Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "WinRT 读取已取消"))
+            }
+            PendingPoll::Idle => Err(std::io::Error::other("WinRT 读取状态缺失")),
         }
-        let mut bytes = vec![0u8; loaded as usize];
-        self.reader
-            .ReadBytes(&mut bytes)
-            .map_err(|error| std::io::Error::other(format!("WinRT 读取缓冲失败：{error}")))?;
-        buffer[..bytes.len()].copy_from_slice(&bytes);
-        Ok(bytes.len())
     }
 }
 
@@ -320,6 +516,8 @@ impl TransportStream for RfcommStream {
 
     fn close_stream(&mut self) -> TransportResult<()> {
         self.canceled.store(true, Ordering::Release);
+        self.pending.cancel_and_drain(WINRT_CANCEL_CLEANUP_TIMEOUT);
+        self.pending.clear_buffered();
         let _ = self.reader.Close();
         let _ = self.writer.Close();
         let _ = self.socket.Close();
@@ -1576,5 +1774,136 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(canceled.kind(), BtErrorKind::Canceled);
+    }
+
+    #[test]
+    fn pending_read_reuses_inflight_load_across_timeouts_without_canceling_or_dropping() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let ready = Arc::new(AtomicBool::new(false));
+        let poll_ready = ready.clone();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let drop_flag = DropFlag(dropped.clone());
+        let future: Pin<Box<dyn Future<Output = Result<u32, ()>> + Send>> = Box::pin(std::future::poll_fn(move |_| {
+            let _keep_alive = drop_flag.0.load(Ordering::Relaxed);
+            if poll_ready.load(Ordering::Acquire) {
+                Poll::Ready(Ok(5))
+            } else {
+                Poll::Pending
+            }
+        }));
+        let cancel_count = Arc::new(AtomicUsize::new(0));
+        let cancel_counter = cancel_count.clone();
+        let mut state: PendingRead<()> = PendingRead::default();
+        state.start_load(
+            Box::new(move || {
+                cancel_counter.fetch_add(1, Ordering::SeqCst);
+            }),
+            future,
+        );
+        let first = state.await_pending(Instant::now() + Duration::from_millis(10), None);
+        assert!(matches!(first, PendingPoll::TimedOut));
+        assert!(state.has_pending(), "超时必须保留同一个在途 LoadAsync");
+        assert!(!dropped.load(Ordering::SeqCst), "超时不得丢弃 LoadAsync Future");
+        assert_eq!(cancel_count.load(Ordering::SeqCst), 0, "超时不得调用 Cancel");
+        let second = state.await_pending(Instant::now() + Duration::from_millis(10), None);
+        assert!(matches!(second, PendingPoll::TimedOut));
+        assert!(state.has_pending());
+        assert_eq!(cancel_count.load(Ordering::SeqCst), 0);
+        ready.store(true, Ordering::Release);
+        let third = state.await_pending(Instant::now() + Duration::from_secs(1), None);
+        assert!(matches!(third, PendingPoll::Loaded(5)));
+        assert!(!state.has_pending());
+        assert!(dropped.load(Ordering::SeqCst), "完成后释放原 Future");
+        assert_eq!(cancel_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn pending_read_stages_loaded_bytes_across_arbitrary_buffer_sizes() {
+        let mut state: PendingRead<()> = PendingRead::default();
+        state.stage_loaded(vec![1, 2, 3, 4, 5, 6, 7]);
+        let mut first = [0u8; 3];
+        assert_eq!(state.copy_buffered(&mut first), 3);
+        assert_eq!(first, [1, 2, 3]);
+        let mut one = [0u8; 1];
+        assert_eq!(state.copy_buffered(&mut one), 1);
+        assert_eq!(one, [4]);
+        let mut rest = [0u8; 8];
+        assert_eq!(state.copy_buffered(&mut rest), 3);
+        assert_eq!(&rest[..3], [5, 6, 7]);
+        assert_eq!(state.copy_buffered(&mut rest), 0, "暂存耗尽后不得重复返回旧字节");
+        let mut after = [0u8; 4];
+        assert_eq!(state.copy_buffered(&mut after), 0);
+    }
+
+    #[test]
+    fn pending_read_cancel_and_drain_is_bounded_and_cancels_once() {
+        use std::sync::atomic::AtomicUsize;
+
+        let cancel_count = Arc::new(AtomicUsize::new(0));
+        let cancel_counter = cancel_count.clone();
+        let mut state: PendingRead<()> = PendingRead::default();
+        state.start_load(
+            Box::new(move || {
+                cancel_counter.fetch_add(1, Ordering::SeqCst);
+            }),
+            Box::pin(std::future::pending()),
+        );
+        let started = Instant::now();
+        state.cancel_and_drain(Duration::from_millis(20));
+        assert!(started.elapsed() < Duration::from_secs(1), "取消清理必须有界");
+        assert_eq!(cancel_count.load(Ordering::SeqCst), 1);
+        assert!(!state.has_pending());
+        state.cancel_and_drain(Duration::from_millis(20));
+        assert_eq!(cancel_count.load(Ordering::SeqCst), 1, "已清理的条目不得重复取消");
+    }
+
+    #[test]
+    fn pending_read_cancel_flag_and_fatal_error_clear_inflight_state() {
+        use std::sync::atomic::AtomicUsize;
+
+        let cancel_count = Arc::new(AtomicUsize::new(0));
+        let cancel_counter = cancel_count.clone();
+        let mut state: PendingRead<()> = PendingRead::default();
+        state.start_load(
+            Box::new(move || {
+                cancel_counter.fetch_add(1, Ordering::SeqCst);
+            }),
+            Box::pin(std::future::ready(Ok(9))),
+        );
+        let cancel_flag = AtomicBool::new(true);
+        let canceled = state.await_pending(Instant::now() + Duration::from_secs(1), Some(&cancel_flag));
+        assert!(matches!(canceled, PendingPoll::Canceled), "取消标志必须优先于就绪结果");
+        assert!(state.has_pending(), "取消结果交由调用方执行有界取消清理");
+        state.cancel_and_drain(Duration::from_millis(20));
+        assert_eq!(cancel_count.load(Ordering::SeqCst), 1);
+        assert!(!state.has_pending());
+
+        let fatal_cancel_count = Arc::new(AtomicUsize::new(0));
+        let fatal_cancel_counter = fatal_cancel_count.clone();
+        let mut state: PendingRead<&'static str> = PendingRead::default();
+        state.start_load(
+            Box::new(move || {
+                fatal_cancel_counter.fetch_add(1, Ordering::SeqCst);
+            }),
+            Box::pin(std::future::ready(Err::<u32, &'static str>("boom"))),
+        );
+        match state.await_pending(Instant::now() + Duration::from_secs(1), None) {
+            PendingPoll::Winrt("boom") => {}
+            _ => panic!("必须返回 WinRT 错误"),
+        }
+        assert!(!state.has_pending());
+        assert_eq!(
+            fatal_cancel_count.load(Ordering::SeqCst),
+            1,
+            "致命错误路径必须显式 Cancel 已结束的在途操作"
+        );
     }
 }

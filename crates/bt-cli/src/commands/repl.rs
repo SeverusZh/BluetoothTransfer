@@ -35,6 +35,14 @@ struct ReplHelp {
     note: &'static str,
 }
 
+#[derive(Serialize)]
+struct ReplVersion {
+    ok: bool,
+    command: &'static str,
+    name: &'static str,
+    version: &'static str,
+}
+
 pub fn run(cli: &Cli) -> i32 {
     let mode = OutputMode::from_flags(cli.json, cli.events);
     let mut ctx = match Context::open_without_resume(mode) {
@@ -90,8 +98,35 @@ pub fn run(cli: &Cli) -> i32 {
         let parsed = match Cli::try_parse_from(std::iter::once("bt".to_string()).chain(tokens)) {
             Ok(parsed) => parsed,
             Err(error) => {
-                let message = repl_parse_error_message(&error);
                 let output_mode = if line_mode.is_human() { mode } else { line_mode };
+                match error.kind() {
+                    clap::error::ErrorKind::DisplayHelp => {
+                        if output_mode.is_human() {
+                            let _ = error.print();
+                        } else {
+                            print_help(output_mode);
+                        }
+                        continue;
+                    }
+                    clap::error::ErrorKind::DisplayVersion => {
+                        if output_mode.is_human() {
+                            let _ = error.print();
+                        } else {
+                            emit_result(
+                                output_mode,
+                                &ReplVersion {
+                                    ok: true,
+                                    command: "repl.version",
+                                    name: "bt",
+                                    version: env!("CARGO_PKG_VERSION"),
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                let message = repl_parse_error_message(&error);
                 if output_mode.is_human() {
                     eprintln!("{message}");
                 } else {

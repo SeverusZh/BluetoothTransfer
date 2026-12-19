@@ -1036,6 +1036,45 @@ fn send_folder_rejects_zip32_limit_with_unsupported_error() {
 }
 
 #[test]
+fn repl_help_and_version_flags_print_instead_of_parse_error() {
+    let env = Env::new();
+    let output = run_with_stdin(&env, "bt", &["repl"], Some("--help\n-h\n--version\n-V\nquit\n"));
+    assert_eq!(code(&output), 0, "stderr={}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stdout.contains("Usage: bt"), "stdout 应包含帮助：{stdout}");
+    assert!(
+        stdout.contains(&format!("bt {}", env!("CARGO_PKG_VERSION"))),
+        "stdout 应包含版本：{stdout}"
+    );
+    for forbidden in ["未知子命令", "命令或参数无效", "缺少子命令"] {
+        assert!(
+            !stderr.contains(forbidden),
+            "stderr 不得把 --help/--version 当错误：{stderr}"
+        );
+        assert!(
+            !stdout.contains(forbidden),
+            "stdout 不得把 --help/--version 当错误：{stdout}"
+        );
+    }
+
+    let structured = run_with_stdin(&env, "bt", &["repl", "--json"], Some("--help\n--version\nquit\n"));
+    assert_eq!(
+        code(&structured),
+        0,
+        "stderr={}",
+        String::from_utf8_lossy(&structured.stderr)
+    );
+    let lines = ndjson(&structured);
+    assert_eq!(lines.len(), 2, "json 模式应输出两个结构化结果：{lines:?}");
+    assert_eq!(lines[0]["ok"], true);
+    assert_eq!(lines[0]["command"], "repl.help");
+    assert_eq!(lines[1]["ok"], true);
+    assert_eq!(lines[1]["command"], "repl.version");
+    assert_eq!(lines[1]["version"], env!("CARGO_PKG_VERSION"));
+}
+
+#[test]
 fn repl_help_emits_structured_rows() {
     let env = Env::new();
     let output = run_with_stdin(&env, "bt", &["repl", "--json"], Some("help\n?\nquit\n"));
