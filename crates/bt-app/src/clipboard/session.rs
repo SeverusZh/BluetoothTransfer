@@ -855,6 +855,12 @@ fn handshake_until(
     result
 }
 
+#[derive(Clone, Debug)]
+pub(super) enum Baseline {
+    Revision(u64),
+    Snapshot(Option<Snapshot>),
+}
+
 /// 没有系统变更序号时保留严格快照基线，断开后立即释放。
 pub(super) struct Watch {
     clipboard: Arc<dyn Clipboard>,
@@ -886,6 +892,35 @@ impl Watch {
             baseline_snapshot,
             echo: None,
             suppressed: None,
+        })
+    }
+
+    fn baseline_state(&self) -> Baseline {
+        match self.revision {
+            Some(revision) => Baseline::Revision(revision),
+            None => Baseline::Snapshot(self.baseline_snapshot.clone()),
+        }
+    }
+
+    fn restore(clipboard: Arc<dyn Clipboard>, baseline: Baseline) -> Result<Self, BtError> {
+        clipboard.capability()?;
+        Ok(match baseline {
+            Baseline::Revision(revision) => Self {
+                clipboard,
+                revision: Some(revision),
+                value: None,
+                baseline_snapshot: None,
+                echo: None,
+                suppressed: None,
+            },
+            Baseline::Snapshot(snapshot) => Self {
+                clipboard,
+                revision: None,
+                value: snapshot.as_ref().and_then(content_from_snapshot),
+                baseline_snapshot: snapshot,
+                echo: None,
+                suppressed: None,
+            },
         })
     }
 
@@ -1197,17 +1232,21 @@ pub(super) struct ClipboardActor {
 
 enum ClipCommand {
     Reset {
+        reply: Sender<Result<Baseline, BtError>>,
+    },
+    Restore {
+        baseline: Baseline,
         reply: Sender<Result<(), BtError>>,
     },
     Next {
-        reply: Sender<Result<Option<Content>, BtError>>,
+        reply: Sender<Result<(Option<Content>, Baseline), BtError>>,
     },
     Apply {
         content: Content,
         auth: SessionAuth,
         role: &'static str,
         commit: Arc<AtomicU8>,
-        reply: Sender<Result<(), BtError>>,
+        reply: Sender<Result<Baseline, BtError>>,
     },
     Current {
         reply: Sender<Result<Option<Content>, BtError>>,
@@ -1290,22 +1329,44 @@ impl ClipboardActor {
         }
     }
 
-    fn reset(&self) -> Result<(), BtError> {
+    fn reset_baseline(&self) -> Result<Baseline, BtError> {
         let (reply, rx) = bounded(1);
         self.send(ClipCommand::Reset { reply })?;
         self.receive(rx, ACTOR_RESET_TIMEOUT, || BtError::timeout("建立剪贴板基线超时"))?
     }
 
-    fn next(&self) -> Result<Option<Content>, BtError> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn reset(&self) -> Result<(), BtError> {
+        self.reset_baseline().map(|_| ())
+    }
+
+    fn restore(&self, baseline: Baseline) -> Result<(), BtError> {
+        let (reply, rx) = bounded(1);
+        self.send(ClipCommand::Restore { baseline, reply })?;
+        self.receive(rx, ACTOR_RESET_TIMEOUT, || BtError::timeout("恢复剪贴板基线超时"))?
+    }
+
+    fn next_baseline(&self) -> Result<(Option<Content>, Baseline), BtError> {
         let (reply, rx) = bounded(1);
         self.send(ClipCommand::Next { reply })?;
         self.receive(rx, ACTOR_NEXT_TIMEOUT, || BtError::timeout("读取剪贴板超时"))?
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn next(&self) -> Result<Option<Content>, BtError> {
+        self.next_baseline().map(|(item, _)| item)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     fn apply(&self, content: Content, auth: SessionAuth, role: &'static str) -> Result<(), BtError> {
         self.apply_with_timeout(content, auth, role, ACTOR_APPLY_TIMEOUT)
     }
 
+    fn apply_baseline(&self, content: Content, auth: SessionAuth, role: &'static str) -> Result<Baseline, BtError> {
+        self.apply_baseline_with_timeout(content, auth, role, ACTOR_APPLY_TIMEOUT)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     fn apply_with_timeout(
         &self,
         content: Content,
@@ -1313,6 +1374,17 @@ impl ClipboardActor {
         role: &'static str,
         timeout: Duration,
     ) -> Result<(), BtError> {
+        self.apply_baseline_with_timeout(content, auth, role, timeout)
+            .map(|_| ())
+    }
+
+    fn apply_baseline_with_timeout(
+        &self,
+        content: Content,
+        auth: SessionAuth,
+        role: &'static str,
+        timeout: Duration,
+    ) -> Result<Baseline, BtError> {
         let (reply, rx) = bounded(1);
         let commit = Arc::new(AtomicU8::new(APPLY_PENDING));
         if let Err(error) = self.send(ClipCommand::Apply {
@@ -1409,6 +1481,7 @@ impl Drop for ClipboardActor {
 struct PoolState {
     actor: Option<ClipboardActor>,
     needs_baseline: bool,
+    baseline: Option<Baseline>,
 }
 
 // 共享同一预算的观察线程池：故障 actor 摘除后按预算重建并恢复基线。
@@ -1426,6 +1499,7 @@ impl ClipboardActorPool {
             state: Mutex::new(PoolState {
                 actor: None,
                 needs_baseline: true,
+                baseline: None,
             }),
         }
     }
@@ -1460,7 +1534,32 @@ impl ClipboardActorPool {
     fn reset_locked(&self, state: &mut PoolState) -> Result<(), BtError> {
         state.needs_baseline = true;
         let result = match state.actor.as_ref() {
-            Some(actor) => actor.reset(),
+            Some(actor) => actor.reset_baseline(),
+            None => Err(BtError::internal("剪贴板观察未初始化")),
+        };
+        match result {
+            Ok(baseline) => {
+                state.needs_baseline = false;
+                state.baseline = Some(baseline);
+                Ok(())
+            }
+            Err(error) => {
+                self.evict_if_faulted(state);
+                Err(error)
+            }
+        }
+    }
+
+    fn restore_locked(&self, state: &mut PoolState) -> Result<(), BtError> {
+        if !state.needs_baseline {
+            return Ok(());
+        }
+        let Some(baseline) = state.baseline.clone() else {
+            self.reset_locked(state)?;
+            return Ok(());
+        };
+        let result = match state.actor.as_ref() {
+            Some(actor) => actor.restore(baseline),
             None => Err(BtError::internal("剪贴板观察未初始化")),
         };
         match result {
@@ -1475,6 +1574,50 @@ impl ClipboardActorPool {
         }
     }
 
+    fn recover_after_next_fault(
+        &self,
+        state: &mut PoolState,
+        logger: Option<Arc<ClipboardLog>>,
+        fault: BtError,
+    ) -> Result<Option<Content>, BtError> {
+        if let Err(error) = self.ensure_actor(state, logger) {
+            return Err(if error.kind() == BtErrorKind::Unsupported {
+                error
+            } else {
+                fault
+            });
+        }
+        if let Err(error) = self.restore_locked(state) {
+            return Err(if error.kind() == BtErrorKind::Unsupported {
+                error
+            } else {
+                fault
+            });
+        }
+        let probe = match state.actor.as_ref() {
+            Some(actor) => actor.next_baseline(),
+            None => return Err(fault),
+        };
+        match probe {
+            Ok((Some(item), baseline)) => {
+                state.baseline = Some(baseline);
+                Ok(Some(item))
+            }
+            Ok((None, baseline)) => {
+                state.baseline = Some(baseline);
+                Err(fault)
+            }
+            Err(error) => {
+                self.evict_if_faulted(state);
+                if error.kind() == BtErrorKind::Unsupported {
+                    Err(error)
+                } else {
+                    Err(fault)
+                }
+            }
+        }
+    }
+
     pub(super) fn reset(&self, logger: Option<Arc<ClipboardLog>>) -> Result<(), BtError> {
         let mut state = self.lock_state();
         self.ensure_actor(&mut state, logger)?;
@@ -1483,16 +1626,26 @@ impl ClipboardActorPool {
 
     pub(super) fn next(&self, logger: Option<Arc<ClipboardLog>>) -> Result<Option<Content>, BtError> {
         let mut state = self.lock_state();
-        self.ensure_actor(&mut state, logger)?;
-        if state.needs_baseline {
-            self.reset_locked(&mut state)?;
-        }
+        self.ensure_actor(&mut state, logger.clone())?;
+        self.restore_locked(&mut state)?;
         let result = match state.actor.as_ref() {
-            Some(actor) => actor.next(),
+            Some(actor) => actor.next_baseline(),
             None => Err(BtError::internal("剪贴板观察未初始化")),
         };
-        self.evict_if_faulted(&mut state);
-        result
+        match result {
+            Ok((item, baseline)) => {
+                state.baseline = Some(baseline);
+                Ok(item)
+            }
+            Err(error) => {
+                let faulted = state.actor.as_ref().is_some_and(ClipboardActor::faulted);
+                self.evict_if_faulted(&mut state);
+                if error.kind() == BtErrorKind::Unsupported || !faulted {
+                    return Err(error);
+                }
+                self.recover_after_next_fault(&mut state, logger, error)
+            }
+        }
     }
 
     pub(super) fn apply(
@@ -1504,15 +1657,21 @@ impl ClipboardActorPool {
     ) -> Result<(), BtError> {
         let mut state = self.lock_state();
         self.ensure_actor(&mut state, logger)?;
-        if state.needs_baseline {
-            self.reset_locked(&mut state)?;
-        }
+        self.restore_locked(&mut state)?;
         let result = match state.actor.as_ref() {
-            Some(actor) => actor.apply(content, auth, role),
+            Some(actor) => actor.apply_baseline(content, auth, role),
             None => Err(BtError::internal("剪贴板观察未初始化")),
         };
-        self.evict_if_faulted(&mut state);
-        result
+        match result {
+            Ok(baseline) => {
+                state.baseline = Some(baseline);
+                Ok(())
+            }
+            Err(error) => {
+                self.evict_if_faulted(&mut state);
+                Err(error)
+            }
+        }
     }
 
     pub(super) fn current(&self, logger: Option<Arc<ClipboardLog>>) -> Result<Option<Content>, BtError> {
@@ -1537,21 +1696,38 @@ fn clipboard_actor_loop(clipboard: Arc<dyn Clipboard>, logger: Option<Arc<Clipbo
     while let Ok(command) = rx.recv() {
         match command {
             ClipCommand::Reset { reply } => {
-                let result = Watch::baseline(clipboard.clone());
-                match result {
+                let result = match Watch::baseline(clipboard.clone()) {
                     Ok(initialized) => {
+                        let baseline = initialized.baseline_state();
                         watch = Some(initialized);
-                        let _ = reply.send(Ok(()));
+                        Ok(baseline)
                     }
                     Err(error) => {
                         watch = None;
-                        let _ = reply.send(Err(error));
+                        Err(error)
                     }
-                }
+                };
+                let _ = reply.send(result);
+            }
+            ClipCommand::Restore { baseline, reply } => {
+                let result = match Watch::restore(clipboard.clone(), baseline) {
+                    Ok(restored) => {
+                        watch = Some(restored);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        watch = None;
+                        Err(error)
+                    }
+                };
+                let _ = reply.send(result);
             }
             ClipCommand::Next { reply } => {
                 let result = match watch.as_mut() {
-                    Some(watch) => watch.next(),
+                    Some(watch) => match watch.next() {
+                        Ok(item) => Ok((item, watch.baseline_state())),
+                        Err(error) => Err(error),
+                    },
                     None => Err(BtError::internal("剪贴板观察未初始化")),
                 };
                 let _ = reply.send(result);
@@ -1567,7 +1743,7 @@ fn clipboard_actor_loop(clipboard: Arc<dyn Clipboard>, logger: Option<Arc<Clipbo
                 let result = apply_with_auth(&mut watch, content, &auth, commit);
                 if let Some(logger) = logger.as_ref() {
                     match &result {
-                        Ok(()) => logger.record(role, "writeback", "ok", 0, duration_ms(started)),
+                        Ok(_) => logger.record(role, "writeback", "ok", 0, duration_ms(started)),
                         Err(error) => logger.record(
                             role,
                             "writeback",
@@ -1592,7 +1768,7 @@ fn apply_with_auth(
     content: Content,
     auth: &SessionAuth,
     commit: Arc<AtomicU8>,
-) -> Result<(), BtError> {
+) -> Result<Baseline, BtError> {
     let watch = watch.as_mut().ok_or_else(|| BtError::internal("剪贴板观察未初始化"))?;
     let authorize = || auth.force(PAIR_UNKNOWN_DEADLINE).map_err(AuthFailure::into_bt_error);
     let authorize_fast = || auth.fast_authorized().map_err(AuthFailure::into_bt_error);
@@ -1607,7 +1783,8 @@ fn apply_with_auth(
         &authorize_fast,
         Some(&cancel),
         Some(commit.as_ref()),
-    )
+    )?;
+    Ok(watch.baseline_state())
 }
 
 struct InterruptRegistration {
