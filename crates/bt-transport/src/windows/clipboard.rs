@@ -157,7 +157,7 @@ impl Read for ClipboardStream {
             return Ok(0);
         }
         if self.canceled.load(Ordering::Acquire) {
-            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "WinRT 读取已取消"));
+            return Err(canceled_error("WinRT 读取已取消"));
         }
         let staged = self.pending.copy_buffered(buffer);
         if staged > 0 {
@@ -189,7 +189,7 @@ impl Read for ClipboardStream {
             super::PendingPoll::TimedOut => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "WinRT 读取超时")),
             super::PendingPoll::Canceled => {
                 self.pending.cancel_and_drain(super::WINRT_CANCEL_CLEANUP_TIMEOUT);
-                Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "WinRT 读取已取消"))
+                Err(canceled_error("WinRT 读取已取消"))
             }
             super::PendingPoll::Idle => Err(std::io::Error::other("WinRT 读取状态缺失")),
         }
@@ -202,7 +202,7 @@ impl Write for ClipboardStream {
             return Ok(0);
         }
         if self.canceled.load(Ordering::Acquire) {
-            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "WinRT 写入已取消"));
+            return Err(canceled_error("WinRT 写入已取消"));
         }
         self.writer
             .WriteBytes(buffer)
@@ -226,7 +226,7 @@ impl Write for ClipboardStream {
             return Ok(());
         }
         if self.canceled.load(Ordering::Acquire) {
-            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "WinRT 刷新已取消"));
+            return Err(canceled_error("WinRT 刷新已取消"));
         }
         let operation = self
             .writer
@@ -236,6 +236,10 @@ impl Write for ClipboardStream {
         let written = await_u32_operation(operation, timeout, Some(&self.canceled), "WinRT 刷新超时")?;
         ensure_store_complete(written, pending as usize)
     }
+}
+
+fn canceled_error(message: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::ConnectionAborted, message)
 }
 
 fn ensure_store_complete(written: u32, expected: usize) -> std::io::Result<()> {
@@ -328,10 +332,7 @@ fn await_u32_operation(
         super::WaitOutcome::Canceled => {
             let _ = cancel_operation.Cancel();
             super::drain_future_bounded(future.as_mut(), super::WINRT_CANCEL_CLEANUP_TIMEOUT);
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "WinRT 异步操作已取消",
-            ))
+            Err(canceled_error("WinRT 异步操作已取消"))
         }
     }
 }
@@ -395,6 +396,44 @@ mod tests {
         let second = state.await_pending(Instant::now() + Duration::from_secs(1), None);
         assert!(matches!(second, super::super::PendingPoll::Loaded(7)));
         assert!(!state.has_pending());
+    }
+
+    #[test]
+    fn canceled_error_is_terminal_for_write_all() {
+        let error = canceled_error("WinRT 写入已取消");
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
+        assert_ne!(error.kind(), std::io::ErrorKind::Interrupted);
+
+        struct CanceledProbe {
+            canceled: Arc<AtomicBool>,
+            write_calls: usize,
+        }
+        impl Write for CanceledProbe {
+            fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+                self.write_calls += 1;
+                if self.canceled.load(Ordering::Acquire) {
+                    return Err(canceled_error("WinRT 写入已取消"));
+                }
+                Ok(buffer.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.canceled.load(Ordering::Acquire) {
+                    return Err(canceled_error("WinRT 刷新已取消"));
+                }
+                Ok(())
+            }
+        }
+
+        let canceled = Arc::new(AtomicBool::new(true));
+        let mut probe = CanceledProbe {
+            canceled: canceled.clone(),
+            write_calls: 0,
+        };
+        let error = probe.write_all(b"abort-frame").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
+        assert_eq!(probe.write_calls, 1, "永久取消后 write_all 必须立即失败，不得自旋重试");
+        assert_eq!(probe.flush().unwrap_err().kind(), std::io::ErrorKind::ConnectionAborted);
     }
 
     #[test]

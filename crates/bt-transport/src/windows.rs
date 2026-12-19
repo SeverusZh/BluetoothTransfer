@@ -398,7 +398,10 @@ impl Read for RfcommStream {
             return Ok(0);
         }
         if self.canceled.load(Ordering::Acquire) {
-            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "WinRT 读取已取消"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "WinRT 读取已取消",
+            ));
         }
         let staged = self.pending.copy_buffered(buffer);
         if staged > 0 {
@@ -443,7 +446,10 @@ impl Read for RfcommStream {
             PendingPoll::TimedOut => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "WinRT 读取超时")),
             PendingPoll::Canceled => {
                 self.pending.cancel_and_drain(WINRT_CANCEL_CLEANUP_TIMEOUT);
-                Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "WinRT 读取已取消"))
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "WinRT 读取已取消",
+                ))
             }
             PendingPoll::Idle => Err(std::io::Error::other("WinRT 读取状态缺失")),
         }
@@ -474,7 +480,10 @@ impl Write for RfcommStream {
             Ok(_) => Ok(buffer.len()),
             Err(AwaitError::Winrt(error)) => Err(std::io::Error::other(format!("WinRT 提交写入失败：{error}"))),
             Err(AwaitError::Timeout) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "WinRT 写入超时")),
-            Err(AwaitError::Canceled) => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "WinRT 写入已取消")),
+            Err(AwaitError::Canceled) => Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "WinRT 写入已取消",
+            )),
         }
     }
 
@@ -498,7 +507,10 @@ impl Write for RfcommStream {
             Ok(_) => Ok(()),
             Err(AwaitError::Winrt(error)) => Err(std::io::Error::other(format!("WinRT 刷新失败：{error}"))),
             Err(AwaitError::Timeout) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "WinRT 刷新超时")),
-            Err(AwaitError::Canceled) => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "WinRT 刷新已取消")),
+            Err(AwaitError::Canceled) => Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "WinRT 刷新已取消",
+            )),
         }
     }
 }
