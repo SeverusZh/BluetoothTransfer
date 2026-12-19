@@ -14,8 +14,8 @@ use x11rb::protocol::xproto::{BackingStore, EventMask, ImageOrder, Screen, Setup
 use x11rb::rust_connection::{DefaultStream, Stream};
 
 use super::connection::{
-    connect_tcp_address, connect_unix_name, connect_unix_target, load_auth, load_auth_with, resolve_host_with,
-    BoundedStream, HostResolver, ResolverFn,
+    connect_tcp_address, connect_unix_name, connect_unix_target, display_targets, load_auth, load_auth_with,
+    parse_x11_display, resolve_host_with, BoundedStream, HostResolver, ResolverFn, X11Target,
 };
 use super::incr::append_limited;
 use super::uri::{parse_file_uri_list, parse_local_file_uri};
@@ -433,6 +433,78 @@ fn incr_receive_ignores_delete_notifications_and_reassembles_chunks() {
     assert_eq!(text, "hello world");
     drop(clipboard);
     handle.join().unwrap();
+}
+
+fn serve_incr_text_with_marker(marker: usize, chunks: Vec<&'static [u8]>) -> (Result<String, bt_core::BtError>, usize) {
+    let (connection, mut server) = fake_connection(Duration::from_millis(200));
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let deletes_server = deletes.clone();
+    let handle = std::thread::spawn(move || {
+        let mut property_index = 0usize;
+        while let Some(request) = server.read_request().unwrap() {
+            match request.opcode {
+                16 => {
+                    let name = request.intern_name();
+                    server.send_intern_reply(&request, atom_for(&name));
+                }
+                1 | 4 | 43 => {}
+                24 => server.send_selection_notify(
+                    0,
+                    request.u32_at(4),
+                    request.u32_at(8),
+                    request.u32_at(12),
+                    request.u32_at(16),
+                ),
+                20 => {
+                    if property_index == 0 {
+                        server.send_get_property_reply(&request, ATOM_INCR, 32, &(marker as u32).to_ne_bytes(), 0);
+                    } else {
+                        let chunk = chunks.get(property_index - 1).copied().unwrap_or(&[]);
+                        server.send_get_property_reply(&request, ATOM_UTF8, 8, chunk, 0);
+                    }
+                    property_index += 1;
+                }
+                19 => {
+                    if request.u32_at(8) == ATOM_DATA_PROPERTY {
+                        deletes_server.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let window = request.u32_at(4);
+                    let property = request.u32_at(8);
+                    server.send_property_notify(window, property, 0, 1);
+                    server.send_property_notify(window, property, 0, 0);
+                }
+                other => panic!("unexpected opcode {other}"),
+            }
+        }
+    });
+    let clipboard = X11Clipboard { connection, screen: 0 };
+    let result = clipboard.read_text(&["UTF8_STRING".to_string()]);
+    drop(clipboard);
+    handle.join().unwrap();
+    (result, deletes.load(Ordering::SeqCst))
+}
+
+#[test]
+fn incr_receive_enforces_announced_lower_bound_and_cleans_property() {
+    let (truncated, deletes) = serve_incr_text_with_marker(10, vec![b"abc", b"de", b""]);
+    let error = truncated.unwrap_err();
+    assert_eq!(error.kind(), BtErrorKind::InvalidArgument);
+    assert!(
+        error.message().contains("不完整"),
+        "截断 INCR 必须报残缺错误：{}",
+        error.message()
+    );
+    assert!(
+        deletes >= 4,
+        "截断 INCR 收到结束块后仍必须清理属性，实际删除 {deletes} 次"
+    );
+
+    let (exact, deletes) = serve_incr_text_with_marker(5, vec![b"ab", b"cde", b""]);
+    assert_eq!(exact.unwrap(), "abcde", "实际字节数等于宣布下界必须通过");
+    assert!(deletes >= 4);
+
+    let (longer, _) = serve_incr_text_with_marker(4, vec![b"hello ", b"world", b""]);
+    assert_eq!(longer.unwrap(), "hello world", "实际字节数超过宣布下界必须通过");
 }
 
 #[test]
@@ -1106,6 +1178,8 @@ fn incr_send_streams_chunks_after_delete_and_cleans_event_mask() {
                 server_time: 1234,
                 max_request_bytes: 1024,
                 entries: &entries,
+                drain_batch_timeout: X11_OPERATION_TIMEOUT,
+                incr_send_timeout: X11_INCR_SEND_TIMEOUT,
             };
             server.serve()
         });
@@ -1181,6 +1255,8 @@ fn selection_clear_aborts_active_incr_transfer_and_clears_event_mask() {
                 server_time: 1234,
                 max_request_bytes: 1024,
                 entries: &entries,
+                drain_batch_timeout: X11_OPERATION_TIMEOUT,
+                incr_send_timeout: X11_INCR_SEND_TIMEOUT,
             };
             server.serve()
         });
@@ -1201,6 +1277,171 @@ fn selection_clear_aborts_active_incr_transfer_and_clears_event_mask() {
         assert_eq!(clear.u32_at(12), u32::from(EventMask::NO_EVENT));
         serve.join().unwrap()
     });
+    assert!(result.is_ok());
+}
+
+#[test]
+fn selection_server_processes_buffered_events_after_batch_deadline_without_fd_readiness() {
+    let (connection, mut fake) = fake_connection(Duration::from_millis(200));
+    let entries: Vec<(u32, Arc<[u8]>)> = vec![(ATOM_UTF8, Arc::from(&b"hello"[..]))];
+    // 将所有事件合并为单次写入后先消费首包，使 x11rb 内部队列保留剩余事件且 fd 不再可读。
+    let mut events = Vec::new();
+    for (sequence, window, atom) in [(0u16, 4242u32, 4243u32), (1, 4244, 4245)] {
+        let mut packet = vec![0u8; 32];
+        packet[0] = 28;
+        packet[2..4].copy_from_slice(&sequence.to_ne_bytes());
+        packet[4..8].copy_from_slice(&window.to_ne_bytes());
+        packet[8..12].copy_from_slice(&atom.to_ne_bytes());
+        events.extend_from_slice(&packet);
+    }
+    let mut request = vec![0u8; 32];
+    request[0] = 30;
+    request[2..4].copy_from_slice(&2u16.to_ne_bytes());
+    request[4..8].copy_from_slice(&5u32.to_ne_bytes());
+    request[8..12].copy_from_slice(&1u32.to_ne_bytes());
+    request[12..16].copy_from_slice(&77u32.to_ne_bytes());
+    request[16..20].copy_from_slice(&ATOM_CLIPBOARD.to_ne_bytes());
+    request[20..24].copy_from_slice(&999u32.to_ne_bytes());
+    request[24..28].copy_from_slice(&88u32.to_ne_bytes());
+    events.extend_from_slice(&request);
+    let mut clear = vec![0u8; 32];
+    clear[0] = 29;
+    clear[2..4].copy_from_slice(&3u16.to_ne_bytes());
+    clear[4..8].copy_from_slice(&9u32.to_ne_bytes());
+    clear[8..12].copy_from_slice(&1u32.to_ne_bytes());
+    clear[12..16].copy_from_slice(&ATOM_CLIPBOARD.to_ne_bytes());
+    events.extend_from_slice(&clear);
+    fake.write_packet(&events);
+    connection
+        .stream()
+        .wait_readable_until(Instant::now() + Duration::from_millis(500))
+        .unwrap();
+    let first = connection.poll_for_event().unwrap().expect("首包应可立即读取");
+    assert!(matches!(first, Event::PropertyNotify(_)));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let server = SelectionServer {
+            connection: &connection,
+            window: 1,
+            clipboard: ATOM_CLIPBOARD,
+            targets_atom: ATOM_TARGETS,
+            timestamp_atom: ATOM_TIMESTAMP,
+            incr_atom: ATOM_INCR,
+            server_time: 1234,
+            max_request_bytes: 1024,
+            entries: &entries,
+            drain_batch_timeout: Duration::from_nanos(1),
+            incr_send_timeout: X11_INCR_SEND_TIMEOUT,
+        };
+        let _ = sender.send(server.serve());
+    });
+    let result = match receiver.recv_timeout(Duration::from_secs(2)) {
+        Ok(result) => result,
+        Err(_) => {
+            drop(fake);
+            let _ = handle.join();
+            panic!("批次截止后 x11rb 已入队事件被 fd poll 无限搁置");
+        }
+    };
+    handle.join().unwrap();
+    assert!(result.is_ok(), "处理完已入队事件后应正常退出");
+    let notify = parse_selection_notify_send_event(&fake.expect(25));
+    assert_eq!(notify.requestor, 77);
+    assert_eq!(notify.selection, ATOM_CLIPBOARD);
+    assert_eq!(notify.target, 999);
+    assert_eq!(notify.property, 0, "未知 target 被处理并回复 NONE");
+}
+
+#[test]
+fn selection_server_drain_batch_deadline_bounds_continuous_events_and_incr_timeout() {
+    let (connection, mut fake) = fake_connection(Duration::from_millis(200));
+    let payload: Arc<[u8]> = Arc::from(vec![b'x'; 2500]);
+    let entries: Vec<(u32, Arc<[u8]>)> = vec![(ATOM_UTF8, payload)];
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let server = SelectionServer {
+            connection: &connection,
+            window: 1,
+            clipboard: ATOM_CLIPBOARD,
+            targets_atom: ATOM_TARGETS,
+            timestamp_atom: ATOM_TIMESTAMP,
+            incr_atom: ATOM_INCR,
+            server_time: 1234,
+            max_request_bytes: 1024,
+            entries: &entries,
+            drain_batch_timeout: Duration::from_millis(5),
+            incr_send_timeout: Duration::from_millis(80),
+        };
+        let _ = sender.send(server.serve());
+    });
+    let started = Instant::now();
+    fake.send_selection_request(5, 1, 77, ATOM_CLIPBOARD, ATOM_UTF8, 88);
+    loop {
+        let request = fake.read_request().unwrap().expect("服务端提前断开");
+        match request.opcode {
+            2 | 18 => {}
+            43 => fake.send_get_input_focus_reply(&request),
+            25 => {
+                let notify = parse_selection_notify_send_event(&request);
+                assert_eq!(notify.property, 88);
+                break;
+            }
+            other => panic!("unexpected opcode {other}"),
+        }
+    }
+    let mut flood = vec![0u8; 32 * 32];
+    for packet in flood.as_chunks_mut::<32>().0 {
+        packet[0] = 28;
+        packet[2..4].copy_from_slice(&1u16.to_ne_bytes());
+        packet[4..8].copy_from_slice(&4242u32.to_ne_bytes());
+        packet[8..12].copy_from_slice(&4243u32.to_ne_bytes());
+    }
+    let mut cleared_at = None;
+    while cleared_at.is_none() {
+        fake.stream.write_all(&flood).unwrap();
+        fake.stream.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+        loop {
+            let mut probe = [0u8; 1];
+            match fake.stream.peek(&mut probe) {
+                Ok(0) => panic!("服务端意外断开"),
+                Ok(_) => {
+                    fake.stream.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+                    let request = fake.read_request().unwrap().expect("服务端意外断开");
+                    match request.opcode {
+                        2 => {
+                            if request.u32_at(12) == u32::from(EventMask::NO_EVENT) {
+                                cleared_at = Some(Instant::now());
+                                break;
+                            }
+                        }
+                        43 => fake.send_get_input_focus_reply(&request),
+                        other => panic!("unexpected opcode {other}"),
+                    }
+                }
+                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => break,
+                Err(error) => panic!("peek failed: {error}"),
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "持续事件流下 INCR 排空超时必须受控触发"
+        );
+    }
+    let clear_delay = cleared_at.unwrap().duration_since(started);
+    assert!(
+        clear_delay >= Duration::from_millis(50),
+        "INCR 超时不得过早：{clear_delay:?}"
+    );
+    assert!(
+        clear_delay < Duration::from_millis(1000),
+        "持续无关事件不得绕过排空批次 deadline：{clear_delay:?}"
+    );
+    fake.stream.set_read_timeout(None).unwrap();
+    fake.send_selection_clear(9, 1, ATOM_CLIPBOARD);
+    let result = receiver
+        .recv_timeout(Duration::from_secs(2))
+        .expect("持续事件流后服务未能及时响应 SelectionClear 退出");
+    handle.join().unwrap();
     assert!(result.is_ok());
 }
 
@@ -1253,6 +1494,8 @@ fn incr_send_protocol_error_never_reports_non_none_property_and_direct_max_reque
                 server_time: 1234,
                 max_request_bytes: 1024,
                 entries: &entries,
+                drain_batch_timeout: X11_OPERATION_TIMEOUT,
+                incr_send_timeout: X11_INCR_SEND_TIMEOUT,
             };
             server.serve()
         });
@@ -1295,6 +1538,8 @@ fn incr_send_protocol_error_never_reports_non_none_property_and_direct_max_reque
                 server_time: 1234,
                 max_request_bytes: 24,
                 entries: &entries,
+                drain_batch_timeout: X11_OPERATION_TIMEOUT,
+                incr_send_timeout: X11_INCR_SEND_TIMEOUT,
             };
             server.serve()
         });
@@ -1415,6 +1660,150 @@ fn nonblocking_unix_and_abstract_sockets_connect_within_deadline() {
     let fd = connect_tcp_address(&address, Instant::now() + Duration::from_secs(1)).unwrap();
     assert!(fd.as_raw_fd() >= 0);
     drop(tcp_listener);
+}
+
+#[test]
+fn display_parser_normalizes_unix_and_direct_paths_without_filesystem_probe() {
+    use x11rb::reexports::x11rb_protocol::parse_display::ParsedDisplay;
+    let absent = "/nonexistent/bt-x11-display-check-0";
+    let cases = [
+        (
+            "unix:0",
+            ParsedDisplay {
+                host: String::new(),
+                protocol: Some("unix".to_string()),
+                display: 0,
+                screen: 0,
+            },
+        ),
+        (
+            "unix:0.0",
+            ParsedDisplay {
+                host: String::new(),
+                protocol: Some("unix".to_string()),
+                display: 0,
+                screen: 0,
+            },
+        ),
+        (
+            "unix:7.2",
+            ParsedDisplay {
+                host: String::new(),
+                protocol: Some("unix".to_string()),
+                display: 7,
+                screen: 2,
+            },
+        ),
+        (
+            ":0",
+            ParsedDisplay {
+                host: String::new(),
+                protocol: None,
+                display: 0,
+                screen: 0,
+            },
+        ),
+        (
+            "localhost:10.0",
+            ParsedDisplay {
+                host: "localhost".to_string(),
+                protocol: None,
+                display: 10,
+                screen: 0,
+            },
+        ),
+        (
+            "unix/localhost:0",
+            ParsedDisplay {
+                host: "localhost".to_string(),
+                protocol: Some("unix".to_string()),
+                display: 0,
+                screen: 0,
+            },
+        ),
+        (
+            absent,
+            ParsedDisplay {
+                host: absent.to_string(),
+                protocol: Some("unix".to_string()),
+                display: 0,
+                screen: 0,
+            },
+        ),
+        (
+            "/nonexistent/bt-x11-display-check-0.2",
+            ParsedDisplay {
+                host: absent.to_string(),
+                protocol: Some("unix".to_string()),
+                display: 0,
+                screen: 2,
+            },
+        ),
+        (
+            "unix:/nonexistent/bt-x11-display-check-0.2",
+            ParsedDisplay {
+                host: absent.to_string(),
+                protocol: Some("unix".to_string()),
+                display: 0,
+                screen: 2,
+            },
+        ),
+        (
+            "/tmp/launch-xyz/org.x:0",
+            ParsedDisplay {
+                host: "/tmp/launch-xyz/org.x:0".to_string(),
+                protocol: Some("unix".to_string()),
+                display: 0,
+                screen: 0,
+            },
+        ),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(
+            parse_x11_display(input).unwrap(),
+            expected,
+            "纯语法解析不得 stat 或依赖路径存在：{input}"
+        );
+    }
+    for invalid in [
+        "",
+        "   ",
+        "\t:0",
+        ":0\n",
+        "bad-display",
+        ":65536",
+        ":0.65536",
+        "unix:",
+        "unix:65536",
+        "unix:-1",
+        "unix:0.",
+        "unix:0.1.2",
+        "unix:bad",
+        "/",
+        "unix:/",
+        "/nonexistent/bt-x11-display-check-0.99999",
+    ] {
+        assert!(parse_x11_display(invalid).is_err(), "非法 DISPLAY 必须拒绝：{invalid}");
+    }
+    assert_eq!(
+        display_targets(&parse_x11_display("unix:0").unwrap()).unwrap(),
+        vec![X11Target::UnixSocket("/tmp/.X11-unix/X0".to_string())]
+    );
+    assert_eq!(
+        display_targets(&parse_x11_display("unix:0.2").unwrap()).unwrap(),
+        vec![X11Target::UnixSocket("/tmp/.X11-unix/X0".to_string())]
+    );
+    assert_eq!(
+        display_targets(&parse_x11_display(":0").unwrap()).unwrap(),
+        vec![
+            X11Target::UnixSocket("/tmp/.X11-unix/X0".to_string()),
+            X11Target::TcpHost("localhost".to_string(), 6000),
+        ]
+    );
+    assert_eq!(
+        display_targets(&parse_x11_display("unix:/nonexistent/bt-x11-display-check-0.2").unwrap()).unwrap(),
+        vec![X11Target::UnixSocket(absent.to_string())]
+    );
 }
 
 #[test]

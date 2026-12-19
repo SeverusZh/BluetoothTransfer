@@ -151,8 +151,10 @@ impl Stream for BoundedStream {
     }
 
     fn read(&self, buf: &mut [u8], fd_storage: &mut Vec<RawFdContainer>) -> io::Result<usize> {
+        // 截止后将非阻塞读取视为暂不可读，避免 x11rb 读取循环中途报错丢失已解析事件；
+        // 阻塞路径由 poll 统一返回超时错误。
         if self.operation_deadline_expired() {
-            return Err(timeout_io_error());
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
         }
         self.inner.read(buf, fd_storage)
     }
@@ -625,7 +627,8 @@ pub(crate) fn connect_tcp_target(host: &str, port: u16, deadline: Instant) -> io
     Err(last_error.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "无可用地址")))
 }
 
-enum X11Target {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum X11Target {
     UnixSocket(String),
     TcpHost(String, u16),
 }
@@ -636,7 +639,7 @@ fn tcp_port(display: u16) -> Result<u16, BtError> {
         .ok_or_else(|| x11_unsupported(format!("X11 显示号 {display} 超出 TCP 端口范围")))
 }
 
-fn display_targets(parsed: &ParsedDisplay) -> Result<Vec<X11Target>, BtError> {
+pub(crate) fn display_targets(parsed: &ParsedDisplay) -> Result<Vec<X11Target>, BtError> {
     let mut targets = Vec::new();
     let protocol = parsed.protocol.as_deref();
     let unix_host = parsed.host.is_empty() || parsed.host == "unix";
@@ -832,8 +835,20 @@ pub(crate) fn connect_parsed(parsed: &ParsedDisplay) -> Result<(X11Connection, u
     connect_parsed_with_budget(parsed, X11_CONNECT_TIMEOUT)
 }
 
+/// 用纯语法解析结果构造连接目标，支持 `unix:0`/`unix:0.0` 且不进行任何文件系统探测。
+pub(crate) fn parse_x11_display(display: &str) -> Result<ParsedDisplay, BtError> {
+    let parsed = crate::clipboard::parse_linux_display(display)
+        .ok_or_else(|| x11_unsupported(format!("无法解析 DISPLAY：{display}")))?;
+    Ok(ParsedDisplay {
+        host: parsed.host,
+        protocol: parsed.protocol,
+        display: parsed.display,
+        screen: parsed.screen,
+    })
+}
+
 pub(crate) fn connect_x11() -> Result<(X11Connection, usize), BtError> {
-    let parsed = x11rb::reexports::x11rb_protocol::parse_display::parse_display(None)
-        .map_err(|error| x11_unsupported(format!("无法解析 DISPLAY：{error}")))?;
+    let display = std::env::var("DISPLAY").map_err(|error| x11_unsupported(format!("无法解析 DISPLAY：{error}")))?;
+    let parsed = parse_x11_display(&display)?;
     connect_parsed(&parsed)
 }

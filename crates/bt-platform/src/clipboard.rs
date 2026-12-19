@@ -27,30 +27,52 @@ pub fn revision() -> Option<u64> {
 mod x11;
 
 #[cfg(target_os = "linux")]
-fn linux_display_syntax_valid(display: &str) -> bool {
-    if display.is_empty() || display.contains('\0') {
-        return false;
-    }
-    if let Some(path) = display.strip_prefix("unix:") {
-        return valid_direct_display_path(path);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LinuxDisplayAddress {
+    pub(crate) host: String,
+    pub(crate) protocol: Option<String>,
+    pub(crate) display: u16,
+    pub(crate) screen: u16,
+}
+
+/// 纯语法解析 X11 DISPLAY，不访问文件系统也不建立连接。
+#[cfg(target_os = "linux")]
+pub(crate) fn parse_linux_display(display: &str) -> Option<LinuxDisplayAddress> {
+    if display.is_empty() || display.contains('\0') || display.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
     }
     if display.starts_with('/') {
-        return valid_direct_display_path(display);
+        return parse_linux_display_path(display);
+    }
+    if let Some(rest) = display.strip_prefix("unix:") {
+        if rest.starts_with('/') {
+            return parse_linux_display_path(rest);
+        }
+        let (number, screen) = parse_linux_display_number(rest)?;
+        return Some(LinuxDisplayAddress {
+            host: String::new(),
+            protocol: Some("unix".to_string()),
+            display: number,
+            screen,
+        });
     }
     let (protocol, remaining) = match display.rfind('/') {
         Some(pos) => (&display[..pos], &display[pos + 1..]),
         None => ("", display),
     };
-    if protocol.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return false;
-    }
-    let Some(pos) = remaining.rfind(':') else {
-        return false;
-    };
+    let pos = remaining.rfind(':')?;
     let (host, rest) = (&remaining[..pos], &remaining[pos + 1..]);
-    if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return false;
-    }
+    let (number, screen) = parse_linux_display_number(rest)?;
+    Some(LinuxDisplayAddress {
+        host: host.to_string(),
+        protocol: (!protocol.is_empty()).then(|| protocol.to_string()),
+        display: number,
+        screen,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn parse_linux_display_number(rest: &str) -> Option<(u16, u16)> {
     let (display_part, screen_part) = match rest.find('.') {
         Some(pos) => (&rest[..pos], &rest[pos + 1..]),
         None => (rest, "0"),
@@ -60,25 +82,36 @@ fn linux_display_syntax_valid(display: &str) -> bool {
         || !display_part.bytes().all(|byte| byte.is_ascii_digit())
         || !screen_part.bytes().all(|byte| byte.is_ascii_digit())
     {
-        return false;
+        return None;
     }
-    display_part.parse::<u16>().is_ok() && screen_part.parse::<u16>().is_ok()
+    Some((display_part.parse::<u16>().ok()?, screen_part.parse::<u16>().ok()?))
 }
 
 #[cfg(target_os = "linux")]
-fn valid_direct_display_path(path: &str) -> bool {
+fn parse_linux_display_path(path: &str) -> Option<LinuxDisplayAddress> {
     if path.is_empty() || !path.starts_with('/') || path.ends_with('/') {
-        return false;
+        return None;
     }
-    if path.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return false;
-    }
-    if let Some((_, suffix)) = path.rsplit_once('.') {
-        if !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()) && suffix.parse::<u16>().is_err() {
-            return false;
+    let (host, screen) = match path.rsplit_once('.') {
+        Some((prefix, suffix)) if !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()) => {
+            if prefix.is_empty() || !prefix.starts_with('/') || prefix.ends_with('/') {
+                return None;
+            }
+            (prefix, suffix.parse::<u16>().ok()?)
         }
-    }
-    true
+        _ => (path, 0),
+    };
+    Some(LinuxDisplayAddress {
+        host: host.to_string(),
+        protocol: Some("unix".to_string()),
+        display: 0,
+        screen,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_display_syntax_valid(display: &str) -> bool {
+    parse_linux_display(display).is_some()
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -2033,14 +2066,19 @@ mod tests {
         use std::ffi::OsStr;
         for valid in [
             ":0",
+            ":0.0",
             ":99",
             ":599.1",
             "localhost:10.0",
             "unix/localhost:0",
+            "unix:0",
+            "unix:0.0",
+            "unix:599.1",
             "[::1]:0",
             "/nonexistent/x11-display-check-0",
             "unix:/nonexistent/x11-display-check-0",
             "/tmp/.X11-unix/X0.2",
+            "/tmp/launch-xyz/org.x:0",
         ] {
             assert!(
                 linux_display_supports_x11(Some(OsStr::new(valid))),
@@ -2060,6 +2098,13 @@ mod tests {
             "loc alhost:0",
             "unix:",
             "unix:/",
+            "unix:65536",
+            "unix:-1",
+            "unix:0.",
+            "unix:0.65536",
+            "unix:0.1.2",
+            "unix:bad",
+            "   :0",
             "/",
             "/nonexistent/x11-display-check-0.99999",
         ] {
@@ -2087,10 +2132,17 @@ mod tests {
         );
         std::env::set_var("DISPLAY", "unix:/nonexistent/x11-display-check-0");
         assert!(clipboard_capability().is_ok());
+        for unix_display in ["unix:0", "unix:0.0", "unix:599.1"] {
+            std::env::set_var("DISPLAY", unix_display);
+            assert!(
+                clipboard_capability().is_ok(),
+                "标准 unix: 本地显示格式仅做纯语法校验且不得 stat/连接：{unix_display}"
+            );
+        }
         let clipboard = SystemClipboard;
         assert!(clipboard.capability().is_ok());
         assert!(warmup().is_ok());
-        for invalid in ["bad-display", ":65536", ""] {
+        for invalid in ["bad-display", ":65536", "", "unix:65536", "unix:", "/"] {
             std::env::set_var("DISPLAY", invalid);
             let error = clipboard_capability().unwrap_err();
             assert_eq!(error.kind(), bt_core::BtErrorKind::Unsupported);
