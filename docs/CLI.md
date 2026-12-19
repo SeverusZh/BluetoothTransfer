@@ -11,7 +11,7 @@
 - `--events`：stdout 为 NDJSON，每行一个事件；最后一行固定为 `type=result`，失败时为 `type=error`。
 - 错误对象字段：`ok=false`、`command`、`type=error`、`error.kind`、`error.message`、`error.hint`。
 - 参数解析失败时若带 `--json` 或 `--events`，同样按各自模式输出错误对象或错误行，`command` 为 `bt` 或 `btrecv`，退出码 2。
-- REPL 内除 `quit`/`exit` 外的每条非空命令输出一个对象，包括 `help`/`?`；用法错误、未知命令与被禁命令同样输出错误对象，不静默写 stderr。
+- REPL 内除 `quit`/`exit` 外的每条非空命令输出一个对象，包括 `help`/`?` 与 `--json`/`--events` 模式下的 `--help`/`--version`（分别输出 `command=repl.help` 与 `command=repl.version`）；人类模式下 `--help`/`-h`/`--version`/`-V` 正常打印帮助或版本而非解析错误，用法错误、未知命令与被禁命令同样输出错误对象，不静默写 stderr。
 - 事件对象字段见「NDJSON 事件」一节。
 
 字段命名一律 snake_case。时间一律为 UTC RFC 3339，形如 `2026-01-01T00:00:00Z`。
@@ -132,7 +132,7 @@ JSON：
 bt devices pair <ADDR> [--pin <PIN>] [--json]
 ```
 
-发起配对并等待结果。确认类请求（确认与匹配口令）必须由用户在交互终端明确确认；非交互环境不会自动接受，`--pin` 也不能用于自动核码并返回用法错误。只有 PIN 类请求使用 `--pin` 回填，未提供时在交互终端提示输入，非交互环境返回用法错误。PIN 经 `answer_pin` 传到传输层，不写入日志、JSON 与记录；值仍会出现在进程参数中，敏感场合避免在共享主机上使用。交互终端会显示六位匹配口令供核对；PIN 提示期间关闭终端回显仅适用于 Unix/Linux TTY，通过 `termios` 关闭 `ECHO` 并在取消/超时/异常退出且未读到完整提示行时先 `tcflush(TCIFLUSH)` 清空输入缓冲再恢复回显，Windows 控制台未实现无回显、沿用终端默认行为。提示激活前的 REPL 预输入命令原位保留；唯一输入读取者对提示激活前已有未闭合半行及提示期间在途半行打污点，提示取消/超时/关闭后到达的换行或 EOF 不分配序号、原地清零丢弃，不会进入 REPL 命令解析；提示激活后消费的完整行（含校验失败、关闭、超时、NotFound 与 Reject）永久丢弃并覆写清零，不会回流 REPL。Reject 分支的 NotFound/Canceled 先排空配对事件再按取消或超时处理，失败输出固定脱敏文案而不透传后端原始错误。
+发起配对并等待结果。确认类请求（确认与匹配口令）必须由用户在交互终端明确确认；非交互环境不会自动接受，`--pin` 也不能用于自动核码并返回用法错误。只有 PIN 类请求使用 `--pin` 回填，未提供时在交互终端提示输入，非交互环境返回用法错误。PIN 经 `answer_pin` 传到传输层，不写入日志、JSON 与记录；值仍会出现在进程参数中，敏感场合避免在共享主机上使用。交互终端会显示六位匹配口令供核对；PIN 提示期间关闭终端回显：Unix/Linux TTY 通过 `termios` 关闭 `ECHO`，取消/超时/异常退出且未读到完整提示行时先 `tcflush(TCIFLUSH)` 清空输入缓冲再恢复回显，读到完整提示行时仅恢复回显；Windows 交互控制台通过 `GetConsoleMode`/`SetConsoleMode` 关闭 `ENABLE_ECHO_INPUT`，取消/超时/异常退出且未读到完整提示行时先 `FlushConsoleInputBuffer` 清空未读控制台输入缓冲再恢复原模式，读到完整提示行时仅恢复模式；非 TTY 管道/重定向与 Windows 非控制台输入跳过模式切换与缓冲清空，不改变控制台状态。提示激活前的 REPL 预输入命令原位保留；唯一输入读取者记录 `read()` 返回时刻，若返回时刻不晚于最近提示租约关闭时刻或早于当前提示打开时刻，整块读取清零丢弃且不分配序号（防抢先关闭提示后的迟到读取进入 REPL）；对提示激活前已有未闭合半行及提示期间在途半行打污点，提示取消/超时/关闭后到达的换行或 EOF 不分配序号、原地清零丢弃，提示内无换行半行遇 EOF 清理丢弃且不提交任何行（租约侧收到 `Closed`），不会进入 REPL 命令解析；提示激活后消费的完整行（含校验失败、关闭、超时、NotFound 与 Reject）永久丢弃并覆写清零，不会回流 REPL；REPL 内 `--help`/`-h`/`--version`/`-V` 正常处理，人类模式打印帮助/版本，`--json`/`--events` 输出 `repl.help`/`repl.version` 对象。Reject 分支的 NotFound/Canceled 先排空配对事件再按取消或超时处理，失败输出固定脱敏文案而不透传后端原始错误。
 
 JSON：
 
@@ -401,7 +401,7 @@ bt --help
 
 `gui` 启动图形界面；cli-only 构建返回明确错误并以 1 退出。无子命令的 `bt` 在带 GUI 的构建中打开窗口；cli-only 构建输出用法错误（`--json`/`--events` 下为结构化错误对象）并以 2 退出。
 
-`repl` 从 stdin 逐行读取命令，双引号或单引号保留空格；支持 `help`、`?`、`quit`、`exit`。同一会话复用后端，`--json` 时每行命令输出一个 JSON 对象，`--events` 时每行输出一个 NDJSON 对象；`help`/`?` 输出 `command=repl.help` 的结构化帮助对象，`quit`/`exit` 为控制命令不输出对象；参数解析失败、未知命令与被禁命令也输出错误对象。repl 打开后端时不自动恢复 journal，避免仅查询时触发发送。`gui`、`recv`、`repl` 不能在 repl 内运行；`config set auth-password` 也会被拒绝。
+`repl` 从 stdin 逐行读取命令，双引号或单引号保留空格；支持 `help`、`?`、`quit`、`exit`。同一会话复用后端，`--json` 时每行命令输出一个 JSON 对象，`--events` 时每行输出一个 NDJSON 对象；`help`/`?` 输出 `command=repl.help` 的结构化帮助对象，`--help`/`-h` 与 `--version`/`-V` 在人类模式正常打印帮助与版本、在 `--json`/`--events` 模式分别输出 `command=repl.help` 与 `command=repl.version` 结构化对象，`quit`/`exit` 为控制命令不输出对象；参数解析失败、未知命令与被禁命令也输出错误对象。repl 打开后端时不自动恢复 journal，避免仅查询时触发发送。`gui`、`recv`、`repl` 不能在 repl 内运行；`config set auth-password` 也会被拒绝。
 
 ## NDJSON 事件
 
