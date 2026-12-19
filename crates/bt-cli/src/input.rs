@@ -2,8 +2,9 @@ use std::collections::VecDeque;
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use std::cell::Cell;
 
 use crossbeam_channel::{unbounded, Receiver, TryRecvError};
@@ -74,9 +75,44 @@ impl PendingLine {
 struct PromptAssembly {
     active_prompts: u64,
     line: PendingLine,
+    last_prompt_opened_at: Option<Instant>,
+    last_prompt_closed_at: Option<Instant>,
 }
 
 impl PromptAssembly {
+    /// 读取线程拿到锁后按 read() 返回时刻判定字节归属：提示期间或租约已关闭的迟到读取绝不得成为新 REPL 命令。
+    fn ingest_read(&mut self, bytes: &[u8], read_returned_at: Instant, next_seq: &AtomicU64) -> Vec<RawLine> {
+        let mut outputs = Vec::new();
+        if bytes.is_empty() {
+            return outputs;
+        }
+        let read_before_close = self
+            .last_prompt_closed_at
+            .is_some_and(|closed| read_returned_at <= closed);
+        let prompt_active = self.active_prompts > 0;
+        let read_before_open = prompt_active
+            && self
+                .last_prompt_opened_at
+                .is_some_and(|opened| read_returned_at < opened);
+        if read_before_close || read_before_open {
+            self.line.scrub();
+            return outputs;
+        }
+        for &byte in bytes {
+            if self.line.bytes.is_empty() {
+                self.line.started_in_prompt = prompt_active;
+                self.line.tainted = false;
+            }
+            self.line.bytes.push(byte);
+            if byte == b'\n' {
+                if let Some(raw) = self.finish_line(next_seq) {
+                    outputs.push(raw);
+                }
+            }
+        }
+        outputs
+    }
+
     fn finish_line(&mut self, next_seq: &AtomicU64) -> Option<RawLine> {
         let discard = self.line.tainted || (self.line.started_in_prompt && self.active_prompts == 0);
         if discard {
@@ -167,35 +203,35 @@ impl SharedInput {
                     let mut reader = reader;
                     let mut chunk = [0u8; 64];
                     loop {
-                        match reader.read(&mut chunk) {
+                        let read_result = reader.read(&mut chunk);
+                        let read_returned_at = Instant::now();
+                        match read_result {
                             Ok(0) => {
-                                let mut state = assembly.lock().unwrap_or_else(|poison| poison.into_inner());
-                                if !state.line.bytes.is_empty() {
-                                    let finished = state.finish_line(&next_seq);
-                                    drop(state);
-                                    if let Some(raw) = finished {
-                                        let _ = tx.send(raw);
+                                let finished = {
+                                    let mut state = assembly.lock().unwrap_or_else(|poison| poison.into_inner());
+                                    if state.line.bytes.is_empty() {
+                                        None
+                                    } else if state.line.started_in_prompt
+                                        || state.line.tainted
+                                        || state.active_prompts > 0
+                                    {
+                                        state.line.scrub();
+                                        None
+                                    } else {
+                                        state.finish_line(&next_seq)
                                     }
+                                };
+                                if let Some(raw) = finished {
+                                    let _ = tx.send(raw);
                                 }
                                 break;
                             }
                             Ok(count) => {
-                                let mut outputs = Vec::new();
-                                {
+                                let outputs = {
                                     let mut state = assembly.lock().unwrap_or_else(|poison| poison.into_inner());
-                                    for &byte in &chunk[..count] {
-                                        if state.line.bytes.is_empty() {
-                                            state.line.started_in_prompt = state.active_prompts > 0;
-                                            state.line.tainted = false;
-                                        }
-                                        state.line.bytes.push(byte);
-                                        if byte == b'\n' {
-                                            if let Some(raw) = state.finish_line(&next_seq) {
-                                                outputs.push(raw);
-                                            }
-                                        }
-                                    }
-                                }
+                                    state.ingest_read(&chunk[..count], read_returned_at, &next_seq)
+                                };
+                                chunk[..count].fill(0);
                                 for raw in outputs {
                                     if tx.send(raw).is_err() {
                                         return;
@@ -232,6 +268,7 @@ impl SharedInput {
         let floor = {
             let mut assembly = self.inner.lock_assembly();
             assembly.active_prompts = assembly.active_prompts.saturating_add(1);
+            assembly.last_prompt_opened_at = Some(Instant::now());
             if !assembly.line.bytes.is_empty() {
                 assembly.line.tainted = true;
             }
@@ -327,6 +364,7 @@ impl Drop for PromptInputLease {
         let end = {
             let mut assembly = self.input.inner.lock_assembly();
             assembly.active_prompts = assembly.active_prompts.saturating_sub(1);
+            assembly.last_prompt_closed_at = Some(Instant::now());
             if !assembly.line.bytes.is_empty() {
                 assembly.line.tainted = true;
             }
@@ -410,13 +448,17 @@ impl PromptInputLease {
     }
 }
 
-/// 终端回显抑制句柄；Drop 时恢复进入前的 termios 配置。
+/// 终端回显抑制句柄；Drop 时恢复进入前的终端配置并清空取消后的未读输入。
 pub struct EchoGuard {
     #[cfg(target_os = "linux")]
     fd: c_int,
     #[cfg(target_os = "linux")]
     saved: Option<Termios>,
     #[cfg(target_os = "linux")]
+    completed: Cell<bool>,
+    #[cfg(windows)]
+    saved_mode: Option<u32>,
+    #[cfg(windows)]
     completed: Cell<bool>,
 }
 
@@ -435,7 +477,19 @@ impl EchoGuard {
             }
             Self::suppress_fd(STDIN_FILENO)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            use std::io::IsTerminal;
+
+            if !std::io::stdin().is_terminal() {
+                return Self {
+                    saved_mode: None,
+                    completed: Cell::new(false),
+                };
+            }
+            Self::suppress_console()
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             Self {}
         }
@@ -469,8 +523,40 @@ impl EchoGuard {
         }
     }
 
+    #[cfg(windows)]
+    fn suppress_console() -> Self {
+        let Some(handle) = stdin_console_handle() else {
+            return Self {
+                saved_mode: None,
+                completed: Cell::new(false),
+            };
+        };
+        let mut mode = 0u32;
+        // 安全性：handle 为有效控制台句柄，mode 指向本栈可写 u32。
+        if unsafe { GetConsoleMode(handle, &mut mode) } == 0 {
+            return Self {
+                saved_mode: None,
+                completed: Cell::new(false),
+            };
+        }
+        let muted = mode & !ENABLE_ECHO_INPUT;
+        // 安全性：handle 为有效控制台句柄，muted 为有效模式位。
+        if unsafe { SetConsoleMode(handle, muted) } == 0 {
+            return Self {
+                saved_mode: None,
+                completed: Cell::new(false),
+            };
+        }
+        Self {
+            saved_mode: Some(mode),
+            completed: Cell::new(false),
+        }
+    }
+
     fn mark_completed(&self) {
         #[cfg(target_os = "linux")]
+        self.completed.set(true);
+        #[cfg(windows)]
         self.completed.set(true);
     }
 }
@@ -485,6 +571,17 @@ impl Drop for EchoGuard {
             }
             // 安全性：恢复进入提示前保存的 termios。
             let _ = unsafe { tcsetattr(self.fd, TCSANOW, &saved) };
+        }
+        #[cfg(windows)]
+        if let Some(saved) = self.saved_mode.take() {
+            if let Some(handle) = stdin_console_handle() {
+                if !self.completed.get() {
+                    // 安全性：handle 为有效控制台句柄；取消/超时/异常退出时清空未读控制台输入缓冲。
+                    let _ = unsafe { FlushConsoleInputBuffer(handle) };
+                }
+                // 安全性：恢复进入提示前保存的控制台模式。
+                let _ = unsafe { SetConsoleMode(handle, saved) };
+            }
         }
     }
 }
@@ -520,6 +617,31 @@ extern "C" {
     fn tcgetattr(fd: c_int, termios_p: *mut Termios) -> c_int;
     fn tcsetattr(fd: c_int, optional_actions: c_int, termios_p: *const Termios) -> c_int;
     fn tcflush(fd: c_int, queue_selector: c_int) -> c_int;
+}
+
+#[cfg(windows)]
+const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6;
+#[cfg(windows)]
+const ENABLE_ECHO_INPUT: u32 = 0x0004;
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetStdHandle(n_std_handle: u32) -> *mut std::ffi::c_void;
+    fn GetConsoleMode(console_handle: *mut std::ffi::c_void, mode: *mut u32) -> i32;
+    fn SetConsoleMode(console_handle: *mut std::ffi::c_void, mode: u32) -> i32;
+    fn FlushConsoleInputBuffer(console_handle: *mut std::ffi::c_void) -> i32;
+}
+
+#[cfg(windows)]
+fn stdin_console_handle() -> Option<*mut std::ffi::c_void> {
+    // 安全性：GetStdHandle 无指针参数，返回当前进程标准输入句柄。
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if handle.is_null() || handle as isize == -1 {
+        None
+    } else {
+        Some(handle)
+    }
 }
 
 #[cfg(test)]
@@ -718,6 +840,52 @@ mod tests {
         drop(tx);
         assert!(input.next_line().is_none(), "EOF 结束的废弃半行必须静默丢弃");
         assert_eq!(input.lines_issued(), 0);
+    }
+
+    #[test]
+    fn read_returned_before_prompt_lease_close_is_scrubbed_and_never_reaches_repl() {
+        let (tx, input) = scripted();
+        let lease = input.begin_prompt();
+        let read_returned_at = Instant::now();
+        drop(lease);
+        let outputs = {
+            let mut state = input.inner.lock_assembly();
+            let outputs = state.ingest_read(b"1234\n", read_returned_at, &input.inner.next_seq);
+            assert!(state.line.bytes.is_empty(), "竞态读入的 PIN 半行必须清零丢弃");
+            outputs
+        };
+        assert!(outputs.is_empty(), "租约关闭前已返回的 PIN 不得分配 REPL 序号");
+        assert_eq!(input.lines_issued(), 0, "竞态 PIN 绝不得进入 REPL 管线");
+        tx.send("help\n".into()).unwrap();
+        wait_issued(&input, 1);
+        let line = input.next_line().unwrap().unwrap();
+        assert_eq!((line.seq, line.text.trim()), (1, "help"));
+    }
+
+    #[test]
+    fn prompt_eof_half_line_is_scrubbed_and_never_submitted() {
+        let (tx, input) = scripted();
+        let lease = input.begin_prompt();
+        tx.send("1234".into()).unwrap();
+        wait_partial(&input, 4);
+        drop(tx);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let status = loop {
+            match lease.try_next_line() {
+                LineStatus::Empty => {
+                    assert!(Instant::now() < deadline, "提示内 EOF 半行未结束等待");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                status => break status,
+            }
+        };
+        assert!(
+            matches!(status, LineStatus::Closed),
+            "提示内无换行半行紧跟 EOF 必须返回 EOF/取消而非提交"
+        );
+        assert_eq!(input.lines_issued(), 0, "EOF 半行绝不得分配序号");
+        assert_eq!(input.partial_line_len(), 0, "EOF 半行缓冲必须清零");
+        assert!(input.next_line().is_none(), "EOF 半行绝不得回流 REPL");
     }
     #[cfg(target_os = "linux")]
     mod pty_tests {

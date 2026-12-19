@@ -181,27 +181,34 @@ struct ActiveRequest {
     cancel: async_channel::Sender<()>,
 }
 
-#[derive(Default)]
-struct ActiveRequests {
-    active: Vec<ActiveRequest>,
-    armed_generation: Option<u64>,
-    next_generation: u64,
+struct ArmedPairing {
+    generation: u64,
+    device: DeviceId,
     early_cancel: bool,
 }
 
+#[derive(Default)]
+struct ActiveRequests {
+    active: Vec<ActiveRequest>,
+    armed: Option<ArmedPairing>,
+    next_generation: u64,
+}
+
 impl ActiveRequests {
-    fn arm(&mut self) -> u64 {
+    fn arm(&mut self, device: DeviceId) -> u64 {
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
         let generation = self.next_generation;
-        self.armed_generation = Some(generation);
-        self.early_cancel = false;
+        self.armed = Some(ArmedPairing {
+            generation,
+            device,
+            early_cancel: false,
+        });
         generation
     }
 
     fn disarm(&mut self, generation: u64) {
-        if self.armed_generation == Some(generation) {
-            self.armed_generation = None;
-            self.early_cancel = false;
+        if self.armed.as_ref().is_some_and(|armed| armed.generation == generation) {
+            self.armed = None;
         }
     }
 }
@@ -214,14 +221,19 @@ struct Agent {
 }
 
 impl Agent {
-    fn register_request(&self) -> (PairRequestToken, async_channel::Receiver<()>) {
+    fn register_request(&self, device: DeviceId) -> (PairRequestToken, async_channel::Receiver<()>) {
         let token = PairRequestToken::new();
         let (cancel_tx, cancel_rx) = async_channel::bounded(1);
         if let Ok(mut slot) = self.active_requests.lock() {
-            slot.armed_generation = None;
-            if slot.early_cancel {
-                slot.early_cancel = false;
+            let is_armed_target = slot.armed.as_ref().is_some_and(|armed| armed.device == device);
+            let early_cancel = if is_armed_target {
+                slot.armed.take().is_some_and(|armed| armed.early_cancel)
+            } else {
+                false
+            };
+            if early_cancel {
                 token.cancel();
+                let _ = cancel_tx.try_send(());
             } else {
                 slot.active.push(ActiveRequest {
                     token: token.clone(),
@@ -269,7 +281,7 @@ impl Agent {
             return PairAnswer::Reject;
         };
         let (result_tx, result_rx) = async_channel::bounded(1);
-        let (token, cancel_rx) = self.register_request();
+        let (token, cancel_rx) = self.register_request(device);
         let prompt = PairPrompt {
             device,
             kind,
@@ -292,12 +304,14 @@ impl Agent {
             .ok()
             .map(|mut slot| {
                 if slot.active.is_empty() {
-                    if slot.armed_generation.is_some() {
-                        slot.early_cancel = true;
+                    if let Some(armed) = slot.armed.as_mut() {
+                        armed.early_cancel = true;
                     }
                     Vec::new()
                 } else {
-                    slot.early_cancel = false;
+                    if let Some(armed) = slot.armed.as_mut() {
+                        armed.early_cancel = false;
+                    }
                     std::mem::take(&mut slot.active)
                 }
             })
@@ -1605,7 +1619,7 @@ struct ActivePairGuard {
 
 impl ActivePairGuard {
     fn set(slot: Arc<Mutex<Option<DeviceId>>>, requests: Arc<Mutex<ActiveRequests>>, device: DeviceId) -> Self {
-        let generation = requests.lock().ok().map(|mut state| state.arm());
+        let generation = requests.lock().ok().map(|mut state| state.arm(device));
         if let Ok(mut active) = slot.lock() {
             *active = Some(device);
         }
@@ -1770,7 +1784,8 @@ mod tests {
             active_pair_target: Arc::new(Mutex::new(None)),
             active_requests: Arc::new(Mutex::new(ActiveRequests::default())),
         };
-        let (token, cancel_rx) = agent.register_request();
+        let device = DeviceId::from_bytes([1u8; 6]);
+        let (token, cancel_rx) = agent.register_request(device);
         agent.cancel_pending();
         assert!(token.is_canceled(), "Cancel 必须在登记后立即锁存取消状态");
         assert_eq!(*canceled.lock().unwrap(), vec![token.id()]);
@@ -1813,14 +1828,20 @@ mod tests {
             active_pair_target: target.clone(),
             active_requests: requests.clone(),
         };
-        let guard = ActivePairGuard::set(target.clone(), requests.clone(), DeviceId::from_bytes([1u8; 6]));
+        let device = DeviceId::from_bytes([1u8; 6]);
+        let guard = ActivePairGuard::set(target.clone(), requests.clone(), device);
         agent.cancel_pending();
         assert!(canceled.lock().unwrap().is_empty(), "槽位未登记前取消只锁存不回调");
-        assert!(agent.active_requests.lock().unwrap().early_cancel);
-        let (token, cancel_rx) = agent.register_request();
+        assert!(agent
+            .active_requests
+            .lock()
+            .unwrap()
+            .armed
+            .as_ref()
+            .is_some_and(|armed| armed.early_cancel));
+        let (token, cancel_rx) = agent.register_request(device);
         assert!(token.is_canceled(), "配对预登记窗口内早到 Cancel 必须取消本次配对");
-        assert!(!agent.active_requests.lock().unwrap().early_cancel);
-        assert!(agent.active_requests.lock().unwrap().armed_generation.is_none());
+        assert!(agent.active_requests.lock().unwrap().armed.is_none());
         assert!(agent.active_requests.lock().unwrap().active.is_empty());
         let (result_tx, result_rx) = async_channel::bounded(1);
         result_tx.try_send(PairAnswer::Accept).unwrap();
@@ -1870,23 +1891,20 @@ mod tests {
         let first_device = DeviceId::parse("AA:BB:CC:00:00:01").unwrap();
         let next_device = DeviceId::parse("AA:BB:CC:00:00:02").unwrap();
         let guard = ActivePairGuard::set(target.clone(), requests.clone(), first_device);
-        let (first_token, _first_cancel_rx) = agent.register_request();
+        let (first_token, _first_cancel_rx) = agent.register_request(first_device);
         agent.remove_request(first_token.id());
         drop(guard);
         assert!(target.lock().unwrap().is_none());
-        assert!(agent.active_requests.lock().unwrap().armed_generation.is_none());
+        assert!(agent.active_requests.lock().unwrap().armed.is_none());
 
         agent.cancel_pending();
         let state = agent.active_requests.lock().unwrap();
-        assert!(
-            !state.early_cancel,
-            "无在途配对窗口时迟到的 Cancel 必须被忽略，不得污染下一次配对"
-        );
+        assert!(state.armed.is_none(), "无在途配对窗口时迟到的 Cancel 必须被忽略");
         assert!(state.active.is_empty());
         drop(state);
 
         let _next_guard = ActivePairGuard::set(target.clone(), requests.clone(), next_device);
-        let (next_token, _next_cancel_rx) = agent.register_request();
+        let (next_token, _next_cancel_rx) = agent.register_request(next_device);
         assert!(
             !next_token.is_canceled(),
             "上一配对结束后的迟到 Cancel 不得误拒下一台无关设备"
@@ -1911,18 +1929,80 @@ mod tests {
         };
         let guard = ActivePairGuard::set(target.clone(), requests.clone(), DeviceId::from_bytes([1u8; 6]));
         agent.cancel_pending();
-        assert!(agent.active_requests.lock().unwrap().early_cancel);
+        assert!(agent
+            .active_requests
+            .lock()
+            .unwrap()
+            .armed
+            .as_ref()
+            .is_some_and(|armed| armed.early_cancel));
         drop(guard);
         let state = agent.active_requests.lock().unwrap();
-        assert!(!state.early_cancel, "配对窗口异常退出必须清零早取消锁存");
-        assert!(state.armed_generation.is_none());
+        assert!(
+            state.armed.is_none(),
+            "配对窗口异常退出必须清除整个预登记条目与早取消锁存"
+        );
         drop(state);
 
-        let _next_guard = ActivePairGuard::set(target.clone(), requests.clone(), DeviceId::from_bytes([2u8; 6]));
-        let (next_token, _next_cancel_rx) = agent.register_request();
+        let next_device = DeviceId::from_bytes([2u8; 6]);
+        let _next_guard = ActivePairGuard::set(target.clone(), requests.clone(), next_device);
+        let (next_token, _next_cancel_rx) = agent.register_request(next_device);
         assert!(!next_token.is_canceled(), "异常退出残留不得污染后续新配对");
         assert_eq!(agent.active_requests.lock().unwrap().active.len(), 1);
         assert!(canceled.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unrelated_device_register_never_consumes_target_early_cancel_latch() {
+        let canceled = Arc::new(Mutex::new(Vec::new()));
+        let flag = canceled.clone();
+        let requests = Arc::new(Mutex::new(ActiveRequests::default()));
+        let target = Arc::new(Mutex::new(None));
+        let agent = Agent {
+            prompt_handler: Arc::new(Mutex::new(None)),
+            cancel_handler: Arc::new(Mutex::new(Some(Arc::new(move |token: PairRequestToken| {
+                flag.lock().unwrap().push(token.id());
+            })))),
+            active_pair_target: target.clone(),
+            active_requests: requests.clone(),
+        };
+        let device_a = DeviceId::parse("AA:BB:CC:00:00:01").unwrap();
+        let device_b = DeviceId::parse("AA:BB:CC:00:00:02").unwrap();
+        let guard = ActivePairGuard::set(target.clone(), requests.clone(), device_a);
+        agent.cancel_pending();
+        assert!(agent
+            .active_requests
+            .lock()
+            .unwrap()
+            .armed
+            .as_ref()
+            .is_some_and(|armed| armed.early_cancel));
+
+        let (token_b, cancel_rx_b) = agent.register_request(device_b);
+        assert!(!token_b.is_canceled(), "无关设备 B 不得被 A 的早取消误拒");
+        assert!(cancel_rx_b.try_recv().is_err());
+        {
+            let state = agent.active_requests.lock().unwrap();
+            assert_eq!(state.active.len(), 1, "B 必须正常登记为活动请求");
+            assert_eq!(state.active[0].token.id(), token_b.id());
+            let armed = state.armed.as_ref().expect("无关设备 B 不得清除 A 的预登记窗口");
+            assert_eq!(armed.device, device_a);
+            assert!(armed.early_cancel, "无关设备 B 不得消费 A 的早取消锁存");
+        }
+        assert!(canceled.lock().unwrap().is_empty());
+
+        let (token_a, cancel_rx_a) = agent.register_request(device_a);
+        assert!(token_a.is_canceled(), "目标设备 A 必须消费自己的早取消锁存并取消");
+        assert!(cancel_rx_a.try_recv().is_ok(), "A 的取消必须解除异步等待");
+        {
+            let state = agent.active_requests.lock().unwrap();
+            assert!(state.armed.is_none());
+            assert_eq!(state.active.len(), 1, "仅无关设备 B 留在活动列表");
+            assert_eq!(state.active[0].token.id(), token_b.id());
+        }
+        assert!(canceled.lock().unwrap().is_empty(), "早取消锁存不触发活动请求回调");
+        drop(guard);
+        assert!(target.lock().unwrap().is_none());
     }
 
     #[test]
