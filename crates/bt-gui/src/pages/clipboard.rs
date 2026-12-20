@@ -289,7 +289,7 @@ mod tests {
     fn state_with_device() -> UiState {
         let backend = Arc::new(MockBackend::default());
         let config = backend.config();
-        let mut state = UiState::new(backend, None, None, config, bt_platform::SendRequest::default());
+        let mut state = UiState::new_sandboxed(backend, None, None, config, bt_platform::SendRequest::default());
         let mut device = Device::new(DeviceId::parse("AA:BB:CC:DD:EE:31").unwrap(), "手机");
         device.paired = true;
         state.devices.push(device);

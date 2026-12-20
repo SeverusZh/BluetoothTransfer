@@ -72,7 +72,7 @@ pub(super) fn socket_peer_from_information(
 fn local_adapter_address(deadline: Instant) -> Option<DeviceId> {
     let operation = BluetoothAdapter::GetDefaultAsync().ok()?;
     let cancel = operation.clone();
-    let Some(result) = super::clipboard::await_winrt(
+    let result = super::clipboard::await_winrt(
         operation.into_future(),
         || {
             let _ = cancel.Cancel();
@@ -80,9 +80,7 @@ fn local_adapter_address(deadline: Instant) -> Option<DeviceId> {
         deadline,
     )
     .ok()
-    .flatten() else {
-        return None;
-    };
+    .flatten()?;
     let adapter = result.ok()?;
     let address = adapter.BluetoothAddress().ok()?;
     valid_peer(u64_to_device_id(address))

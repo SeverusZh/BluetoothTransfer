@@ -119,11 +119,11 @@ fn linux_display_supports_x11(display: Option<&std::ffi::OsStr>) -> bool {
     let Some(display) = display else {
         return false;
     };
-    if display.is_empty() {
-        return false;
-    }
     #[cfg(target_os = "linux")]
     {
+        if display.is_empty() {
+            return false;
+        }
         let Some(text) = display.to_str() else {
             return false;
         };
@@ -131,7 +131,7 @@ fn linux_display_supports_x11(display: Option<&std::ffi::OsStr>) -> bool {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        true
+        !display.is_empty()
     }
 }
 
@@ -448,9 +448,8 @@ impl PreparedClipboardWrite {
         check: &dyn Fn(Option<&ClipboardSnapshot>) -> Result<(), BtError>,
         cancel: Option<&WriteCancelCheck>,
     ) -> Result<(), BtError> {
-        if self.windows.is_some() {
+        if let Some(windows) = self.windows.as_mut() {
             let content = &self.content;
-            let windows = self.windows.as_mut().expect("windows prepared payload");
             let clipboard = shared_clipboard()?;
             let mut clipboard = clipboard.lock().map_err(|_| BtError::internal("剪贴板锁被投毒"))?;
             let lock = open_clipboard_locked(&windows.owner).map_err(|error| clipboard_error("写入", error))?;
