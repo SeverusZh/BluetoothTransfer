@@ -165,18 +165,48 @@ pub fn event_to_json(event: &bt_api::Event) -> Value {
         Event::ScanFinished { count } => json!({ "type": "scan_finished", "count": count }),
         Event::DeviceList(devices) => json!({ "type": "device_list", "devices": devices }),
         Event::DeviceUpdated(device) => json!({ "type": "device_updated", "device": device }),
-        Event::PairPrompt { request, device, kind } => json!({
-            "type": "pair_prompt",
-            "request": request,
-            "device": device,
-            "kind": kind,
+        Event::PairPrompt {
+            request,
+            device,
+            kind,
+            operation: _,
+        } => {
+            let kind = redacted_prompt_kind(kind);
+            json!({
+                "type": "pair_prompt",
+                "request": {
+                    "id": request.id,
+                    "device": request.device,
+                    "kind": kind,
+                },
+                "device": device,
+                "kind": kind,
+            })
+        }
+        Event::PairPromptClosed { request } => json!({
+            "type": "pair_prompt_closed",
+            "request_id": request.0,
         }),
-        Event::PairResult { device_id, ok, error } => json!({
-            "type": "pair_result",
-            "device_id": device_id,
-            "ok": ok,
-            "error": error,
-        }),
+        Event::PairResult {
+            operation: _,
+            device_id,
+            ok,
+            error,
+        } => {
+            let error = if *ok {
+                error.clone()
+            } else if error.is_some() {
+                Some("配对失败".to_string())
+            } else {
+                None
+            };
+            json!({
+                "type": "pair_result",
+                "device_id": device_id,
+                "ok": ok,
+                "error": error,
+            })
+        }
         Event::AssistantStateChanged { device_id, state } => json!({
             "type": "assistant_state_changed",
             "device_id": device_id,
@@ -225,9 +255,61 @@ pub fn event_to_json(event: &bt_api::Event) -> Value {
     }
 }
 
+fn redacted_prompt_kind(kind: &bt_api::PinPromptKind) -> &'static str {
+    match kind {
+        bt_api::PinPromptKind::Pin => "pin",
+        bt_api::PinPromptKind::Confirm => "confirm",
+        bt_api::PinPromptKind::Passkey(_) => "passkey",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pair_prompt_event_redacts_passkey_in_both_kind_fields() {
+        let device_id = bt_core::DeviceId::parse("AA:BB:CC:DD:EE:01").unwrap();
+        let request = bt_api::PinRequest {
+            id: bt_api::PinRequestId(7),
+            device: device_id,
+            kind: bt_api::PinPromptKind::Passkey(123456),
+        };
+        let event = bt_api::Event::PairPrompt {
+            request,
+            device: bt_api::Device::new(device_id, "Peer"),
+            kind: bt_api::PinPromptKind::Passkey(123456),
+            operation: None,
+        };
+        let value = event_to_json(&event);
+        let text = value.to_string();
+        assert!(!text.contains("123456"), "配对事件不得包含匹配口令：{text}");
+        assert_eq!(value["kind"], "passkey");
+        assert_eq!(value["request"]["kind"], "passkey");
+        assert_eq!(value["request"]["id"], 7);
+    }
+
+    #[test]
+    fn pair_result_event_redacts_backend_error_text() {
+        let device_id = bt_core::DeviceId::parse("AA:BB:CC:DD:EE:01").unwrap();
+        let event = bt_api::Event::PairResult {
+            operation: bt_api::PairOperationId(1),
+            device_id,
+            ok: false,
+            error: Some("配对失败：PIN 123456 口令不匹配".to_string()),
+        };
+        let value = event_to_json(&event);
+        let text = value.to_string();
+        assert!(!text.contains("123456"), "配对失败事件不得泄露口令：{text}");
+        assert_eq!(value["error"], "配对失败");
+        let ok = event_to_json(&bt_api::Event::PairResult {
+            operation: bt_api::PairOperationId(2),
+            device_id,
+            ok: true,
+            error: None,
+        });
+        assert!(ok["error"].is_null());
+    }
 
     #[test]
     fn output_mode_is_detected_before_parsing() {

@@ -4,6 +4,7 @@
 //! 两侧共用本 crate 的 trait，引擎与上层不感知平台差异。
 
 pub mod mock;
+pub(crate) mod policy;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -11,6 +12,7 @@ pub mod linux;
 pub mod windows;
 
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,10 +31,56 @@ pub enum PairPromptKind {
     Passkey(u32),
 }
 
+/// 单个配对请求的唯一取消令牌，供传输层与后端在登记前锁存早取消。
+#[derive(Debug, Clone)]
+pub struct PairRequestToken {
+    id: u64,
+    canceled: Arc<AtomicBool>,
+}
+
+impl PairRequestToken {
+    pub fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, Ordering::SeqCst),
+            canceled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn cancel(&self) {
+        self.canceled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_canceled(&self) -> bool {
+        self.canceled.load(Ordering::SeqCst)
+    }
+}
+
+impl Default for PairRequestToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PartialEq for PairRequestToken {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for PairRequestToken {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairPrompt {
     pub device: DeviceId,
     pub kind: PairPromptKind,
+    /// 是否由主动 `pair()` 操作触发；被动入站请求为 `false`。
+    pub active_pairing: bool,
+    pub request: PairRequestToken,
 }
 
 /// 配对交互应答：确认接受、拒绝，或携带用户输入的 PIN。
@@ -59,6 +107,9 @@ impl PairAnswer {
 /// 配对交互回调：返回应答；PIN 类请求必须回填 PIN。
 pub type PromptHandler = Arc<dyn Fn(PairPrompt) -> PairAnswer + Send + Sync>;
 
+/// 系统配对 Agent 取消当前交互时的通知回调，携带被取消请求的唯一令牌。
+pub type PromptCancelHandler = Arc<dyn Fn(PairRequestToken) + Send + Sync>;
+
 /// 扫描结果条目。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredDevice {
@@ -77,6 +128,11 @@ pub trait TransportStream: Read + Write + Send {
     fn peer(&self) -> Option<DeviceId>;
 
     fn close_stream(&mut self) -> TransportResult<()>;
+
+    /// 返回可跨线程调用的中断句柄；停止共享时用它唤醒阻塞中的读写。
+    fn interrupt_handle(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        None
+    }
 }
 
 /// 设备发现。
@@ -92,11 +148,19 @@ pub trait Discovery: Send + Sync {
         None
     }
 
-    /// 查询设备是否已在系统中配对；默认使用扫描快照，平台实现应实时查询。
-    fn is_paired(&self, device: &DeviceId) -> bool {
-        self.devices()
+    /// 实时查询设备配对状态：`Ok(true)` 已配对、`Ok(false)` 明确未配对，`Err` 视为未知。
+    ///
+    /// 默认实现读取扫描快照，平台实现应覆盖为系统实时查询。
+    fn query_paired(&self, device: &DeviceId) -> TransportResult<bool> {
+        Ok(self
+            .devices()
             .into_iter()
-            .any(|entry| entry.id == *device && entry.paired)
+            .any(|entry| entry.id == *device && entry.paired))
+    }
+
+    /// 兼容布尔查询；查询失败按未配对处理，权限敏感路径应直接使用 `query_paired`。
+    fn is_paired(&self, device: &DeviceId) -> bool {
+        self.query_paired(device).unwrap_or(false)
     }
 }
 
@@ -110,6 +174,9 @@ pub trait Pairing: Send + Sync {
     fn unpair(&self, device: &DeviceId) -> TransportResult<()>;
 
     fn set_prompt_handler(&self, handler: Option<PromptHandler>);
+
+    /// 安装当前配对交互被系统取消时的通知；默认平台忽略。
+    fn set_prompt_cancel_handler(&self, _handler: Option<PromptCancelHandler>) {}
 }
 
 /// 连接选项：保护级别与连接超时；平台按能力实现，不支持时退化为默认连接。

@@ -14,6 +14,7 @@ pub struct AppPaths {
     pub journal_file: PathBuf,
     pub pending_dir: PathBuf,
     pub password_file: PathBuf,
+    pub clipboard_log_dir: PathBuf,
 }
 
 impl AppPaths {
@@ -37,6 +38,7 @@ impl AppPaths {
             journal_file: app_data.join("journal").join("send-journal.bin"),
             pending_dir: app_data.join("pending"),
             password_file: app_data.join("auth.token"),
+            clipboard_log_dir: app_data.join("clipboard-logs"),
             data_dir: app_data,
             receive_dir,
         })
@@ -54,6 +56,7 @@ impl AppPaths {
             journal_file: app_data.join("journal").join("send-journal.bin"),
             pending_dir: app_data.join("pending"),
             password_file: app_data.join("auth.token"),
+            clipboard_log_dir: app_data.join("clipboard-logs"),
             receive_dir: root.join("Downloads").join("BluetoothReceive"),
             data_dir: app_data,
         }
@@ -71,6 +74,7 @@ impl AppPaths {
             journal_file: app.join("journal").join("send-journal.bin"),
             pending_dir: app.join("pending"),
             password_file: app.join("auth.token"),
+            clipboard_log_dir: app.join("clipboard-logs"),
             data_dir: app,
         }
     }
@@ -164,6 +168,23 @@ mod tests {
     }
 
     #[test]
+    fn blocked_clipboard_log_path_does_not_break_regular_directories() {
+        let root = std::env::temp_dir().join(format!("bt-app-paths-blocked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = AppPaths::under(&root);
+        std::fs::create_dir_all(paths.clipboard_log_dir.parent().unwrap()).unwrap();
+        std::fs::write(&paths.clipboard_log_dir, b"not a directory").unwrap();
+        paths.create_dirs().unwrap();
+        assert!(paths.data_dir.is_dir());
+        assert!(paths.log_dir.is_dir());
+        assert!(paths.receive_dir.is_dir());
+        assert!(paths.journal_dir.is_dir());
+        assert!(paths.pending_dir.is_dir());
+        assert!(paths.clipboard_log_dir.is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn create_dirs_materializes_directories() {
         let root = std::env::temp_dir().join(format!("bt-app-paths-create-{}", std::process::id()));
         let paths = AppPaths::under(&root);
@@ -173,6 +194,10 @@ mod tests {
         assert!(paths.receive_dir.is_dir());
         assert!(paths.journal_dir.is_dir());
         assert!(paths.pending_dir.is_dir());
+        assert!(
+            !paths.clipboard_log_dir.exists(),
+            "剪贴板独立日志目录按需创建，不得影响普通启动"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

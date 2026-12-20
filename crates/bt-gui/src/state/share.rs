@@ -3,9 +3,10 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use bt_api::clipboard::{Clipboard as ShareClipboard, Kind, ShareEvent};
+use bt_api::clipboard::{Clipboard as ShareClipboard, Kind, ShareEvent, PLATFORM_UNSUPPORTED_PREFIX};
+use bt_app::clipboard::ShareEventReceiver;
 use bt_core::{now_rfc3339, BtError, BtErrorKind, ClipboardSettings};
-use crossbeam_channel::{Receiver, TryRecvError};
+use crossbeam_channel::TryRecvError;
 
 use super::{Page, UiState};
 
@@ -179,11 +180,11 @@ impl ShareAlert {
 }
 
 pub(crate) trait ShareSession {
-    fn events(&self) -> &Receiver<ShareEvent>;
+    fn events(&self) -> &ShareEventReceiver;
 }
 
 impl ShareSession for bt_app::clipboard::Sharing {
-    fn events(&self) -> &Receiver<ShareEvent> {
+    fn events(&self) -> &ShareEventReceiver {
         &self.events
     }
 }
@@ -202,6 +203,7 @@ pub struct SharePage {
     pub alert: Option<ShareAlert>,
     pub error: Option<String>,
     pub connection_issue: Option<String>,
+    pub diagnostics: Option<String>,
     logged_connection_issue: Option<String>,
     waiting_logged: bool,
     session_connected: bool,
@@ -219,6 +221,7 @@ impl SharePage {
             alert: None,
             error,
             connection_issue: None,
+            diagnostics: None,
             logged_connection_issue: None,
             waiting_logged: false,
             session_connected: false,
@@ -488,6 +491,11 @@ impl UiState {
             }
             ShareEvent::Error(message) => {
                 self.share.progress = None;
+                if message.starts_with(PLATFORM_UNSUPPORTED_PREFIX) {
+                    self.share.status = ShareStatus::Error;
+                    self.share.connection_issue = None;
+                    self.share.session_connected = false;
+                }
                 let text = format!("共享剪贴板出错：{message}");
                 self.share.error = Some(text.clone());
                 self.share.log.push(ShareLogLevel::Error, text);
@@ -511,6 +519,70 @@ impl UiState {
         self.share.log.push(ShareLogLevel::Error, message);
         self.share.alert = Some(alert);
         self.focus_requested = true;
+    }
+
+    pub fn refresh_share_diagnostics(&mut self) {
+        let Some(paths) = self.app_paths.as_ref() else {
+            self.share.error = Some("无法确定应用数据目录，无法读取共享诊断日志".to_string());
+            return;
+        };
+        match bt_app::clipboard::read_diagnostics(paths) {
+            Ok(text) => {
+                self.share.diagnostics = Some(text);
+            }
+            Err(error) => {
+                self.share.diagnostics = Some(String::new());
+                self.share.log.push(
+                    ShareLogLevel::Error,
+                    format!("读取共享诊断日志失败：{}", error.message()),
+                );
+            }
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn export_share_diagnostics_to(&mut self, destination: &std::path::Path) -> Result<u64, BtError> {
+        let paths = self
+            .app_paths
+            .as_ref()
+            .ok_or_else(|| BtError::invalid("无法确定应用数据目录，无法导出共享诊断日志"))?;
+        let bytes = bt_app::clipboard::export_diagnostics(paths, destination)?;
+        self.share.diagnostics = Some(bt_app::clipboard::read_diagnostics(paths)?);
+        self.share
+            .log
+            .push(ShareLogLevel::Info, format!("共享诊断日志已导出：{bytes} 字节"));
+        Ok(bytes)
+    }
+
+    pub fn export_share_diagnostics(&mut self) {
+        let Some(paths) = self.app_paths.clone() else {
+            self.share.log.push(
+                ShareLogLevel::Error,
+                "无法确定应用数据目录，无法导出共享诊断日志".to_string(),
+            );
+            return;
+        };
+        let default_name = format!(
+            "bluetooth-clipboard-diagnostics-{}.log",
+            bt_core::now_rfc3339().chars().take(10).collect::<String>()
+        );
+        self.spawn_task(move || {
+            let picked = bt_platform::save_file("导出共享剪贴板诊断日志", &default_name, "log");
+            let Some(path) = picked else {
+                return Box::new(|_: &mut UiState| {});
+            };
+            let result = bt_app::clipboard::export_diagnostics(&paths, &path);
+            Box::new(move |state: &mut UiState| match result {
+                Ok(bytes) => state
+                    .share
+                    .log
+                    .push(ShareLogLevel::Info, format!("共享诊断日志已导出：{bytes} 字节")),
+                Err(error) => state.share.log.push(
+                    ShareLogLevel::Error,
+                    format!("导出共享诊断日志失败：{}", error.message()),
+                ),
+            })
+        });
     }
 
     pub fn save_share_settings(&mut self) {

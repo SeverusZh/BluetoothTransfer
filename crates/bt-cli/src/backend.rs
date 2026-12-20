@@ -6,6 +6,7 @@ use bt_core::DeviceId;
 use crossbeam_channel::Receiver;
 
 use crate::error::CliError;
+use crate::input::SharedInput;
 use crate::output::OutputMode;
 
 /// 数据根与后端句柄：一次命令执行内共享同一个订阅通道。
@@ -15,6 +16,7 @@ pub struct Context {
     pub paths: AppPaths,
     pub mode: OutputMode,
     pub repl: bool,
+    pub input: Option<SharedInput>,
 }
 
 impl Context {
@@ -38,6 +40,7 @@ impl Context {
             paths,
             mode,
             repl: false,
+            input: None,
         })
     }
 

@@ -2,10 +2,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use bt_api::clipboard::{Content as ShareContent, Kind, ShareEvent};
+use bt_api::clipboard::{Content as ShareContent, Kind, ShareEvent, PLATFORM_UNSUPPORTED_PREFIX};
 use bt_api::Backend;
+use bt_app::clipboard::ShareEventReceiver;
 use bt_core::{BtError, ClipboardSettings, DeviceId};
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::Sender;
 
 use super::*;
 use crate::state::Page;
@@ -20,15 +21,19 @@ impl bt_api::clipboard::Clipboard for ShareClipboardStub {
     fn write(&self, _content: ShareContent) -> Result<(), BtError> {
         Ok(())
     }
+
+    fn prepare_write(&self, content: ShareContent) -> Result<Box<dyn bt_api::clipboard::PreparedWrite + '_>, BtError> {
+        Ok(bt_api::clipboard::legacy_prepared(self, content))
+    }
 }
 
 struct FakeShareSession {
-    rx: Receiver<ShareEvent>,
+    rx: ShareEventReceiver,
     dropped: Arc<AtomicUsize>,
 }
 
 impl ShareSession for FakeShareSession {
-    fn events(&self) -> &Receiver<ShareEvent> {
+    fn events(&self) -> &ShareEventReceiver {
         &self.rx
     }
 }
@@ -130,7 +135,7 @@ fn share_state_in(root: PathBuf) -> (UiState, ShareHarness) {
                 let (tx, rx) = crossbeam_channel::unbounded();
                 senders.lock().expect("发送端锁有效").push(tx);
                 Ok(Box::new(FakeShareSession {
-                    rx,
+                    rx: ShareEventReceiver::from_receiver(rx),
                     dropped: dropped.clone(),
                 }) as Box<dyn ShareSession>)
             },
@@ -1099,4 +1104,147 @@ fn share_waiting_recovers_and_closes_before_or_after_connected() {
     );
     drop(state);
     harness.cleanup();
+}
+
+#[test]
+fn share_unsupported_error_sets_error_status_and_never_connected() {
+    let (mut state, harness) = share_state("unsupported-event");
+    let message = "平台不支持：Linux 剪贴板当前需要 X11/XWayland（未检测到 DISPLAY）";
+    state.apply_share_event(ShareEvent::Error(message.to_string()));
+    assert_eq!(state.share.status, ShareStatus::Error);
+    assert!(state.share.error.as_deref().is_some_and(|text| text.contains(message)));
+    assert!(!state.share.session_connected);
+    assert!(state
+        .share
+        .log
+        .entries()
+        .any(|entry| entry.level == ShareLogLevel::Error && entry.message.contains("X11/XWayland")));
+    drop(state);
+    harness.cleanup();
+}
+
+#[test]
+fn share_unsupported_start_reason_is_reported_without_generic_wrapper() {
+    let root = temp_root("unsupported-start");
+    let paths = bt_app::AppPaths::under(&root);
+    paths.create_dirs().unwrap();
+    let backend = Arc::new(bt_api::MockBackend::default());
+    let config = backend.config();
+    let peer = DeviceId::parse("AA:BB:CC:DD:EE:2F").unwrap();
+    let saved = ClipboardSettings {
+        enabled: true,
+        peer: Some(peer),
+        ..ClipboardSettings::default()
+    };
+    bt_app::clipboard::save_settings(&paths, &saved).unwrap();
+    let reason = "Linux 剪贴板当前需要 X11/XWayland（未检测到 DISPLAY）";
+    let state = UiState::new_with_share_block(
+        backend,
+        Some(root.clone()),
+        Some(paths),
+        config,
+        bt_platform::SendRequest::default(),
+        Some(reason.to_string()),
+    );
+    assert!(!state.share.sharing_active());
+    assert_eq!(state.share.status, ShareStatus::Error);
+    assert_eq!(state.share.error.as_deref(), Some(reason));
+    assert!(state
+        .share
+        .log
+        .entries()
+        .any(|entry| entry.level == ShareLogLevel::Error && entry.message == reason));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn share_platform_unsupported_after_connected_enters_error_without_restart() {
+    let (mut state, harness) = share_state("unsupported-after-connected");
+    let peer = DeviceId::parse("AA:BB:CC:DD:EE:38").unwrap();
+    state.share.draft.enabled = true;
+    state.share.draft.peer = Some(peer);
+    state.save_share_settings();
+    assert_eq!(harness.start_count(), 1);
+    assert!(harness.send(0, ShareEvent::Waiting));
+    assert!(harness.send(0, ShareEvent::Connected));
+    assert!(harness.send(
+        0,
+        ShareEvent::Progress {
+            sending: true,
+            kind: Kind::Text,
+            bytes: 1,
+            total: 4,
+        }
+    ));
+    state.poll();
+    assert_eq!(state.share.status, ShareStatus::Connected);
+    assert!(state.share.session_connected);
+    let message = format!("{PLATFORM_UNSUPPORTED_PREFIX}Linux 剪贴板当前需要 X11/XWayland（未检测到 DISPLAY）");
+    assert!(harness.send(0, ShareEvent::Error(message.clone())));
+    state.poll();
+    assert_eq!(state.share.status, ShareStatus::Error);
+    assert!(!state.share.session_connected);
+    assert!(state.share.connection_issue.is_none());
+    assert!(state.share.progress.is_none());
+    assert!(
+        state.share.error.as_deref().is_some_and(|text| text.contains(&message)),
+        "{:?}",
+        state.share.error
+    );
+    harness.senders.lock().expect("发送端锁有效").clear();
+    state.poll();
+    assert_eq!(
+        state.share.status,
+        ShareStatus::Error,
+        "平台不支持终态不得被关闭事件覆盖"
+    );
+    assert_eq!(harness.start_count(), 1, "平台不支持终态不得自动重启");
+    assert!(!state.share.sharing_active());
+    assert!(
+        state.share.error.as_deref().is_some_and(|text| text.contains(&message)),
+        "关闭会话不得清掉平台不支持原因"
+    );
+    drop(state);
+    harness.cleanup();
+}
+
+#[test]
+fn share_unsupported_starter_reason_is_reported_without_wrapper_and_blocks_start() {
+    let root = temp_root("unsupported-starter");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let paths = bt_app::AppPaths::under(&root);
+    paths.create_dirs().unwrap();
+    let peer = DeviceId::parse("AA:BB:CC:DD:EE:39").unwrap();
+    let saved = ClipboardSettings {
+        enabled: true,
+        peer: Some(peer),
+        ..ClipboardSettings::default()
+    };
+    bt_app::clipboard::save_settings(&paths, &saved).unwrap();
+    let backend = Arc::new(bt_api::MockBackend::default());
+    let config = backend.config();
+    let reason = "Linux 剪贴板当前需要 X11/XWayland（未检测到 DISPLAY）".to_string();
+    let starter: ShareStarter = {
+        let reason = reason.clone();
+        Box::new(move |_, _, _| Err(BtError::unsupported(reason.clone())))
+    };
+    let clipboard: Arc<dyn bt_api::clipboard::Clipboard> = Arc::new(ShareClipboardStub);
+    let state = UiState::build(
+        backend,
+        Some(root.clone()),
+        Some(paths),
+        config,
+        bt_platform::SendRequest::default(),
+        clipboard,
+        starter,
+    );
+    assert!(!state.share.sharing_active());
+    assert_eq!(state.share.status, ShareStatus::Error);
+    assert_eq!(state.share.error.as_deref(), Some(reason.as_str()));
+    assert!(!state.share.session_connected);
+    assert!(state.share.connection_issue.is_none());
+    assert!(state.share.retry_available());
+    drop(state);
+    let _ = std::fs::remove_dir_all(&root);
 }

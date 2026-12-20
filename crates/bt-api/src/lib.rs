@@ -14,11 +14,12 @@ pub use backend::{Backend, SharedBackend};
 pub use bus::EventBus;
 pub use dto::{
     AskId, ConfigPatch, CopyItem, CopyKind, CopyPlan, DayStat, Device, ExportFormat, ExportSummary, JobId, JobSnapshot,
-    JobState, LogLevel, MigrateOptions, MigrateReport, PinPromptKind, PinRequest, PinRequestId, ReceiveAsk,
-    ReceiveOptions, ReceiveSession, RecordQuery, ScanOptions, SelftestCheck, SelftestReport, SendItem, Stats,
+    JobState, LogLevel, MigrateOptions, MigrateReport, PairOperationId, PinPromptKind, PinRequest, PinRequestId,
+    ReceiveAsk, ReceiveOptions, ReceiveSession, RecordQuery, ScanOptions, SelftestCheck, SelftestReport, SendItem,
+    Stats,
 };
 pub use event::Event;
 pub use mock::{MockBackend, MockCall};
 
 /// 契约版本；经 `bt-api` 暴露的公开结构新增或删除字段等不兼容改动必须同时递增该值并在架构文档记录。
-pub const CONTRACT_VERSION: u32 = 4;
+pub const CONTRACT_VERSION: u32 = 5;

@@ -101,7 +101,24 @@ fn collect_clipboard_payload(clipboard: &dyn bt_platform::Clipboard) -> Result<O
     Ok(None)
 }
 
+fn pairing_answer_failure(error: &BtError) -> String {
+    match error.kind() {
+        BtErrorKind::NotFound => "配对请求已失效，请重新发起配对".to_string(),
+        BtErrorKind::Canceled => "配对已取消".to_string(),
+        BtErrorKind::Timeout => "配对请求超时，请重试".to_string(),
+        BtErrorKind::Busy => "已有配对操作进行中，请先完成或拒绝当前配对".to_string(),
+        BtErrorKind::Permission => "配对权限不足，请检查系统蓝牙设置后重试".to_string(),
+        _ => "配对操作失败，请确认两端提示后重试".to_string(),
+    }
+}
+
 impl UiState {
+    fn fail_pairing(&mut self, error: &BtError) {
+        let text = pairing_answer_failure(error);
+        self.logs.error(text.clone());
+        self.notice = Some(Notice::new(NoticeKind::Error, text));
+    }
+
     pub fn dismiss_notice(&mut self) {
         self.notice = None;
     }
@@ -129,9 +146,19 @@ impl UiState {
     }
 
     pub fn pair(&mut self, device: &DeviceId) {
+        if self.pairing_target.is_some() || self.pairing.is_some() {
+            self.warn("已有配对操作正在进行，请先完成或拒绝当前配对");
+            return;
+        }
         match self.backend.pair(device) {
-            Ok(()) => self.status = "已请求配对，请确认两端提示".to_string(),
-            Err(error) => self.fail(error),
+            Ok(operation) => {
+                self.pairing_target = Some(*device);
+                self.pairing_operation = Some(operation);
+                self.status = "已请求配对，请确认两端提示".to_string();
+            }
+            Err(error) => {
+                self.fail_pairing(&error);
+            }
         }
     }
 
@@ -157,10 +184,19 @@ impl UiState {
                 if accept {
                     self.info("已允许配对");
                 } else {
+                    self.pairing_target = None;
+                    self.pairing_operation = None;
                     self.info("已拒绝配对");
                 }
             }
-            Err(error) => self.fail(error),
+            Err(error) if error.kind() == BtErrorKind::NotFound => {
+                self.pairing = None;
+                self.pin_input.clear();
+                self.pairing_target = None;
+                self.pairing_operation = None;
+                self.fail_pairing(&error);
+            }
+            Err(error) => self.fail_pairing(&error),
         }
     }
 

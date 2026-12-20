@@ -45,11 +45,18 @@ impl fmt::Display for BtErrorKind {
 }
 
 /// 跨 crate 统一错误：分类加可读说明，可跨线程传递。
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Eq, thiserror::Error)]
 #[error("{kind}: {message}")]
 pub struct BtError {
     kind: BtErrorKind,
     message: String,
+    maybe_applied: bool,
+}
+
+impl PartialEq for BtError {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.message == other.message
+    }
 }
 
 impl BtError {
@@ -57,7 +64,19 @@ impl BtError {
         Self {
             kind,
             message: message.into(),
+            maybe_applied: false,
         }
+    }
+
+    /// 标记失败的副作用可能已提交到外部系统，调用方不应据此清理仍被引用的资源。
+    pub fn with_maybe_applied(mut self) -> Self {
+        self.maybe_applied = true;
+        self
+    }
+
+    /// 副作用是否可能已经提交；未标记表示确定未提交。
+    pub const fn maybe_applied(&self) -> bool {
+        self.maybe_applied
     }
 
     pub const fn kind(&self) -> BtErrorKind {

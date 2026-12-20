@@ -9,8 +9,8 @@ use std::time::Duration;
 use bt_core::{BtError, BtErrorKind, DeviceId};
 
 use crate::{
-    AcceptHandler, DiscoveredDevice, Discovery, PairAnswer, PairPrompt, PairPromptKind, Pairing, PromptHandler,
-    RfcommConnector, RfcommService, TransportResult, TransportStream,
+    AcceptHandler, DiscoveredDevice, Discovery, PairAnswer, PairPrompt, PairPromptKind, PairRequestToken, Pairing,
+    PromptCancelHandler, PromptHandler, RfcommConnector, RfcommService, TransportResult, TransportStream,
 };
 
 #[derive(Debug, Default)]
@@ -72,6 +72,14 @@ impl MockStream {
             state.stall = stall;
         }
     }
+
+    /// 模拟链路被另一个线程关闭，使阻塞读取立即返回错误。
+    pub fn interrupt(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+            state.fail_reads = true;
+        }
+    }
 }
 
 impl Read for MockStream {
@@ -126,28 +134,68 @@ impl TransportStream for MockStream {
         }
         Ok(())
     }
+
+    fn interrupt_handle(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let state = self.state.clone();
+        Some(Arc::new(move || {
+            if let Ok(mut state) = state.lock() {
+                state.closed = true;
+                state.fail_reads = true;
+            }
+        }))
+    }
 }
 
 /// 连接闸门：测试可在连接建立前暂停，验证取消与暂停状态迁移。
 #[derive(Debug, Default)]
+struct GateState {
+    open: bool,
+    entered: bool,
+}
+
+#[derive(Debug, Default)]
 pub struct ConnectGate {
-    open: Mutex<bool>,
+    state: Mutex<GateState>,
     changed: Condvar,
 }
 
 impl ConnectGate {
     pub fn release(&self) {
-        if let Ok(mut open) = self.open.lock() {
-            *open = true;
+        if let Ok(mut state) = self.state.lock() {
+            state.open = true;
         }
         self.changed.notify_all();
     }
 
-    fn wait(&self) {
-        if let Ok(mut open) = self.open.lock() {
-            while !*open {
-                match self.changed.wait(open) {
-                    Ok(guard) => open = guard,
+    pub fn entered(&self) -> bool {
+        self.state.lock().map(|state| state.entered).unwrap_or(false)
+    }
+
+    pub fn wait_entered(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        while !state.entered {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            match self.changed.wait_timeout(state, deadline - now) {
+                Ok((guard, _)) => state = guard,
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    pub fn wait(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.entered = true;
+            self.changed.notify_all();
+            while !state.open {
+                match self.changed.wait(state) {
+                    Ok(guard) => state = guard,
                     Err(_) => return,
                 }
             }
@@ -182,13 +230,20 @@ pub struct MockTransport {
     fail_next_connect: AtomicBool,
     scan_count: AtomicUsize,
     pair_handler: Mutex<Option<PromptHandler>>,
+    pair_cancel_handler: Mutex<Option<PromptCancelHandler>>,
+    active_prompt_tokens: Arc<Mutex<Vec<PairRequestToken>>>,
     fail_next_pair: AtomicBool,
     pair_prompt: Mutex<PairPromptKind>,
     last_pair_answer: Mutex<Option<PairAnswer>>,
     service_result: Mutex<ServiceResult>,
     gate: Mutex<Option<Arc<ConnectGate>>>,
+    query_gate: Mutex<Option<Arc<ConnectGate>>>,
     stall: AtomicBool,
     local_address: Mutex<Option<DeviceId>>,
+    paired_result: Mutex<Option<Result<bool, BtError>>>,
+    paired_script: Mutex<VecDeque<Result<bool, BtError>>>,
+    stop_gate: Mutex<Option<Arc<ConnectGate>>>,
+    paired_queries: AtomicUsize,
 }
 
 impl Default for MockTransport {
@@ -206,13 +261,20 @@ impl Default for MockTransport {
             fail_next_connect: AtomicBool::new(false),
             scan_count: AtomicUsize::new(0),
             pair_handler: Mutex::new(None),
+            pair_cancel_handler: Mutex::new(None),
+            active_prompt_tokens: Arc::new(Mutex::new(Vec::new())),
             fail_next_pair: AtomicBool::new(false),
             pair_prompt: Mutex::new(PairPromptKind::Confirm),
             last_pair_answer: Mutex::new(None),
             service_result: Mutex::new(ServiceResult::Available(3)),
             gate: Mutex::new(None),
+            query_gate: Mutex::new(None),
             stall: AtomicBool::new(false),
             local_address: Mutex::new(None),
+            paired_result: Mutex::new(None),
+            paired_script: Mutex::new(VecDeque::new()),
+            stop_gate: Mutex::new(None),
+            paired_queries: AtomicUsize::new(0),
         }
     }
 }
@@ -234,6 +296,46 @@ impl MockTransport {
     pub fn set_local_address(&self, address: Option<DeviceId>) {
         if let Ok(mut current) = self.local_address.lock() {
             *current = address;
+        }
+    }
+
+    /// 覆盖实时配对查询结果；`None` 恢复按设备快照推断。
+    pub fn set_paired_result(&self, result: Option<Result<bool, BtError>>) {
+        if let Ok(mut current) = self.paired_result.lock() {
+            *current = result;
+        }
+    }
+
+    pub fn set_paired_unknown(&self, message: &str) {
+        self.set_paired_result(Some(Err(BtError::new(BtErrorKind::Io, message))));
+    }
+
+    pub fn paired_queries(&self) -> usize {
+        self.paired_queries.load(Ordering::SeqCst)
+    }
+
+    pub fn queue_paired_results(&self, results: impl IntoIterator<Item = Result<bool, BtError>>) {
+        if let Ok(mut script) = self.paired_script.lock() {
+            script.clear();
+            script.extend(results);
+        }
+    }
+
+    pub fn gate_next_stop(&self) -> Arc<ConnectGate> {
+        let gate = Arc::new(ConnectGate::default());
+        if let Ok(mut slot) = self.stop_gate.lock() {
+            *slot = Some(gate.clone());
+        }
+        gate
+    }
+
+    fn wait_stop_gate(&self) {
+        let gate = self.stop_gate.lock().ok().and_then(|slot| slot.clone());
+        if let Some(gate) = gate {
+            gate.wait();
+            if let Ok(mut slot) = self.stop_gate.lock() {
+                *slot = None;
+            }
         }
     }
 
@@ -276,6 +378,50 @@ impl MockTransport {
         self.last_pair_answer.lock().ok().and_then(|answer| answer.clone())
     }
 
+    /// 模拟系统配对 Agent 取消当前交互。
+    pub fn cancel_pair_prompt(&self) {
+        let tokens = self
+            .active_prompt_tokens
+            .lock()
+            .ok()
+            .map(|mut slot| std::mem::take(&mut *slot))
+            .unwrap_or_default();
+        let handler = self.pair_cancel_handler.lock().ok().and_then(|slot| slot.clone());
+        for token in tokens {
+            token.cancel();
+            if let Some(handler) = handler.as_ref() {
+                handler(token);
+            }
+        }
+    }
+
+    /// 在独立线程触发一次入站配对交互回调，模拟被动配对请求。
+    pub fn run_inbound_pair_prompt(
+        &self,
+        device: DeviceId,
+        kind: PairPromptKind,
+    ) -> Option<std::thread::JoinHandle<PairAnswer>> {
+        let handler = self.pair_handler.lock().ok().and_then(|slot| slot.clone())?;
+        let token = PairRequestToken::new();
+        let active = self.active_prompt_tokens.clone();
+        if let Ok(mut slot) = active.lock() {
+            slot.push(token.clone());
+        }
+        let request = token.clone();
+        Some(std::thread::spawn(move || {
+            let answer = handler(PairPrompt {
+                device,
+                kind,
+                active_pairing: false,
+                request,
+            });
+            if let Ok(mut slot) = active.lock() {
+                slot.retain(|item| item.id() != token.id());
+            }
+            answer
+        }))
+    }
+
     /// 让新建的连接只保持打开、不返回任何入站数据。
     pub fn set_stall(&self, stall: bool) {
         self.stall.store(stall, Ordering::SeqCst);
@@ -294,6 +440,24 @@ impl MockTransport {
             *slot = Some(gate.clone());
         }
         gate
+    }
+
+    pub fn gate_next_paired_query(&self) -> Arc<ConnectGate> {
+        let gate = Arc::new(ConnectGate::default());
+        if let Ok(mut slot) = self.query_gate.lock() {
+            *slot = Some(gate.clone());
+        }
+        gate
+    }
+
+    fn wait_query_gate(&self) {
+        let gate = self.query_gate.lock().ok().and_then(|slot| slot.clone());
+        if let Some(gate) = gate {
+            gate.wait();
+            if let Ok(mut slot) = self.query_gate.lock() {
+                *slot = None;
+            }
+        }
     }
 
     fn wait_gate(&self) {
@@ -400,6 +564,22 @@ impl Discovery for MockTransport {
     fn local_address(&self) -> Option<DeviceId> {
         self.local_address.lock().ok().and_then(|address| *address)
     }
+
+    fn query_paired(&self, device: &DeviceId) -> TransportResult<bool> {
+        self.paired_queries.fetch_add(1, Ordering::SeqCst);
+        self.wait_query_gate();
+        if let Some(result) = self.paired_script.lock().ok().and_then(|mut script| script.pop_front()) {
+            return result;
+        }
+        if let Some(result) = self.paired_result.lock().ok().and_then(|current| current.clone()) {
+            return result;
+        }
+        Ok(self
+            .devices
+            .lock()
+            .ok()
+            .is_some_and(|devices| devices.iter().any(|entry| entry.id == *device && entry.paired)))
+    }
 }
 
 impl Pairing for MockTransport {
@@ -414,7 +594,19 @@ impl Pairing for MockTransport {
                 .lock()
                 .map(|kind| *kind)
                 .unwrap_or(PairPromptKind::Confirm);
-            let answer = handler(PairPrompt { device: *device, kind });
+            let token = PairRequestToken::new();
+            if let Ok(mut slot) = self.active_prompt_tokens.lock() {
+                slot.push(token.clone());
+            }
+            let answer = handler(PairPrompt {
+                device: *device,
+                kind,
+                active_pairing: true,
+                request: token.clone(),
+            });
+            if let Ok(mut slot) = self.active_prompt_tokens.lock() {
+                slot.retain(|item| item.id() != token.id());
+            }
             if let Ok(mut last) = self.last_pair_answer.lock() {
                 *last = Some(answer.clone());
             }
@@ -438,6 +630,12 @@ impl Pairing for MockTransport {
 
     fn set_prompt_handler(&self, handler: Option<PromptHandler>) {
         if let Ok(mut slot) = self.pair_handler.lock() {
+            *slot = handler;
+        }
+    }
+
+    fn set_prompt_cancel_handler(&self, handler: Option<PromptCancelHandler>) {
+        if let Ok(mut slot) = self.pair_cancel_handler.lock() {
             *slot = handler;
         }
     }
@@ -493,6 +691,7 @@ impl RfcommService for MockTransport {
     }
 
     fn stop(&self) -> TransportResult<()> {
+        self.wait_stop_gate();
         if let Ok(mut slot) = self.handler.lock() {
             *slot = None;
         }
@@ -649,6 +848,19 @@ impl TransportStream for PipeStream {
         self.outbound.changed.notify_all();
         Ok(())
     }
+
+    fn interrupt_handle(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let inbound = self.inbound.clone();
+        let outbound = self.outbound.clone();
+        Some(Arc::new(move || {
+            for side in [&inbound, &outbound] {
+                if let Ok(mut state) = side.state.lock() {
+                    state.closed = true;
+                }
+                side.changed.notify_all();
+            }
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -733,6 +945,27 @@ mod tests {
         assert!(transport.find_service(&device(), "uuid").is_err());
         transport.set_service_channel(7);
         assert_eq!(transport.find_service(&device(), "uuid").unwrap(), Some(7));
+    }
+
+    #[test]
+    fn query_paired_reports_three_states_and_counts_queries() {
+        let transport = MockTransport::new(vec![DiscoveredDevice {
+            id: device(),
+            name: "peer".into(),
+            rssi: None,
+            paired: true,
+            connected: false,
+            channels: vec![],
+        }]);
+        assert!(transport.query_paired(&device()).unwrap());
+        assert_eq!(transport.paired_queries(), 1);
+        transport.set_paired_result(Some(Ok(false)));
+        assert!(!transport.query_paired(&device()).unwrap());
+        transport.set_paired_unknown("查询失败");
+        assert!(transport.query_paired(&device()).is_err());
+        assert_eq!(transport.paired_queries(), 3);
+        transport.set_paired_result(None);
+        assert!(transport.query_paired(&device()).unwrap());
     }
 
     #[test]

@@ -12,7 +12,7 @@ use super::files::{
     write_file_chunks, LocalIssue, ManifestIssue, PreparedSource, SourceFile, TempBatch,
 };
 use super::wire::{
-    encode_frame, le_u64, read_frame, write_all_active, write_frame_raw, WireFrame, WireKind, ABORT_CANCELED,
+    encode_frame, le_u64, read_frame_stream, write_all_active, write_frame_raw, WireFrame, WireKind, ABORT_CANCELED,
     ABORT_ERROR, ABORT_PROTOCOL, CHUNK_SIZE, COMPLETE_FAILED, COMPLETE_OK, COMPLETE_REASON_APPLY, COMPLETE_REASON_NONE,
     REJECT_INVALID, REJECT_STORAGE, REJECT_TOO_MANY_FILES,
 };
@@ -35,6 +35,17 @@ impl<'a> Transfer<'a> {
         item: Option<&Content>,
         authorized: &dyn Fn() -> bool,
     ) -> Result<(), BtError> {
+        self.send_with_boundary(stream, item, authorized, authorized)
+    }
+
+    /// 发送时在许可等控制点之外，每个数据块边界也检查授权，未知时暂停、撤权时中止。
+    pub fn send_with_boundary(
+        &self,
+        stream: &mut dyn TransportStream,
+        item: Option<&Content>,
+        authorized: &dyn Fn() -> bool,
+        boundary: &dyn Fn() -> bool,
+    ) -> Result<(), BtError> {
         if !self.is_active() {
             let _ = write_frame_raw(stream, WireKind::Abort, &[ABORT_CANCELED]);
             return Err(BtError::canceled("共享已停止"));
@@ -46,6 +57,8 @@ impl<'a> Transfer<'a> {
         let plan = match plan_source(item, self.settings) {
             Ok(plan) => plan,
             Err(issue) => {
+                // plan_source 可能耗时；错误分支发送空轮次前同样刷新授权。
+                self.ensure_authorized(stream, authorized)?;
                 match issue {
                     LocalIssue::TooManyFiles { count, limit } => {
                         self.emit(ShareEvent::TooManyFiles { count, limit });
@@ -64,6 +77,8 @@ impl<'a> Transfer<'a> {
                 return self.send_frame(stream, WireKind::Empty, &[]);
             }
         };
+        // plan_source 可能耗时；完成后再执行强制授权刷新，不能沿用请求前的缓存状态。
+        self.ensure_authorized(stream, authorized)?;
         let kind = plan.kind;
         let total = plan.total;
         let count = plan.count.to_le_bytes();
@@ -111,9 +126,9 @@ impl<'a> Transfer<'a> {
         }
         self.ensure_authorized(stream, authorized)?;
         match plan.source {
-            PreparedSource::Text { bytes } => self.send_text(stream, bytes, total, kind),
+            PreparedSource::Text { bytes } => self.send_text(stream, bytes, total, kind, boundary),
             PreparedSource::Files { files, manifest } => {
-                self.send_files(stream, &files, &manifest, total, kind, authorized)
+                self.send_files(stream, &files, &manifest, total, authorized, boundary)
             }
         }
     }
@@ -123,6 +138,28 @@ impl<'a> Transfer<'a> {
         &self,
         stream: &mut dyn TransportStream,
         apply: &mut dyn FnMut(Content) -> Result<(), BtError>,
+    ) -> Result<(), BtError> {
+        let authorized = || self.is_active();
+        self.receive_with(stream, apply, &authorized)
+    }
+
+    /// 接收轮次并在许可与写回前调用额外授权检查；返回 false 时发送取消并终止当前连接。
+    pub fn receive_with(
+        &self,
+        stream: &mut dyn TransportStream,
+        apply: &mut dyn FnMut(Content) -> Result<(), BtError>,
+        authorized: &dyn Fn() -> bool,
+    ) -> Result<(), BtError> {
+        self.receive_with_boundary(stream, apply, authorized, authorized)
+    }
+
+    /// 接收时在数据块边界独立检查授权，未知时暂停读取。
+    pub fn receive_with_boundary(
+        &self,
+        stream: &mut dyn TransportStream,
+        apply: &mut dyn FnMut(Content) -> Result<(), BtError>,
+        authorized: &dyn Fn() -> bool,
+        boundary: &dyn Fn() -> bool,
     ) -> Result<(), BtError> {
         if !self.is_active() {
             let _ = write_frame_raw(stream, WireKind::Abort, &[ABORT_CANCELED]);
@@ -136,15 +173,23 @@ impl<'a> Transfer<'a> {
                 }
                 Ok(())
             }
-            WireKind::Offer => self.receive_offer(stream, &frame.payload, apply),
+            WireKind::Offer => self.receive_offer(stream, &frame.payload, apply, authorized, boundary),
             WireKind::Abort => self.handle_abort(&frame.payload),
             _ => Err(self.protocol_fail(stream, "等待共享请求时收到意外帧")),
         }
     }
 
-    fn send_text(&self, stream: &mut dyn TransportStream, bytes: &[u8], total: u64, kind: Kind) -> Result<(), BtError> {
+    fn send_text(
+        &self,
+        stream: &mut dyn TransportStream,
+        bytes: &[u8],
+        total: u64,
+        kind: Kind,
+        boundary: &dyn Fn() -> bool,
+    ) -> Result<(), BtError> {
         let mut sent = 0u64;
         for chunk in bytes.chunks(CHUNK_SIZE) {
+            self.ensure_authorized(stream, boundary)?;
             self.send_frame(stream, WireKind::Data, chunk)?;
             sent += chunk.len() as u64;
             self.emit(ShareEvent::Progress {
@@ -157,6 +202,7 @@ impl<'a> Transfer<'a> {
         if sent != total {
             return Err(self.protocol_fail(stream, "发送长度不符"));
         }
+        self.ensure_authorized(stream, boundary)?;
         self.send_frame(stream, WireKind::End, &total.to_le_bytes())?;
         self.finish_send(stream, kind, total)
     }
@@ -167,9 +213,10 @@ impl<'a> Transfer<'a> {
         files: &[SourceFile],
         manifest: &[u8],
         total: u64,
-        kind: Kind,
         authorized: &dyn Fn() -> bool,
+        boundary: &dyn Fn() -> bool,
     ) -> Result<(), BtError> {
+        let kind = Kind::Files;
         self.send_frame(stream, WireKind::Manifest, manifest)?;
         let response = self.read_frame_checked(stream)?;
         match response.kind {
@@ -195,10 +242,7 @@ impl<'a> Transfer<'a> {
         let mut buffer = vec![0u8; CHUNK_SIZE];
         let mut sent = 0u64;
         for file in files {
-            if !self.is_active() {
-                let _ = write_frame_raw(stream, WireKind::Abort, &[ABORT_CANCELED]);
-                return Err(BtError::canceled("共享已停止"));
-            }
+            self.ensure_authorized(stream, boundary)?;
             let mut reader = match open_source(&file.path) {
                 Ok(reader) => reader,
                 Err(_) => return self.source_failure(stream, "源文件不可用"),
@@ -211,10 +255,7 @@ impl<'a> Transfer<'a> {
             }
             let mut remaining = file.stamp.size;
             while remaining > 0 {
-                if !self.is_active() {
-                    let _ = write_frame_raw(stream, WireKind::Abort, &[ABORT_CANCELED]);
-                    return Err(BtError::canceled("共享已停止"));
-                }
+                self.ensure_authorized(stream, boundary)?;
                 let want = remaining.min(CHUNK_SIZE as u64) as usize;
                 let amount = loop {
                     match reader.read(&mut buffer[..want]) {
@@ -227,6 +268,7 @@ impl<'a> Transfer<'a> {
                 let Some(amount) = amount else {
                     return self.source_failure(stream, "源文件读取失败");
                 };
+                self.ensure_authorized(stream, boundary)?;
                 self.send_frame(stream, WireKind::Data, &buffer[..amount])?;
                 sent += amount as u64;
                 remaining -= amount as u64;
@@ -252,6 +294,7 @@ impl<'a> Transfer<'a> {
         if sent != total {
             return Err(self.protocol_fail(stream, "发送长度不符"));
         }
+        self.ensure_authorized(stream, boundary)?;
         self.send_frame(stream, WireKind::End, &total.to_le_bytes())?;
         self.finish_send(stream, kind, total)
     }
@@ -307,6 +350,8 @@ impl<'a> Transfer<'a> {
         stream: &mut dyn TransportStream,
         payload: &[u8],
         apply: &mut dyn FnMut(Content) -> Result<(), BtError>,
+        authorized: &dyn Fn() -> bool,
+        boundary: &dyn Fn() -> bool,
     ) -> Result<(), BtError> {
         if payload.len() != 13 {
             return Err(self.protocol_fail(stream, "请求帧载荷非法"));
@@ -339,8 +384,9 @@ impl<'a> Transfer<'a> {
                     });
                     return Ok(());
                 }
+                self.ensure_authorized(stream, authorized)?;
                 self.send_frame(stream, WireKind::Allow, &[])?;
-                self.receive_text(stream, total, apply)
+                self.receive_text(stream, total, apply, authorized, boundary)
             }
             Kind::Files => {
                 if count == 0 {
@@ -361,8 +407,9 @@ impl<'a> Transfer<'a> {
                     });
                     return Ok(());
                 }
+                self.ensure_authorized(stream, authorized)?;
                 self.send_frame(stream, WireKind::Allow, &[])?;
-                self.receive_files(stream, total, count, apply)
+                self.receive_files(stream, total, count, apply, authorized, boundary)
             }
         }
     }
@@ -372,10 +419,13 @@ impl<'a> Transfer<'a> {
         stream: &mut dyn TransportStream,
         total: u64,
         apply: &mut dyn FnMut(Content) -> Result<(), BtError>,
+        authorized: &dyn Fn() -> bool,
+        boundary: &dyn Fn() -> bool,
     ) -> Result<(), BtError> {
         let mut data = Vec::new();
         let mut received = 0u64;
         loop {
+            self.ensure_authorized(stream, boundary)?;
             let frame = self.read_frame_checked(stream)?;
             match frame.kind {
                 WireKind::Data => {
@@ -413,6 +463,7 @@ impl<'a> Transfer<'a> {
             return Err(self.protocol_fail(stream, "文本不是合法 UTF-8"));
         };
         self.check_active_or_abort(stream)?;
+        self.ensure_authorized(stream, authorized)?;
         match apply(Content::Text(text)) {
             Ok(()) => self.confirm_received(stream, Kind::Text, total),
             Err(error) => self.apply_failed(stream, error),
@@ -425,6 +476,8 @@ impl<'a> Transfer<'a> {
         total: u64,
         count: u32,
         apply: &mut dyn FnMut(Content) -> Result<(), BtError>,
+        authorized: &dyn Fn() -> bool,
+        boundary: &dyn Fn() -> bool,
     ) -> Result<(), BtError> {
         let frame = self.read_frame_checked(stream)?;
         let entries = match frame.kind {
@@ -450,12 +503,15 @@ impl<'a> Transfer<'a> {
                 return self.reject_round(stream, REJECT_STORAGE, "缓存目录不可用");
             }
         };
+        self.ensure_authorized(stream, authorized)?;
         self.send_frame(stream, WireKind::ManifestOk, &[])?;
+        self.ensure_authorized(stream, authorized)?;
         let mut received = 0u64;
         let mut file_index = 0usize;
         let mut file_written = 0u64;
         let mut write_failed: Option<&'static str> = None;
         loop {
+            self.ensure_authorized(stream, boundary)?;
             let frame = self.read_frame_checked(stream)?;
             match frame.kind {
                 WireKind::Data => {
@@ -517,13 +573,19 @@ impl<'a> Transfer<'a> {
         }
         drop(files);
         self.check_active_or_abort(stream)?;
+        self.ensure_authorized(stream, authorized)?;
         let paths: Vec<PathBuf> = entries.iter().map(|entry| batch.path().join(&entry.name)).collect();
         match apply(Content::Files(paths)) {
             Ok(()) => {
                 batch.keep();
                 self.confirm_received(stream, Kind::Files, total)
             }
-            Err(error) => self.apply_failed(stream, error),
+            Err(error) => {
+                if error.maybe_applied() {
+                    batch.keep();
+                }
+                self.apply_failed(stream, error)
+            }
         }
     }
 
@@ -542,8 +604,13 @@ impl<'a> Transfer<'a> {
             let _ = write_frame_raw(stream, WireKind::Abort, &[ABORT_CANCELED]);
             return Err(BtError::canceled("共享已停止"));
         }
-        self.emit_error(apply_failure_message(error.kind()));
+        if error.kind() == BtErrorKind::Unsupported {
+            // 平台不支持属于会话终态：尽力完成对端协议收尾，但不发通用写入失败错误。
+            let _ = write_frame_raw(stream, WireKind::Complete, &[COMPLETE_FAILED, COMPLETE_REASON_APPLY]);
+            return Err(error);
+        }
         write_frame_raw(stream, WireKind::Complete, &[COMPLETE_FAILED, COMPLETE_REASON_APPLY])?;
+        self.emit_error(apply_failure_message(&error));
         Ok(())
     }
 
@@ -581,7 +648,13 @@ impl<'a> Transfer<'a> {
             let _ = write_frame_raw(stream, WireKind::Abort, &[ABORT_CANCELED]);
             return Err(BtError::canceled("共享已停止"));
         }
-        read_frame(stream, self.active)
+        match read_frame_stream(stream, self.active) {
+            Err(error) if error.kind() == BtErrorKind::Canceled && !self.is_active() => {
+                let _ = write_frame_raw(stream, WireKind::Abort, &[ABORT_CANCELED]);
+                Err(error)
+            }
+            other => other,
+        }
     }
 
     fn send_frame(&self, stream: &mut dyn TransportStream, kind: WireKind, payload: &[u8]) -> Result<(), BtError> {
@@ -615,8 +688,11 @@ impl<'a> Transfer<'a> {
     }
 }
 
-fn apply_failure_message(kind: BtErrorKind) -> &'static str {
-    match kind {
+fn apply_failure_message(error: &BtError) -> &'static str {
+    if error.message().contains("复核") {
+        return "剪贴板写入后复核失败";
+    }
+    match error.kind() {
         BtErrorKind::Busy | BtErrorKind::Locked => "剪贴板更新冲突",
         BtErrorKind::Permission => "剪贴板写入被拒绝",
         _ => "剪贴板写入失败",

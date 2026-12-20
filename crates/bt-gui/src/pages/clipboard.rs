@@ -206,6 +206,36 @@ pub fn show(state: &mut UiState, ui: &mut egui::Ui) {
             });
         }
     }
+
+    section_title(ui, "诊断日志");
+    ui.horizontal(|ui| {
+        let refresh = ui.button("查看日志");
+        record_control(ui.ctx(), "share-logs-refresh", "查看日志", true);
+        if refresh.clicked() {
+            state.refresh_share_diagnostics();
+        }
+        let export = ui.button("导出日志");
+        record_control(ui.ctx(), "share-logs-export", "导出日志", true);
+        if export.clicked() {
+            state.export_share_diagnostics();
+        }
+    });
+    ui.label(hint("独立目录轮转保存，仅记录固定阶段、原因、耗时、角色与数值码"));
+    if let Some(text) = &state.share.diagnostics {
+        if text.trim().is_empty() {
+            ui.label(hint("暂无诊断日志"));
+        } else {
+            let lines: Vec<&str> = text.lines().rev().take(200).collect();
+            egui::ScrollArea::vertical()
+                .id_salt("share-diagnostics")
+                .max_height(180.0)
+                .show(ui, |ui| {
+                    for line in lines.into_iter().rev() {
+                        ui.label(RichText::new(line).monospace().size(11.0).color(theme::TEXT));
+                    }
+                });
+        }
+    }
 }
 
 /// 超限拒传提示：任意页面与托盘隐藏状态下都可见，可关闭且不阻塞线程。
@@ -259,7 +289,7 @@ mod tests {
     fn state_with_device() -> UiState {
         let backend = Arc::new(MockBackend::default());
         let config = backend.config();
-        let mut state = UiState::new(backend, None, None, config, bt_platform::SendRequest::default());
+        let mut state = UiState::new_sandboxed(backend, None, None, config, bt_platform::SendRequest::default());
         let mut device = Device::new(DeviceId::parse("AA:BB:CC:DD:EE:31").unwrap(), "手机");
         device.paired = true;
         state.devices.push(device);
@@ -436,6 +466,52 @@ mod tests {
         assert_eq!(save.text, "重试保存");
         assert!(save.primary);
         assert!(!state.share.dirty());
+    }
+
+    #[test]
+    fn clipboard_page_views_and_exports_persistent_diagnostics() {
+        let root = std::env::temp_dir().join(format!(
+            "bt-gui-share-logs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        let paths = bt_app::AppPaths::under(&root);
+        paths.create_dirs().unwrap();
+        let log_line = "2026-01-01T00:00:00Z role=initiator stage=writeback reason=ok code=0 duration_ms=12";
+        std::fs::create_dir_all(&paths.clipboard_log_dir).unwrap();
+        std::fs::write(paths.clipboard_log_dir.join("clipboard.log"), format!("{log_line}\n")).unwrap();
+        let backend = Arc::new(MockBackend::default());
+        let config = backend.config();
+        let mut state = UiState::new(
+            backend,
+            Some(root.clone()),
+            Some(paths),
+            config,
+            bt_platform::SendRequest::default(),
+        );
+        state.page = Page::Clipboard;
+        let logs_before = state.logs.len();
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx);
+        crate::pages::enable_probe();
+        render(&ctx, &mut state);
+        assert_eq!(control_state(&ctx, "share-logs-refresh").unwrap().text, "查看日志");
+        assert_eq!(control_state(&ctx, "share-logs-export").unwrap().text, "导出日志");
+        state.refresh_share_diagnostics();
+        let texts = render_texts(&ctx, &mut state);
+        assert!(texts.iter().any(|text| text == log_line), "{texts:?}");
+        let dest = root.join("clipboard-export.log");
+        assert_eq!(
+            state.export_share_diagnostics_to(&dest).unwrap() as usize,
+            log_line.len() + 1
+        );
+        assert_eq!(std::fs::read_to_string(&dest).unwrap().trim_end(), log_line);
+        assert_eq!(state.logs.len(), logs_before, "共享诊断日志不得写入普通日志");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

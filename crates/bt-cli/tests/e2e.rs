@@ -231,7 +231,7 @@ fn devices_scan_reports_devices_and_events() {
 }
 
 #[test]
-fn devices_alias_favorite_and_pair_work_in_one_session() {
+fn devices_alias_favorite_and_noninteractive_pair_requires_confirmation() {
     let env = Env::new();
     let outputs = repl(
         &env,
@@ -250,8 +250,11 @@ fn devices_alias_favorite_and_pair_work_in_one_session() {
     assert_eq!(phone["alias"], "工作机");
     assert_eq!(outputs[2]["favorite"], true);
     assert_eq!(outputs[3]["favorite"], false);
-    assert_eq!(outputs[4]["ok"], true);
-    assert_eq!(outputs[4]["paired"], true);
+    assert_eq!(outputs[4]["ok"], false);
+    assert_eq!(outputs[4]["error"]["kind"], "invalid_argument");
+    assert!(outputs[4]["error"]["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("非交互环境不会自动核码")));
 
     let cleared = run(&env, "bt", &["devices", "alias", PHONE, "--json"]);
     assert_eq!(code(&cleared), 0);
@@ -899,6 +902,7 @@ fn zip_cancel_keeps_payload_and_resume_run_finishes_it() {
         paths: paths.clone(),
         mode: OutputMode::Json,
         repl: false,
+        input: None,
     };
     let args = SendPathsArgs {
         device: PHONE.to_string(),
@@ -956,6 +960,7 @@ fn zip_cancel_keeps_payload_and_resume_run_finishes_it() {
         paths: paths.clone(),
         mode: OutputMode::Json,
         repl: false,
+        input: None,
     };
     assert_eq!(
         bt_cli::commands::resume::run(&resume_ctx).unwrap(),
@@ -990,6 +995,7 @@ fn zip_cancel_keeps_payload_and_resume_run_finishes_it() {
         paths: paths.clone(),
         mode: OutputMode::Json,
         repl: false,
+        input: None,
     };
     assert_eq!(bt_cli::commands::resume::cancel(&cancel_ctx).unwrap(), 0);
     cancel_backend.shutdown();
@@ -1027,6 +1033,45 @@ fn send_folder_rejects_zip32_limit_with_unsupported_error() {
             "预检失败不得残留打包产物"
         );
     }
+}
+
+#[test]
+fn repl_help_and_version_flags_print_instead_of_parse_error() {
+    let env = Env::new();
+    let output = run_with_stdin(&env, "bt", &["repl"], Some("--help\n-h\n--version\n-V\nquit\n"));
+    assert_eq!(code(&output), 0, "stderr={}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stdout.contains("Usage: bt"), "stdout 应包含帮助：{stdout}");
+    assert!(
+        stdout.contains(&format!("bt {}", env!("CARGO_PKG_VERSION"))),
+        "stdout 应包含版本：{stdout}"
+    );
+    for forbidden in ["未知子命令", "命令或参数无效", "缺少子命令"] {
+        assert!(
+            !stderr.contains(forbidden),
+            "stderr 不得把 --help/--version 当错误：{stderr}"
+        );
+        assert!(
+            !stdout.contains(forbidden),
+            "stdout 不得把 --help/--version 当错误：{stdout}"
+        );
+    }
+
+    let structured = run_with_stdin(&env, "bt", &["repl", "--json"], Some("--help\n--version\nquit\n"));
+    assert_eq!(
+        code(&structured),
+        0,
+        "stderr={}",
+        String::from_utf8_lossy(&structured.stderr)
+    );
+    let lines = ndjson(&structured);
+    assert_eq!(lines.len(), 2, "json 模式应输出两个结构化结果：{lines:?}");
+    assert_eq!(lines[0]["ok"], true);
+    assert_eq!(lines[0]["command"], "repl.help");
+    assert_eq!(lines[1]["ok"], true);
+    assert_eq!(lines[1]["command"], "repl.version");
+    assert_eq!(lines[1]["version"], env!("CARGO_PKG_VERSION"));
 }
 
 #[test]
@@ -1248,6 +1293,34 @@ fn repl_events_reports_errors_as_ndjson() {
     assert_eq!(lines[0]["type"], "error");
     assert_eq!(lines[1]["type"], "result");
     assert_eq!(lines[1]["count"], 2);
+}
+
+#[test]
+fn repl_parse_errors_never_echo_residual_input_tokens() {
+    let env = Env::new();
+    let output = run_with_stdin(&env, "bt", &["repl", "--json"], Some("123456 secret\nquit\n"));
+    assert_eq!(code(&output), 0);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stdout.contains("123456"), "解析错误不得回显残余输入：{stdout}");
+    assert!(!stdout.contains("secret"), "解析错误不得回显残余输入：{stdout}");
+    assert!(!stderr.contains("123456"), "stderr 不得回显残余输入：{stderr}");
+    let lines = ndjson(&output);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["type"], "error");
+    assert_eq!(lines[0]["error"]["kind"], "invalid_argument");
+
+    let human = run_with_stdin(&env, "bt", &["repl"], Some("123456 secret\nquit\n"));
+    assert_eq!(code(&human), 0);
+    let human_stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        !human_stderr.contains("123456"),
+        "人类错误输出不得回显残余输入：{human_stderr}"
+    );
+    assert!(
+        !human_stderr.contains("secret"),
+        "人类错误输出不得回显残余输入：{human_stderr}"
+    );
 }
 
 #[test]

@@ -527,6 +527,7 @@ dependencies = [
  "crossbeam-channel",
  "image",
  "ksni",
+ "libc",
  "notify-rust",
  "rfd",
  "serde",
@@ -552,7 +553,10 @@ dependencies = [
 name = "bt-transport"
 version = "2.2.1-alpha.1"
 dependencies = [
+ "async-channel",
+ "async-io",
  "bt-core",
+ "futures-lite",
  "libc",
  "windows",
  "zbus 5.19.0",

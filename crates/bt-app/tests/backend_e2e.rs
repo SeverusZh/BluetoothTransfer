@@ -534,3 +534,120 @@ fn obex_connect_ok() -> Vec<u8> {
 fn obex_simple(code: u8) -> Vec<u8> {
     bt_engine::obex::ObexPacket::new(code).encode().unwrap()
 }
+
+#[test]
+fn pin_prompt_reject_and_concurrent_prompt_do_not_overwrite() {
+    let dir = TempDir::new("pin-reject");
+    let transport = Arc::new(MockTransport::new(Vec::new()));
+    transport.set_pair_prompt(bt_transport::PairPromptKind::Pin);
+    let backend = RealBackend::open_with_transport(dir.paths(), Some(transport.clone())).unwrap();
+    let events = backend.subscribe();
+    let first_device = device();
+    let second_device = bt_core::DeviceId::parse("AA:BB:CC:00:00:44").unwrap();
+    backend.pair(&first_device).unwrap();
+    let prompt = drain_until(
+        &events,
+        |event| matches!(event, Event::PairPrompt { .. }),
+        Duration::from_secs(5),
+    )
+    .expect("未收到首个 PIN 请求");
+    let Event::PairPrompt { request, .. } = prompt else {
+        unreachable!()
+    };
+    assert!(
+        backend.answer_prompt(request.id, true).is_err(),
+        "PIN 请求禁止用 answer_prompt 接受"
+    );
+    assert!(
+        backend
+            .answer_prompt(bt_api::PinRequestId(request.id.0 + 100), false)
+            .is_err(),
+        "错请求编号不得消费悬挂请求"
+    );
+    assert!(
+        backend
+            .answer_pin(bt_api::PinRequestId(request.id.0 + 100), "1234")
+            .is_err(),
+        "错编号 PIN 不得消费悬挂请求"
+    );
+    assert!(
+        backend.pair(&second_device).is_err(),
+        "已有进行中的配对操作必须拒绝并发重入"
+    );
+    assert!(
+        backend.pair(&first_device).is_err(),
+        "已有进行中的配对操作必须拒绝同设备重入"
+    );
+    assert!(
+        backend.answer_prompt(request.id, false).is_ok(),
+        "PIN 请求必须支持明确拒绝路径"
+    );
+    let first_result = drain_until(
+        &events,
+        |event| matches!(event, Event::PairResult { device_id, ok: false, .. } if *device_id == first_device),
+        Duration::from_secs(5),
+    );
+    assert!(first_result.is_some(), "原悬挂请求不得被并发请求覆盖或卡死");
+    assert_eq!(transport.last_pair_answer(), Some(PairAnswer::Reject));
+}
+
+#[test]
+fn pair_cancel_closes_prompt_and_allows_restart_with_new_operation() {
+    let dir = TempDir::new("pair-cancel");
+    let transport = Arc::new(MockTransport::new(Vec::new()));
+    transport.set_pair_prompt(bt_transport::PairPromptKind::Pin);
+    let backend = RealBackend::open_with_transport(dir.paths(), Some(transport.clone())).unwrap();
+    let events = backend.subscribe();
+    let target = device();
+    let first_operation = backend.pair(&target).unwrap();
+    let prompt = drain_until(
+        &events,
+        |event| matches!(event, Event::PairPrompt { .. }),
+        Duration::from_secs(5),
+    )
+    .expect("未收到首个配对请求");
+    let Event::PairPrompt { request, .. } = prompt else {
+        unreachable!()
+    };
+    transport.cancel_pair_prompt();
+    let closed = drain_until(
+        &events,
+        |event| matches!(event, Event::PairPromptClosed { request: id } if *id == request.id),
+        Duration::from_secs(5),
+    );
+    assert!(closed.is_some(), "取消事件必须携带原请求 ID 通知上层");
+    let first_result = drain_until(
+        &events,
+        |event| matches!(event, Event::PairResult { operation, device_id, ok: false, .. } if *operation == first_operation && *device_id == target),
+        Duration::from_secs(5),
+    );
+    assert!(first_result.is_some(), "取消后旧操作应结束并带操作 ID 回报");
+    assert!(
+        backend.answer_prompt(request.id, false).is_err(),
+        "已取消请求不得再应答"
+    );
+
+    let second_operation = backend.pair(&target).unwrap();
+    assert_ne!(second_operation, first_operation);
+    let second_prompt = drain_until(
+        &events,
+        |event| matches!(event, Event::PairPrompt { .. }),
+        Duration::from_secs(5),
+    )
+    .expect("取消后应允许重新发起配对");
+    let Event::PairPrompt {
+        request: second_request,
+        ..
+    } = second_prompt
+    else {
+        unreachable!()
+    };
+    assert_ne!(second_request.id, request.id);
+    assert!(backend.answer_prompt(second_request.id, false).is_ok());
+    let second_result = drain_until(
+        &events,
+        |event| matches!(event, Event::PairResult { operation, device_id, ok: false, .. } if *operation == second_operation && *device_id == target),
+        Duration::from_secs(5),
+    );
+    assert!(second_result.is_some());
+}

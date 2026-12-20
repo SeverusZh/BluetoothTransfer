@@ -522,6 +522,8 @@ fn clipboard_check(state: &mut UiState, ctx: &egui::Context) -> (bool, String) {
         "share-save",
         "share-clear-log",
         "share-status",
+        "share-logs-refresh",
+        "share-logs-export",
     ]
     .iter()
     .all(|key| crate::pages::control_state(ctx, key).is_some());
@@ -696,6 +698,8 @@ fn pin_round_trip(state: &mut UiState, backend: &Arc<MockBackend>) -> (bool, Str
     let Some(device) = state.devices.first().map(|device| device.id) else {
         return (false, "没有可配对设备".to_string());
     };
+    state.pairing = None;
+    state.pin_input.clear();
     backend.set_pair_prompt(bt_api::PinPromptKind::Pin);
     if let Err(error) = backend.pair(&device) {
         return (false, format!("配对请求失败：{}", error.message()));
@@ -747,6 +751,7 @@ fn pair_prompt_event(device: DeviceId) -> Event {
         request,
         device: bt_api::Device::new(device, "Pixel 9"),
         kind: bt_api::PinPromptKind::Passkey(123456),
+        operation: None,
     }
 }
 
