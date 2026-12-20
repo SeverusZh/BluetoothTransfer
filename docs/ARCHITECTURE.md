@@ -22,7 +22,7 @@
 - 迁移工具
 - 自检
 
-当前交付为 2.2.1-alpha.1 预发布版本：GUI、CLI、引擎、存储与平台集成均已接线，真实蓝牙与 Windows 路径的验证边界见下文。
+当前交付为 2.2.1-alpha.2 预发布版本：GUI、CLI、引擎、存储与平台集成均已接线，真实蓝牙与 Windows 路径的验证边界见下文。
 
 ## crate 依赖图与职责边界
 
@@ -187,7 +187,7 @@ Windows：
 
 ## 版本与发布
 
-- 整个工作区共用单一版本号，当前为 2.2.1-alpha.1，写在根 Cargo.toml 的 workspace.package 中。
+- 整个工作区共用单一版本号，当前为 2.2.1-alpha.2，写在根 Cargo.toml 的 workspace.package 中。
 - 版本号支持 `x.y.z` 以及 `x.y.z-alpha.N`、`x.y.z-beta.N`、`x.y.z-rc.N`。
 - 构建工具链固定在根 `rust-toolchain.toml`，当前为 1.100.1，含 rustfmt 与 clippy；质量门禁与发布构建使用同一版本。
 - MSRV 当前为 1.95，与 `clippy.toml` 的 `msrv`、README 和 CI 的 MSRV 构建任务一致；`cargo xtask msrv` 校验 workspace 声明不低于依赖要求。

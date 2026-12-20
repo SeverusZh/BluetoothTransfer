@@ -2,7 +2,7 @@
 
 ## 版本
 
-- 工作区单一版本号写在根 `Cargo.toml` 的 `workspace.package.version`，当前为 2.2.1-alpha.1。
+- 工作区单一版本号写在根 `Cargo.toml` 的 `workspace.package.version`，当前为 2.2.1-alpha.2。
 - 版本号支持 `x.y.z` 以及 `x.y.z-alpha.N`、`x.y.z-beta.N`、`x.y.z-rc.N`，N 为正整数。
 - 发布标签必须是 `v<version>`；版本校验作业会在标签与工作区版本不一致时直接失败。
 - 预发布只能由精确的 `v<version>` 标签触发，不合入 main，不标记为 latest；`main` 上的质量门禁与打包全部通过后只自动创建稳定版标签并发布，不需要人工打标签或手动触发。
@@ -85,7 +85,7 @@ msrv ─────────────────────────
 
 ## 产物结构
 
-产物文件名中的 `<version>` 始终保留完整 SemVer，例如 `2.2.1-alpha.1`。Windows 文件与安装器的数值资源版本取 `x.y.z.0`；Linux `.deb` 的包内 `Version` 字段使用 `~` 形式，例如 `2.2.1-alpha.1` 对应 `2.2.1~alpha.1`。
+产物文件名中的 `<version>` 始终保留完整 SemVer，例如 `2.2.1-alpha.2`。Windows 文件与安装器的数值资源版本取 `x.y.z.0`；Linux `.deb` 的包内 `Version` 字段使用 `~` 形式，例如 `2.2.1-alpha.2` 对应 `2.2.1~alpha.2`。
 
 Windows GUI 绿色包：
 
@@ -236,18 +236,18 @@ cargo build --release -p bt-gui -p bt-cli
 cargo build --release -p bt-cli --no-default-features
 
 # Linux 包，产物文件名保留完整 SemVer
-VERSION=2.2.1-alpha.1 packaging/linux/build-deb.sh
-VERSION=2.2.1-alpha.1 APPIMAGETOOL=/path/to/appimagetool packaging/linux/build-appimage.sh
+VERSION=2.2.1-alpha.2 packaging/linux/build-deb.sh
+VERSION=2.2.1-alpha.2 APPIMAGETOOL=/path/to/appimagetool packaging/linux/build-appimage.sh
 
-# Windows 安装器：显式 UTF-8 输入字符集，输出 dist/BluetoothTransfer-2.2.1-alpha.1-setup.exe
-python3 packaging/windows/build-installer.py --version 2.2.1-alpha.1 --build-dir target/release
+# Windows 安装器：显式 UTF-8 输入字符集，输出 dist/BluetoothTransfer-2.2.1-alpha.2-setup.exe
+python3 packaging/windows/build-installer.py --version 2.2.1-alpha.2 --build-dir target/release
 
 # 安装器源码编码与 PE 子系统校验
 python3 packaging/windows/check-nsi-encoding.py
 python3 packaging/windows/verify-pe.py target/release/bt-gui.exe target/release/bt.exe target/release/btrecv.exe
 
 # 从 CHANGELOG 抽取发布说明
-python3 packaging/release-notes.py --version 2.2.1-alpha.1 --output release-notes.md
+python3 packaging/release-notes.py --version 2.2.1-alpha.2 --output release-notes.md
 ```
 
 ## 图标

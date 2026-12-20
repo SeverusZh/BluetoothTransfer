@@ -1,7 +1,7 @@
 # 蓝牙传输
 
 [![CI](https://github.com/SeverusZh/BluetoothTransfer/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SeverusZh/BluetoothTransfer/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-2.2.1--alpha.1-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.2.1--alpha.2-blue)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 跨平台蓝牙文件传输工具，Rust 重写版本。图形界面与命令行共用同一套后端，覆盖设备发现、配对、OPP 与私有助手通道发送、断点续传、接收、记录、迁移与自检。
@@ -9,7 +9,7 @@
 发送页支持文本框 Ctrl+V 原生粘贴；剪贴板中的文件、图片或文本可作为待发送文件加入，单文件待发送项可直接编辑发送文件名，改动只影响发送名称，不修改本地文件。待发送列表可整体打包为一个 zip 发送，可在打包按钮右侧自定义压缩包名，留空时生成带时间戳的默认名，累计源大小上限 4 GiB。底部状态栏使用固定名称与状态灯，状态变化只更新灯色与悬停说明。
 
 - 仓库：https://github.com/SeverusZh/BluetoothTransfer
-- 版本：2.2.1-alpha.1
+- 版本：2.2.1-alpha.2
 - 许可证：MIT
 - 工具链：固定 1.100.1，MSRV 1.95
 
@@ -40,17 +40,17 @@
 | Linux | deb 包 | [bluetooth-transfer_2.2.0_amd64.deb](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.2.0/bluetooth-transfer_2.2.0_amd64.deb) |
 | Linux | AppImage | [BluetoothTransfer-2.2.0-x86_64.AppImage](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.2.0/BluetoothTransfer-2.2.0-x86_64.AppImage) |
 
-### 预发布 2.2.1-alpha.1
+### 预发布 2.2.1-alpha.2
 
 预发布不合入 `main`，也不更新 latest；稳定版仍为 2.2.0。Windows 安装器会覆盖 `%LOCALAPPDATA%\Programs\BluetoothTransfer` 下的同一安装位置，复测推荐绿色包；建议两端先退出原托盘程序再同时换用本预发布版。真机蓝牙互通尚未确认，反馈请提供两端共享页的错误阶段与错误码，并遮盖设备名称与地址。
 
 | 平台 | 产物 | 下载 |
 | --- | --- | --- |
-| Windows | 安装器 | [BluetoothTransfer-2.2.1-alpha.1-setup.exe](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.2.1-alpha.1/BluetoothTransfer-2.2.1-alpha.1-setup.exe) |
-| Windows | 图形界面绿色包 | [BluetoothTransfer-2.2.1-alpha.1-windows-x64.zip](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.2.1-alpha.1/BluetoothTransfer-2.2.1-alpha.1-windows-x64.zip) |
-| Windows | cli-only 包 | [BluetoothTransfer-2.2.1-alpha.1-cli-windows-x64.zip](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.2.1-alpha.1/BluetoothTransfer-2.2.1-alpha.1-cli-windows-x64.zip) |
-| Linux | deb 包 | [bluetooth-transfer_2.2.1-alpha.1_amd64.deb](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.2.1-alpha.1/bluetooth-transfer_2.2.1-alpha.1_amd64.deb) |
-| Linux | AppImage | [BluetoothTransfer-2.2.1-alpha.1-x86_64.AppImage](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.2.1-alpha.1/BluetoothTransfer-2.2.1-alpha.1-x86_64.AppImage) |
+| Windows | 安装器 | [BluetoothTransfer-2.2.1-alpha.2-setup.exe](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.2.1-alpha.2/BluetoothTransfer-2.2.1-alpha.2-setup.exe) |
+| Windows | 图形界面绿色包 | [BluetoothTransfer-2.2.1-alpha.2-windows-x64.zip](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.2.1-alpha.2/BluetoothTransfer-2.2.1-alpha.2-windows-x64.zip) |
+| Windows | cli-only 包 | [BluetoothTransfer-2.2.1-alpha.2-cli-windows-x64.zip](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.2.1-alpha.2/BluetoothTransfer-2.2.1-alpha.2-cli-windows-x64.zip) |
+| Linux | deb 包 | [bluetooth-transfer_2.2.1-alpha.2_amd64.deb](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.2.1-alpha.2/bluetooth-transfer_2.2.1-alpha.2_amd64.deb) |
+| Linux | AppImage | [BluetoothTransfer-2.2.1-alpha.2-x86_64.AppImage](https://github.com/SeverusZh/BluetoothTransfer/releases/download/v2.2.1-alpha.2/BluetoothTransfer-2.2.1-alpha.2-x86_64.AppImage) |
 
 ### Windows
 
