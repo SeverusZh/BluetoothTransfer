@@ -982,6 +982,7 @@ impl Watch {
                     StableOrderedSample::Stable { rev, snapshot } => {
                         self.mode = WatchMode::Ordered { rev };
                         if snapshot_matches(Some(&baseline), &snapshot) {
+                            self.clear_matching_suppressed(&snapshot);
                             self.expire_echo();
                             Ok(None)
                         } else {
@@ -1030,6 +1031,16 @@ impl Watch {
             return None;
         }
         content
+    }
+
+    fn clear_matching_suppressed(&mut self, snapshot: &Snapshot) {
+        let matched = self
+            .suppressed
+            .as_ref()
+            .is_some_and(|suppressed| content_from_snapshot(snapshot).as_ref() == Some(suppressed));
+        if matched {
+            self.suppressed = None;
+        }
     }
 
     fn expire_echo(&mut self) {
@@ -1090,6 +1101,7 @@ impl Watch {
                     if let StableOrderedSample::Stable { rev, snapshot } = sample_stable_ordered(&clipboard)? {
                         if snapshot_matches(Some(&baseline), &snapshot) {
                             self.mode = WatchMode::Ordered { rev };
+                            self.clear_matching_suppressed(&snapshot);
                         }
                     }
                     return Err(BtError::busy("剪贴板已更新"));
@@ -1157,14 +1169,8 @@ impl Watch {
         drop(guard);
         if let Err(error) = result {
             if error.maybe_applied() {
-                let written_snapshot = Snapshot::from_content(Some(&written));
                 self.echo = Some((written.clone(), Instant::now()));
                 self.suppressed = Some(written);
-                if matches!(self.mode, WatchMode::Unordered { .. }) {
-                    self.mode = WatchMode::Unordered {
-                        baseline: written_snapshot,
-                    };
-                }
                 return Err(error);
             }
             if observer_lost.get() {
@@ -2387,9 +2393,9 @@ mod tests {
         assert_eq!(
             watch.mode,
             WatchMode::Unordered {
-                baseline: Snapshot::Text("远端".into())
+                baseline: Snapshot::Text("旧内容".into())
             },
-            "健康 actor maybe_applied 保留写前模式并改以已写内容为无序号基线"
+            "健康 actor maybe_applied 保留写前旧无序号基线，不把未确认写入当成新基线"
         );
 
         *board.snapshot.lock().unwrap() = Err(BtError::new(BtErrorKind::Io, "读取失败"));
@@ -2398,21 +2404,43 @@ mod tests {
         assert_eq!(
             watch.mode,
             WatchMode::Unordered {
-                baseline: Snapshot::Text("远端".into())
+                baseline: Snapshot::Text("旧内容".into())
             }
         );
         assert_eq!(watch.suppressed, Some(Content::Text("远端".into())));
         assert!(watch.echo.is_some(), "读取失败不得清掉 echo 抑制状态");
 
+        *board.snapshot.lock().unwrap() = Ok(Snapshot::Text("旧内容".into()));
+        assert_eq!(
+            watch.next().unwrap(),
+            None,
+            "剪贴板仍为写前旧基线时不得反向 Offer 旧内容"
+        );
+        assert_eq!(
+            watch.mode,
+            WatchMode::Unordered {
+                baseline: Snapshot::Text("旧内容".into())
+            }
+        );
+        assert_eq!(watch.suppressed, Some(Content::Text("远端".into())));
+
         *board.snapshot.lock().unwrap() = Ok(Snapshot::Text("远端".into()));
-        assert_eq!(watch.next().unwrap(), None, "恢复为已写基线时不得反向 Offer 回声");
+        assert_eq!(
+            watch.next().unwrap(),
+            None,
+            "迟到生效的已写内容必须由 suppressed 抑制不回声"
+        );
         assert_eq!(
             watch.mode,
             WatchMode::Unordered {
                 baseline: Snapshot::Text("远端".into())
             }
         );
-        assert_eq!(watch.suppressed, Some(Content::Text("远端".into())));
+        assert!(
+            watch.suppressed.is_none(),
+            "确认剪贴板为已写内容时消费匹配的 suppressed"
+        );
+        assert!(watch.echo.is_none());
 
         *board.snapshot.lock().unwrap() = Ok(Snapshot::Text("新内容".into()));
         assert_eq!(watch.next().unwrap(), Some(Content::Text("新内容".into())));
@@ -2437,6 +2465,254 @@ mod tests {
                 baseline: Snapshot::Text("新内容".into())
             }
         );
+    }
+
+    enum MaybeAppliedWrite {
+        KeepClipboard,
+        Apply { content: Content, revision: Option<u64> },
+    }
+
+    struct MaybeAppliedWatchBoard {
+        value: Mutex<Snapshot>,
+        revision_enabled: AtomicBool,
+        revision: AtomicU64,
+        write_behavior: Mutex<Option<MaybeAppliedWrite>>,
+        read_error: Mutex<Option<BtError>>,
+        writes: AtomicUsize,
+        snapshots: AtomicUsize,
+    }
+
+    impl MaybeAppliedWatchBoard {
+        fn new(snapshot: Snapshot) -> Self {
+            Self {
+                value: Mutex::new(snapshot),
+                revision_enabled: AtomicBool::new(false),
+                revision: AtomicU64::new(0),
+                write_behavior: Mutex::new(None),
+                read_error: Mutex::new(None),
+                writes: AtomicUsize::new(0),
+                snapshots: AtomicUsize::new(0),
+            }
+        }
+
+        fn set_text(&self, text: &str) {
+            *self.value.lock().unwrap() = Snapshot::Text(text.into());
+        }
+
+        fn enable_revision(&self, revision: u64) {
+            self.revision.store(revision, Ordering::SeqCst);
+            self.revision_enabled.store(true, Ordering::SeqCst);
+        }
+
+        fn arm_maybe_applied_without_apply(&self) {
+            *self.write_behavior.lock().unwrap() = Some(MaybeAppliedWrite::KeepClipboard);
+        }
+
+        fn arm_successful_apply(&self, text: &str, revision: Option<u64>) {
+            *self.write_behavior.lock().unwrap() = Some(MaybeAppliedWrite::Apply {
+                content: Content::Text(text.into()),
+                revision,
+            });
+        }
+
+        fn set_read_error(&self, error: Option<BtError>) {
+            *self.read_error.lock().unwrap() = error;
+        }
+    }
+
+    impl Clipboard for MaybeAppliedWatchBoard {
+        fn revision(&self) -> Option<u64> {
+            self.revision_enabled
+                .load(Ordering::SeqCst)
+                .then(|| self.revision.load(Ordering::SeqCst))
+        }
+
+        fn read(&self) -> Result<Option<Content>, BtError> {
+            if let Some(error) = self.read_error.lock().unwrap().clone() {
+                return Err(error);
+            }
+            Ok(content_from_snapshot(&self.value.lock().unwrap()))
+        }
+
+        fn snapshot(&self) -> Result<Snapshot, BtError> {
+            self.snapshots.fetch_add(1, Ordering::SeqCst);
+            Ok(self.value.lock().unwrap().clone())
+        }
+
+        fn write(&self, _content: Content) -> Result<(), BtError> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            let behavior = self
+                .write_behavior
+                .lock()
+                .unwrap()
+                .take()
+                .expect("测试必须先装备写入行为");
+            match behavior {
+                MaybeAppliedWrite::KeepClipboard => Err(BtError::busy("剪贴板占用复核失败").with_maybe_applied()),
+                MaybeAppliedWrite::Apply { content, revision } => {
+                    *self.value.lock().unwrap() = Snapshot::from_content(Some(&content));
+                    if let Some(revision) = revision {
+                        self.enable_revision(revision);
+                    }
+                    Ok(())
+                }
+            }
+        }
+
+        fn prepare_write(&self, content: Content) -> Result<Box<dyn bt_api::clipboard::PreparedWrite + '_>, BtError> {
+            Ok(bt_api::clipboard::legacy_prepared(self, content))
+        }
+    }
+
+    #[test]
+    fn maybe_applied_unordered_x_unchanged_is_never_offered() {
+        for reanchor in [false, true] {
+            let board = Arc::new(MaybeAppliedWatchBoard::new(Snapshot::Text("X".into())));
+            let mut watch = baseline_watch(board.clone());
+            board.arm_maybe_applied_without_apply();
+            let error = watch
+                .apply(Content::Text("A".into()), &|| Ok(()), &|| Ok(()))
+                .unwrap_err();
+            assert!(error.maybe_applied());
+            assert_eq!(board.writes.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                watch.mode,
+                WatchMode::Unordered {
+                    baseline: Snapshot::Text("X".into())
+                },
+                "maybe_applied 必须保留写前旧无序号基线 X"
+            );
+            assert_eq!(watch.suppressed, Some(Content::Text("A".into())));
+            assert!(watch.echo.is_some());
+            if reanchor {
+                board.enable_revision(7);
+            }
+            assert_eq!(watch.next().unwrap(), None, "剪贴板仍为 X 时零外发");
+            assert_eq!(
+                watch.mode,
+                if reanchor {
+                    WatchMode::Ordered { rev: 7 }
+                } else {
+                    WatchMode::Unordered {
+                        baseline: Snapshot::Text("X".into()),
+                    }
+                }
+            );
+            assert_eq!(
+                watch.suppressed,
+                Some(Content::Text("A".into())),
+                "稳定确认 X 时不得清除与 X 不匹配的 suppressed(A)"
+            );
+            assert_eq!(watch.next().unwrap(), None, "X 未变时连续轮询零外发");
+            if reanchor {
+                board.set_text("A");
+                board.enable_revision(8);
+                assert_eq!(watch.next().unwrap(), None, "迟到生效的 A 命中 suppressed 时零回声");
+                assert!(watch.suppressed.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn maybe_applied_unordered_applied_a_is_suppressed_without_echo() {
+        for reanchor in [false, true] {
+            let board = Arc::new(MaybeAppliedWatchBoard::new(Snapshot::Text("X".into())));
+            let mut watch = baseline_watch(board.clone());
+            board.arm_maybe_applied_without_apply();
+            let error = watch
+                .apply(Content::Text("A".into()), &|| Ok(()), &|| Ok(()))
+                .unwrap_err();
+            assert!(error.maybe_applied());
+            board.set_text("A");
+            if reanchor {
+                board.enable_revision(9);
+            }
+            assert_eq!(watch.next().unwrap(), None, "实际已生效为 A 时必须零回声");
+            assert_eq!(
+                watch.mode,
+                if reanchor {
+                    WatchMode::Ordered { rev: 9 }
+                } else {
+                    WatchMode::Unordered {
+                        baseline: Snapshot::Text("A".into()),
+                    }
+                }
+            );
+            assert!(watch.suppressed.is_none(), "确认当前内容为 A 时消费匹配的 suppressed");
+            assert!(watch.echo.is_none());
+            assert_eq!(watch.next().unwrap(), None, "已生效 A 不得重复 Offer");
+        }
+    }
+
+    #[test]
+    fn maybe_applied_unordered_local_b_is_offered_exactly_once() {
+        for reanchor in [false, true] {
+            let board = Arc::new(MaybeAppliedWatchBoard::new(Snapshot::Text("X".into())));
+            let mut watch = baseline_watch(board.clone());
+            board.arm_maybe_applied_without_apply();
+            let error = watch
+                .apply(Content::Text("A".into()), &|| Ok(()), &|| Ok(()))
+                .unwrap_err();
+            assert!(error.maybe_applied());
+            board.set_text("B");
+            if reanchor {
+                board.enable_revision(11);
+            }
+            assert_eq!(
+                watch.next().unwrap(),
+                Some(Content::Text("B".into())),
+                "本地新复制 B 必须正常 Offer 恰好一次"
+            );
+            assert!(watch.suppressed.is_none());
+            assert!(watch.echo.is_none());
+            assert_eq!(watch.next().unwrap(), None, "B 不得重复 Offer");
+        }
+    }
+
+    #[test]
+    fn unordered_reanchor_consumes_matching_suppressed_and_recopy_a_is_offered_once() {
+        let board = Arc::new(MaybeAppliedWatchBoard::new(Snapshot::Text("X".into())));
+        let mut watch = baseline_watch(board.clone());
+        board.arm_successful_apply("A", Some(10));
+        board.set_read_error(Some(BtError::new(BtErrorKind::Io, "临时读取失败")));
+        watch.apply(Content::Text("A".into()), &|| Ok(()), &|| Ok(())).unwrap();
+        assert_eq!(board.writes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            watch.mode,
+            WatchMode::Unordered {
+                baseline: Snapshot::Text("A".into())
+            }
+        );
+        assert_eq!(watch.suppressed, Some(Content::Text("A".into())));
+        assert!(watch.echo.is_some());
+        assert_eq!(watch.next().unwrap(), None, "稳定重锚确认同值 A 时零回声");
+        assert_eq!(watch.mode, WatchMode::Ordered { rev: 10 });
+        assert!(watch.suppressed.is_none(), "稳定重锚确认同值 A 时消费匹配的 suppressed");
+        assert!(watch.echo.is_some(), "1 秒窗口内 echo 仍保留");
+        std::thread::sleep(Duration::from_millis(1100));
+        board.set_text("A");
+        board.enable_revision(11);
+        assert_eq!(
+            watch.next().unwrap(),
+            Some(Content::Text("A".into())),
+            "超过 1 秒后再次复制同值 A 必须正常 Offer 恰好一次"
+        );
+        assert_eq!(watch.next().unwrap(), None, "A 不得重复 Offer");
+
+        let board = Arc::new(MaybeAppliedWatchBoard::new(Snapshot::Text("A".into())));
+        let mut watch = baseline_watch(board.clone());
+        watch.suppressed = Some(Content::Text("A".into()));
+        board.enable_revision(20);
+        let error = watch
+            .apply(Content::Text("远端".into()), &|| Ok(()), &|| Ok(()))
+            .unwrap_err();
+        assert_eq!(error.kind(), BtErrorKind::Busy);
+        assert_eq!(watch.mode, WatchMode::Ordered { rev: 20 });
+        assert!(
+            watch.suppressed.is_none(),
+            "Apply 分支稳定重锚同值 A 同样消费匹配 suppressed"
+        );
+        assert_eq!(board.writes.load(Ordering::SeqCst), 0);
     }
 
     #[test]
