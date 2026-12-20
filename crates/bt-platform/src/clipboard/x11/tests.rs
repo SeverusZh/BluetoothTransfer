@@ -94,6 +94,7 @@ struct ChangePropertyRecord {
 struct FakeServer {
     stream: TcpStream,
     next_sequence: u16,
+    peer_closed: bool,
 }
 
 impl FakeServer {
@@ -101,6 +102,7 @@ impl FakeServer {
         Self {
             stream,
             next_sequence: 1,
+            peer_closed: false,
         }
     }
 
@@ -109,6 +111,9 @@ impl FakeServer {
     }
 
     fn read_request(&mut self) -> io::Result<Option<FakeRequest>> {
+        if self.peer_closed {
+            return Ok(None);
+        }
         let mut header = [0u8; 4];
         match self.stream.read_exact(&mut header) {
             Ok(()) => {}
@@ -160,8 +165,17 @@ impl FakeServer {
     }
 
     fn write_packet(&mut self, packet: &[u8]) {
-        self.stream.write_all(packet).unwrap();
-        self.stream.flush().unwrap();
+        if self.peer_closed {
+            return;
+        }
+        match self.stream.write_all(packet).and_then(|()| self.stream.flush()) {
+            Ok(()) => {}
+            Err(error) if matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) => {
+                // 客户端完成断言后主动关闭连接，夹具据此结束事件循环而不掩盖测试断言。
+                self.peer_closed = true;
+            }
+            Err(error) => panic!("假 X11 服务端写入失败：{error}"),
+        }
     }
 
     fn send_intern_reply(&mut self, request: &FakeRequest, atom: u32) {
